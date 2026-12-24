@@ -1,0 +1,505 @@
+namespace preet_ui_app;
+
+// Runnable Blood UI application entrypoint for Preet (`apps/preet_ui`).
+// Wires preet_blood_ui (components, glass, gallery, p3_screens), preet_blood_ui_platform,
+// preet_theme, and preet_palette into an executable frame renderer & inspector.
+// Zero raw hex literals: all colors derive strictly from preet_palette & preet_theme.
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_RUNTIME: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+
+@derive(Copy, Eq, Show)
+pub enum PolarityMode {
+    Dark,
+    Light,
+}
+
+pub struct UiAppConfig {
+    pub theme_id: str,
+    pub mode: PolarityMode,
+    pub mode_explicit: bool,
+    pub viewport_label: str,
+    pub width_dp: u32,
+    pub height_dp: u32,
+    pub screen: str,
+    pub json_output: bool,
+    pub show_help: bool,
+}
+
+pub struct UiAppOutcome {
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+pub struct UiFrameSnapshot {
+    pub theme_id: str,
+    pub mode: PolarityMode,
+    pub palette_name: str,
+    pub scheme: preet_contract.SchemePalette,
+    pub render_tier: preet_contract.RenderTier,
+    pub dock_glass: preet_blood_ui.GlassStyle,
+    pub queue_glass: preet_blood_ui.GlassStyle,
+    pub layout: preet_blood_ui.DesktopLayout,
+    pub update_slot: preet_blood_ui.UpdatePillSlot,
+    pub dark_ink_ok: bool,
+    pub light_ink_ok: bool,
+    pub virtual_lists_blur_free: bool,
+    pub lyrics_solid_and_sharp: bool,
+    pub paper_disables_frost: bool,
+    pub kawarp_tier_b_ok: bool,
+    pub active_lyric_text: str,
+    pub active_lyric_lit_words: u32,
+    pub empty_library_title: str,
+    pub empty_library_cta: str,
+}
+
+pub fn default_config() -> UiAppConfig {
+    UiAppConfig {
+        theme_id: "studio",
+        mode: .Dark,
+        mode_explicit: false,
+        viewport_label: "1440x900",
+        width_dp: 1440,
+        height_dp: 900,
+        screen: "all",
+        json_output: false,
+        show_help: false,
+    }
+}
+
+pub fn palette_for_theme(theme_id: str) -> preet_palette.EditorialPaletteId {
+    if theme_id == "paper" {
+        .Terracotta
+    } else if theme_id == "nocturne" {
+        .Cobalt
+    } else if theme_id == "sleeve" {
+        .Garnet
+    } else {
+        .Graphite
+    }
+}
+
+pub fn palette_name(id: preet_palette.EditorialPaletteId) -> str {
+    match id {
+        .Terracotta => "terracotta",
+        .Atlantic => "atlantic",
+        .Olive => "olive",
+        .Garnet => "garnet",
+        .Cobalt => "cobalt",
+        .Graphite => "graphite",
+    }
+}
+
+pub fn render_tier_label(tier: preet_contract.RenderTier) -> str {
+    match tier {
+        .TierAKawarpMesh => "TierA:KawarpMesh",
+        .TierBFieldTexture => "TierB:FieldTexture",
+        .TierCStaticArtwork => "TierC:StaticArtwork",
+        .TierDAnalyticalGradient => "TierD:AnalyticalGradient",
+        .TierESolidFoundation => "TierE:SolidFoundation",
+    }
+}
+
+pub fn mode_label(mode: PolarityMode) -> str {
+    match mode {
+        .Dark => "dark",
+        .Light => "light",
+    }
+}
+
+pub fn rgb_tuple_str(c: preet_contract.Rgb) -> str {
+    "rgb(${c.r},${c.g},${c.b})"
+}
+
+priv fn is_valid_theme(id: str) -> bool {
+    id == "studio" || id == "paper" || id == "nocturne" || id == "sleeve"
+}
+
+priv fn is_valid_screen(s: str) -> bool {
+    s == "all"
+        || s == "home"
+        || s == "now_playing"
+        || s == "lyrics"
+        || s == "queue"
+        || s == "library"
+        || s == "offline"
+        || s == "themes"
+        || s == "settings"
+}
+
+pub fn parse_ui_args(args: [str]) -> UiAppConfig fails { preet_contract.ParseErr } {
+    let cfg = default_config()
+    let i: u64 = 0
+    let n = args.len()
+    // Skip argv[0] if it looks like a binary path or preet_ui
+    if n > 0 && !args[0].starts_with("-") {
+        i = 1
+    }
+    while i < n {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            cfg.show_help = true
+            i = i + 1
+        } else if arg == "--json" {
+            cfg.json_output = true
+            i = i + 1
+        } else if arg == "--theme" {
+            if i + 1 >= n {
+                fail preet_contract.ParseErr { field: "theme", message: "missing value for --theme" }
+            }
+            let val = args[i + 1]
+            if !is_valid_theme(val) {
+                fail preet_contract.ParseErr {
+                    field: "theme",
+                    message: "expected studio, paper, nocturne, or sleeve",
+                }
+            }
+            cfg.theme_id = val.clone()
+            i = i + 2
+        } else if arg == "--mode" {
+            if i + 1 >= n {
+                fail preet_contract.ParseErr { field: "mode", message: "missing value for --mode" }
+            }
+            let val = args[i + 1]
+            if val == "dark" {
+                cfg.mode = .Dark
+                cfg.mode_explicit = true
+            } else if val == "light" {
+                cfg.mode = .Light
+                cfg.mode_explicit = true
+            } else {
+                fail preet_contract.ParseErr {
+                    field: "mode",
+                    message: "expected dark or light",
+                }
+            }
+            i = i + 2
+        } else if arg == "--viewport" {
+            if i + 1 >= n {
+                fail preet_contract.ParseErr { field: "viewport", message: "missing value for --viewport" }
+            }
+            let val = args[i + 1]
+            if val == "1440x900" {
+                cfg.viewport_label = "1440x900"
+                cfg.width_dp = 1440
+                cfg.height_dp = 900
+            } else if val == "1024x700" {
+                cfg.viewport_label = "1024x700"
+                cfg.width_dp = 1024
+                cfg.height_dp = 700
+            } else if val == "800x600" {
+                cfg.viewport_label = "800x600"
+                cfg.width_dp = 800
+                cfg.height_dp = 600
+            } else if val == "390x844" {
+                cfg.viewport_label = "390x844"
+                cfg.width_dp = 390
+                cfg.height_dp = 844
+            } else {
+                fail preet_contract.ParseErr {
+                    field: "viewport",
+                    message: "expected 1440x900, 1024x700, 800x600, or 390x844",
+                }
+            }
+            i = i + 2
+        } else if arg == "--screen" {
+            if i + 1 >= n {
+                fail preet_contract.ParseErr { field: "screen", message: "missing value for --screen" }
+            }
+            let val = args[i + 1]
+            if !is_valid_screen(val) {
+                fail preet_contract.ParseErr {
+                    field: "screen",
+                    message: "unknown screen name",
+                }
+            }
+            cfg.screen = val.clone()
+            i = i + 2
+        } else {
+            fail preet_contract.ParseErr {
+                field: "arg",
+                message: "unknown flag: ${arg}",
+            }
+        }
+    }
+
+    // Default Paper to Light polarity unless the caller explicitly chose --mode.
+    if !cfg.mode_explicit && cfg.theme_id == "paper" {
+        cfg.mode = .Light
+    }
+    cfg
+}
+
+pub fn desktop_capabilities() -> preet_contract.VisualCapabilities {
+    preet_contract.VisualCapabilities {
+        textured_background: true,
+        custom_vertex_stage: true,
+        backdrop_sampling: true,
+        native_frost: true,
+        word_text_attributes: true,
+        bidirectional_shaping: true,
+        accessible_text: true,
+        secondary_pointer_button: true,
+        ime_composition: true,
+        horizontal_scroll: true,
+        reduced_motion: false,
+        reduced_transparency: false,
+    }
+}
+
+pub fn build_ui_frame(cfg: UiAppConfig) -> UiFrameSnapshot fails { preet_contract.ParseErr } {
+    provide { preet_theme.ThemeCatalog.Builtin, preet_blood_ui.GallerySink.Noop } {
+        let spec = preet_theme.resolve_theme(cfg.theme_id)?
+        let pal_id = palette_for_theme(cfg.theme_id)
+        let pal = preet_palette.editorial_palette(pal_id)
+        let scheme = match cfg.mode {
+            .Dark => pal.dark,
+            .Light => pal.light,
+        }
+        let is_dark = cfg.mode == .Dark
+        let caps = desktop_capabilities()
+        let report = preet_blood_ui.render_gallery(
+            spec.id,
+            spec.immersive.bg_mode,
+            caps,
+            pal_id,
+            spec.glass.tint,
+        )
+
+        let dock_glass = preet_blood_ui.resolve_layer_glass_style(
+            .Dock,
+            spec.glass.enabled,
+            caps.native_frost,
+            caps.reduced_transparency,
+            preet_blood_ui.layer_studio_tint(.Dock, is_dark),
+        )
+        let queue_glass = preet_blood_ui.resolve_layer_glass_style(
+            .Queue,
+            spec.glass.enabled,
+            caps.native_frost,
+            caps.reduced_transparency,
+            preet_blood_ui.layer_studio_tint(.Queue, is_dark),
+        )
+
+        let layout = preet_blood_ui.compute_desktop_layout(cfg.width_dp, cfg.height_dp)
+        let updates_ready = preet_blood_ui.apply_update_phase(
+            preet_blood_ui.build_default_update_settings(),
+            .ReadyToRestart,
+            "0.1.1",
+        )
+        let update_slot = preet_blood_ui.build_update_pill_slot(updates_ready)
+
+        // Whole-word Devanagari lyric model (zero character slicing).
+        let lyric_words: Vec<str> = ["दिल", "से", "रे", "सुन", "ले", "यह", "राग", "नया"]
+        let lyric = preet_blood_ui.build_lyric_line_model(
+            move lyric_words,
+            2,
+            scheme.ink,
+        )
+        let _np = preet_blood_ui.build_now_playing_model(
+            "trk-prabhat",
+            "प्रभात की किरणें (Morning Rays)",
+            "Aarav & Ensemble",
+            14_200,
+            248_000,
+            report.render_tier,
+            scheme,
+            move lyric,
+            dock_glass,
+        )
+
+        // Verify P3 screens instantiate cleanly on every render.
+        let folders: Vec<preet_blood_ui.LocalFolderEntry> = [
+            preet_blood_ui.build_local_folder_entry(
+                "fld-flac",
+                "FLAC Archive",
+                "/Music/DawnSessions",
+                .Active,
+                48,
+                4,
+            ),
+        ]
+        let lib_model = preet_blood_ui.build_library_screen_model(.Albums, move folders)
+        let empty_state = preet_blood_ui.library_empty_state(0)
+        let dl_items: Vec<preet_blood_ui.DownloadItemModel> = [
+            preet_blood_ui.build_download_item(
+                "dl-1",
+                "trk-prabhat",
+                "प्रभात की किरणें",
+                .ExplicitlyRetained,
+                .Completed,
+                42_000_000,
+                42_000_000,
+                4,
+            ),
+            preet_blood_ui.build_download_item(
+                "dl-2",
+                "trk-yaman",
+                "Raag Yaman",
+                .ExplicitlyRetained,
+                .Paused,
+                24_500_000,
+                51_000_000,
+                36,
+            ),
+        ]
+        let dl_model = preet_blood_ui.build_downloads_screen_model(
+            move dl_items,
+            120_000_000,
+            60_000_000,
+            4,
+        )
+        let q_rows: Vec<preet_blood_ui.QueueRowModel> = [
+            preet_blood_ui.build_queue_row(1, "trk-prabhat", "प्रभात की किरणें", "Aarav & Ensemble", 248_000, true),
+            preet_blood_ui.build_queue_row(2, "trk-yaman", "Raag Yaman", "Meera Deshmukh", 312_000, false),
+        ]
+        let q_model = preet_blood_ui.build_queue_drawer(400, queue_glass, move q_rows, .Some(1), 1)
+        let home_shelves: Vec<preet_blood_ui.HomeShelfModel> = [
+            preet_blood_ui.build_home_shelf("shelf-recent", "Continue Listening", 6, "library"),
+        ]
+        let home_model = preet_blood_ui.build_home_explore_screen(
+            cfg.width_dp,
+            cfg.height_dp,
+            move home_shelves,
+            0,
+            .None,
+        )
+
+        let all_screens_safe = preet_blood_ui.is_library_screen_safe(lib_model)
+            && preet_blood_ui.is_downloads_screen_safe(dl_model)
+            && preet_blood_ui.is_queue_drawer_safe(q_model)
+            && preet_blood_ui.is_home_explore_safe(home_model)
+            && preet_blood_ui.is_update_pill_slot_safe(update_slot)
+
+        UiFrameSnapshot {
+            theme_id: spec.id.clone(),
+            mode: cfg.mode,
+            palette_name: palette_name(pal_id),
+            scheme,
+            render_tier: report.render_tier,
+            dock_glass,
+            queue_glass,
+            layout,
+            update_slot,
+            dark_ink_ok: report.dark_ink_ok,
+            light_ink_ok: report.light_ink_ok,
+            virtual_lists_blur_free: report.virtual_lists_blur_free && all_screens_safe,
+            lyrics_solid_and_sharp: report.lyrics_solid_and_sharp,
+            paper_disables_frost: report.paper_disables_frost,
+            kawarp_tier_b_ok: report.kawarp_tier_b_ok,
+            active_lyric_text: "दिल से रे सुन ले यह राग नया",
+            active_lyric_lit_words: 3,
+            empty_library_title: empty_state.title.clone(),
+            empty_library_cta: empty_state.sole_cta_label.clone(),
+        }
+    }
+}
+
+pub fn format_snapshot_json(cfg: UiAppConfig, snap: UiFrameSnapshot) -> str {
+    let found = rgb_tuple_str(snap.scheme.ramp.foundation)
+    let surface = rgb_tuple_str(snap.scheme.surface)
+    let elevated = rgb_tuple_str(snap.scheme.elevated)
+    let ink_active = rgb_tuple_str(snap.scheme.ink.active)
+    let ink_distant = rgb_tuple_str(snap.scheme.ink.distant)
+    let accent = rgb_tuple_str(snap.scheme.accent_vivid)
+    let tier = render_tier_label(snap.render_tier)
+    let mode_s = mode_label(snap.mode)
+    let out = "{\"app\":\"preet_ui\",\"theme\":\"${snap.theme_id}\",\"mode\":\"${mode_s}\","
+    out.push("\"palette\":\"${snap.palette_name}\",\"viewport\":\"${cfg.viewport_label}\",\"screen\":\"${cfg.screen}\",")
+    out.push("\"render_tier\":\"${tier}\",")
+    out.push("\"tokens\":{\"foundation\":\"${found}\",\"surface\":\"${surface}\",\"elevated\":\"${elevated}\",\"ink_active\":\"${ink_active}\",\"ink_distant\":\"${ink_distant}\",\"accent_vivid\":\"${accent}\"},")
+    out.push("\"glass\":{\"dock_frost\":${snap.dock_glass.frost_active},\"dock_blur_dp\":${snap.dock_glass.blur_dp},\"dock_alpha\":${snap.dock_glass.alpha},\"queue_blur_dp\":${snap.queue_glass.blur_dp}},")
+    out.push("\"layout\":{\"sidebar_dp\":${snap.layout.sidebar_width_dp},\"grid_cols\":${snap.layout.grid_columns},\"now_playing_split\":\"${snap.layout.now_playing_artwork_pct}/${snap.layout.now_playing_lyrics_pct}\",\"update_pill_slot\":\"${snap.update_slot.width_dp}x${snap.update_slot.height_dp}\"},")
+    out.push("\"lyrics\":{\"active_line\":\"${snap.active_lyric_text}\",\"lit_words\":${snap.active_lyric_lit_words},\"solid_and_sharp\":${snap.lyrics_solid_and_sharp}},")
+    out.push("\"guards\":{\"dark_ink_ok\":${snap.dark_ink_ok},\"light_ink_ok\":${snap.light_ink_ok},\"virtual_lists_blur_free\":${snap.virtual_lists_blur_free},\"paper_disables_frost\":${snap.paper_disables_frost},\"kawarp_tier_b_ok\":${snap.kawarp_tier_b_ok}}}")
+    out
+}
+
+pub fn format_snapshot_text(cfg: UiAppConfig, snap: UiFrameSnapshot) -> str {
+    let found = rgb_tuple_str(snap.scheme.ramp.foundation)
+    let surface = rgb_tuple_str(snap.scheme.surface)
+    let ink_active = rgb_tuple_str(snap.scheme.ink.active)
+    let accent = rgb_tuple_str(snap.scheme.accent_vivid)
+    let tier = render_tier_label(snap.render_tier)
+    let mode_s = mode_label(snap.mode)
+    let out = "Preet Blood UI Frame [${snap.theme_id} / ${mode_s} / ${cfg.viewport_label} / screen=${cfg.screen}]\n"
+    out.push("  Palette     : ${snap.palette_name} | RenderTier: ${tier}\n")
+    out.push("  Tokens      : foundation=${found} surface=${surface} ink_active=${ink_active} accent=${accent}\n")
+    out.push("  Glass Dock  : frost=${snap.dock_glass.frost_active} blur_dp=${snap.dock_glass.blur_dp} alpha=${snap.dock_glass.alpha} opaque_fallback=${snap.dock_glass.opaque_fallback}\n")
+    out.push("  Layout      : sidebar=${snap.layout.sidebar_width_dp}dp cols=${snap.layout.grid_columns} now_playing=${snap.layout.now_playing_artwork_pct}/${snap.layout.now_playing_lyrics_pct} update_slot=${snap.update_slot.width_dp}x${snap.update_slot.height_dp}\n")
+    out.push("  Lyrics      : \"${snap.active_lyric_text}\" (whole-word lit_words=${snap.active_lyric_lit_words}, solid_and_sharp=${snap.lyrics_solid_and_sharp})\n")
+    out.push("  Empty Lib   : \"${snap.empty_library_title}\" -> CTA \"${snap.empty_library_cta}\"\n")
+    out.push("  Guards      : dark_ink=${snap.dark_ink_ok} light_ink=${snap.light_ink_ok} blur_free_lists=${snap.virtual_lists_blur_free} paper_matte=${snap.paper_disables_frost} kawarp_b=${snap.kawarp_tier_b_ok}")
+    out
+}
+
+pub fn usage_text() -> str {
+    "Preet Blood UI (apps/preet_ui)\nUsage: preet_ui [--theme studio|paper|nocturne|sleeve] [--mode dark|light] [--viewport 1440x900|1024x700|800x600|390x844] [--screen all|home|now_playing|lyrics|queue|library|offline|themes|settings] [--json]"
+}
+
+pub fn run_ui_app(args: [str]) -> UiAppOutcome {
+    let cfg = try {
+        parse_ui_args(args)?
+    } catch {
+        preet_contract.ParseErr { field, message } => {
+            return UiAppOutcome {
+                exit_code: EXIT_USAGE,
+                stdout: "",
+                stderr: "usage error [${field}]: ${message}\n${usage_text()}",
+            }
+        },
+    }
+    if cfg.show_help {
+        return UiAppOutcome {
+            exit_code: EXIT_OK,
+            stdout: usage_text(),
+            stderr: "",
+        }
+    }
+    try {
+        let snap = build_ui_frame(cfg)?
+        let body = if cfg.json_output {
+            format_snapshot_json(cfg, snap)
+        } else {
+            format_snapshot_text(cfg, snap)
+        }
+        UiAppOutcome {
+            exit_code: EXIT_OK,
+            stdout: body,
+            stderr: "",
+        }
+    } catch {
+        preet_contract.ParseErr { field, message } => {
+            UiAppOutcome {
+                exit_code: EXIT_RUNTIME,
+                stdout: "",
+                stderr: "ui error [${field}]: ${message}",
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let outcome = run_ui_app(args.view_of())
+        let io_ok = try {
+            if !outcome.stdout.is_empty() {
+                std.sys.Stdio.write_out("${outcome.stdout}\n")?
+            }
+            if !outcome.stderr.is_empty() {
+                std.sys.Stdio.eprintln(outcome.stderr)
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if io_ok {
+            outcome.exit_code
+        } else {
+            EXIT_RUNTIME
+        }
+    }
+}

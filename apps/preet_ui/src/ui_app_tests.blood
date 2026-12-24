@@ -1,0 +1,72 @@
+namespace preet_ui_app;
+
+test "all four canonical themes produce distinct foundation RGB tokens and correct glass frost behavior" {
+    let s_cfg = parse_ui_args(["preet_ui", "--theme", "studio", "--mode", "dark"])?
+    let p_cfg = parse_ui_args(["preet_ui", "--theme", "paper"])?
+    let n_cfg = parse_ui_args(["preet_ui", "--theme", "nocturne", "--mode", "dark"])?
+    let l_cfg = parse_ui_args(["preet_ui", "--theme", "sleeve", "--mode", "dark"])?
+
+    let s = build_ui_frame(s_cfg)?
+    let p = build_ui_frame(p_cfg)?
+    let n = build_ui_frame(n_cfg)?
+    let l = build_ui_frame(l_cfg)?
+
+    // Distinct semantic foundation tokens across Studio, Paper, Nocturne, Sleeve
+    assert s.scheme.ramp.foundation != p.scheme.ramp.foundation
+    assert s.scheme.ramp.foundation != n.scheme.ramp.foundation
+    assert s.scheme.ramp.foundation != l.scheme.ramp.foundation
+    assert n.scheme.ramp.foundation != l.scheme.ramp.foundation
+
+    // Paper defaults to Light mode and disables glass frost completely (blur_dp == 0.0)
+    assert p.mode == .Light
+    assert !p.dock_glass.frost_active
+    assert p.dock_glass.opaque_fallback
+    assert p.dock_glass.blur_dp == 0.0
+    assert p.paper_disables_frost
+
+    // Studio, Nocturne, Sleeve enable dock frost with 24.0dp blur
+    assert s.dock_glass.frost_active && s.dock_glass.blur_dp == 24.0
+    assert n.dock_glass.frost_active && n.dock_glass.blur_dp == 24.0
+    assert l.dock_glass.frost_active && l.dock_glass.blur_dp == 24.0
+}
+
+test "dark and light modes repaint foundation and ink tokens while maintaining WCAG InkRamp" {
+    let dark_cfg = parse_ui_args(["preet_ui", "--theme", "studio", "--mode", "dark"])?
+    let light_cfg = parse_ui_args(["preet_ui", "--theme", "studio", "--mode", "light"])?
+
+    let d = build_ui_frame(dark_cfg)?
+    let l = build_ui_frame(light_cfg)?
+
+    assert d.scheme.ramp.foundation != l.scheme.ramp.foundation
+    assert d.scheme.ink.active != l.scheme.ink.active
+    assert d.dark_ink_ok && d.light_ink_ok
+    assert l.dark_ink_ok && l.light_ink_ok
+    assert d.virtual_lists_blur_free
+    assert d.lyrics_solid_and_sharp
+    assert d.kawarp_tier_b_ok
+}
+
+test "viewports and JSON output format cleanly with reserved 160x32 update pill slot" {
+    let desktop = run_ui_app(["preet_ui", "--theme", "studio", "--viewport", "1440x900", "--json"])
+    assert desktop.exit_code == EXIT_OK
+    assert desktop.stdout.contains("\"theme\":\"studio\"")
+    assert desktop.stdout.contains("\"update_pill_slot\":\"160x32\"")
+    assert desktop.stdout.contains("\"now_playing_split\":\"44/56\"")
+
+    let compact = run_ui_app(["preet_ui", "--theme", "nocturne", "--viewport", "800x600", "--screen", "lyrics"])
+    assert compact.exit_code == EXIT_OK
+    assert compact.stdout.contains("sidebar=72dp")
+
+    let mobile = run_ui_app(["preet_ui", "--theme", "sleeve", "--viewport", "390x844", "--json"])
+    assert mobile.exit_code == EXIT_OK
+    assert mobile.stdout.contains("\"viewport\":\"390x844\"")
+}
+
+test "invalid CLI theme or viewport fails cleanly with EXIT_USAGE" {
+    let bad_theme = run_ui_app(["preet_ui", "--theme", "neon-slop"])
+    assert bad_theme.exit_code == EXIT_USAGE
+    assert bad_theme.stderr.contains("usage error")
+
+    let bad_vp = run_ui_app(["preet_ui", "--viewport", "9999x9999"])
+    assert bad_vp.exit_code == EXIT_USAGE
+}

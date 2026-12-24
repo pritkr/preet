@@ -1,0 +1,13 @@
+Package {
+    name: "preet_ui_app"
+    version: "0.1.0"
+    entry: "preet_ui_app.main"
+    caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "preet_contract", source: .Path { path: "../../packages/contract" } }
+        Dep { name: "preet_palette", source: .Path { path: "../../packages/core/palette" } }
+        Dep { name: "preet_theme", source: .Path { path: "../../packages/core/theme" } }
+        Dep { name: "preet_blood_ui_platform", source: .Path { path: "../../clients/blood_ui/platform" } }
+        Dep { name: "preet_blood_ui", source: .Path { path: "../../clients/blood_ui/ui" } }
+    ]
+}

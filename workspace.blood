@@ -36,5 +36,6 @@ Workspace {
         "packages/e2e_tests",
         "apps/preet",
         "apps/preetd",
+        "apps/preet_ui",
     ]
 }
