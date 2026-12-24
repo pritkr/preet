@@ -196,3 +196,207 @@ pub fn scan_folder(root: str) -> Vec<LocalFileEntry> needs { FolderReader } fail
     let entries = FolderReader.list_entries(root)?
     filter_safe_audio_entries(entries.view_of())
 }
+
+/// Extracts the file extension (including leading `.`) from `rel_path`, or `""` if none.
+pub fn extract_ext(rel_path: str) -> str {
+    let n = rel_path.len()
+    if n == 0 {
+        return ""
+    }
+    let base_start = last_sep_start(rel_path)
+    if base_start >= n {
+        return ""
+    }
+    match last_dot_in_segment(rel_path, base_start) {
+        .Some(dot_idx) if dot_idx > base_start => rel_path[dot_idx..n].clone(),
+        _ => "",
+    }
+}
+
+/// Returns `true` when `path` is a safe, non-hidden `.lrc` sidecar lyrics file.
+pub fn is_sidecar_lrc_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || has_hidden_path(path) || has_path_traversal(path) {
+        return false
+    }
+    let base_start = last_sep_start(path)
+    if base_start >= n {
+        return false
+    }
+    let .Some(dot_idx) = last_dot_in_segment(path, base_start) else {
+        return false
+    }
+    if dot_idx == base_start {
+        return false
+    }
+    ext_eq_ignore_case(path, dot_idx, ".lrc")
+}
+
+/// Derives the expected sibling `.lrc` relative path for a safe audio file path.
+pub fn sidecar_lrc_path(audio_rel_path: str) -> Option<str> {
+    if !is_supported_audio_ext(audio_rel_path) || has_path_traversal(audio_rel_path) {
+        return .None
+    }
+    let base_start = last_sep_start(audio_rel_path)
+    let .Some(dot_idx) = last_dot_in_segment(audio_rel_path, base_start) else {
+        return .None
+    }
+    if dot_idx <= base_start {
+        return .None
+    }
+    let stem = audio_rel_path[0..dot_idx].clone()
+    .Some("${stem}.lrc")
+}
+
+/// Audio entry paired with an optional discovered sibling `.lrc` lyrics file.
+pub struct LocalTrackWithSidecar {
+    pub entry: LocalFileEntry,
+    pub lrc_rel_path: Option<str>,
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(to_ascii_lower(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Pairs safe audio entries with matching sibling `.lrc` paths from `all_rel_paths`.
+pub fn attach_sidecar_lrc(
+    entries: [LocalFileEntry],
+    all_rel_paths: [str],
+) -> Vec<LocalTrackWithSidecar> {
+    let lrc_paths: Vec<str> = []
+    let lrc_keys: Vec<str> = []
+    for i in 0..all_rel_paths.len() {
+        let p = all_rel_paths[i]
+        if is_sidecar_lrc_path(p) {
+            lrc_paths.push(p.clone())
+            lrc_keys.push(ascii_lower_str(p))
+        }
+    }
+    let out: Vec<LocalTrackWithSidecar> = []
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        let matched: Option<str> = match sidecar_lrc_path(e.rel_path) {
+            .Some(expected) => {
+                let want = ascii_lower_str(expected)
+                let found: Option<str> = .None
+                for j in 0..lrc_keys.len() {
+                    if lrc_keys[j] == want {
+                        found = .Some(lrc_paths[j].clone())
+                        break
+                    }
+                }
+                found
+            },
+            .None => .None,
+        }
+        out.push(LocalTrackWithSidecar {
+            entry: move e,
+            lrc_rel_path: matched,
+        })
+    }
+    out
+}
+
+const MAX_SCAN_DEPTH: u64 = 16
+
+priv fn join_rel(prefix: str, name: str) -> str {
+    if prefix.is_empty() { name.clone() } else { "${prefix}/${name}" }
+}
+
+priv fn join_fs(root: str, rel: str) -> str {
+    if rel.is_empty() {
+        return root.clone()
+    }
+    if root.ends_with("/") || root.ends_with("\\") {
+        "${root}${rel}"
+    } else {
+        "${root}/${rel}"
+    }
+}
+
+priv fn collect_local_fs(
+    root: str,
+    rel_dir: str,
+    depth: u64,
+    mut entries: Vec<LocalFileEntry>,
+    mut all_rel_paths: Vec<str>,
+) needs { std.sys.Fs } fails { preet_contract.ParseErr } {
+    if depth > MAX_SCAN_DEPTH {
+        return
+    }
+    let dir_path = join_fs(root, rel_dir)
+    let listed = std.sys.Fs.list(dir_path) catch {
+        std.sys.IoError { .. } => fail preet_contract.ParseErr {
+            field: "root",
+            message: "unable to list local music folder",
+        },
+    }
+    for i in 0..listed.len() {
+        let item = listed[i].clone()
+        if item.hidden || item.name.is_empty() || item.name.starts_with(".") || has_path_traversal(item.name) {
+            continue
+        }
+        let rel = join_rel(rel_dir, item.name)
+        match item.kind {
+            .Symlink => continue,
+            .Dir => {
+                collect_local_fs(root, rel, depth + 1, mut entries, mut all_rel_paths)?
+            },
+            .File => {
+                let full = join_fs(root, rel)
+                let st = std.sys.Fs.stat(full) catch {
+                    std.sys.IoError { .. } => continue,
+                }
+                if st.kind == .Symlink {
+                    continue
+                }
+                all_rel_paths.push(rel.clone())
+                let ext = extract_ext(rel)
+                entries.push(LocalFileEntry {
+                    rel_path: rel,
+                    size_bytes: st.len,
+                    is_symlink: false,
+                    ext,
+                })
+            },
+            .Other => continue,
+        }
+    }
+}
+
+/// Real filesystem `FolderReader` backed by `std.sys.Fs`.
+/// Never follows symlinks, skips hidden files/dirs, and bounds recursion depth.
+pub layer FolderReader.LocalFs: FolderReader needs { std.sys.Fs } {
+    fn list_entries(root: str) -> Vec<LocalFileEntry> fails { preet_contract.ParseErr } {
+        let entries: Vec<LocalFileEntry> = []
+        let all_paths: Vec<str> = []
+        collect_local_fs(root, "", 0, mut entries, mut all_paths)?
+        entries
+    }
+}
+
+/// Scans a real local folder via `std.sys.Fs` and pairs safe audio tracks with sibling `.lrc` files.
+pub fn scan_folder_with_sidecars(root: str) -> Vec<LocalTrackWithSidecar> needs { std.sys.Fs } fails { preet_contract.ParseErr } {
+    if root.trim().is_empty() {
+        fail preet_contract.ParseErr {
+            field: "root",
+            message: "folder root must not be empty",
+        }
+    }
+    if has_path_traversal(root) {
+        fail preet_contract.ParseErr {
+            field: "root",
+            message: "folder root contains path traversal or NUL byte",
+        }
+    }
+    let raw_entries: Vec<LocalFileEntry> = []
+    let all_paths: Vec<str> = []
+    collect_local_fs(root, "", 0, mut raw_entries, mut all_paths)?
+    let safe = filter_safe_audio_entries(raw_entries.view_of())
+    attach_sidecar_lrc(safe.view_of(), all_paths.view_of())
+}
+

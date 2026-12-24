@@ -1,0 +1,234 @@
+namespace preet_player;
+
+// Exclusive Video Watch session model combining VideoPresentationLease
+// (N25/N26/N27 + AuthMode.AnonymousOnly) with captions and chapters state.
+
+@derive(Copy, Eq, Show)
+pub enum VideoBackendKind {
+    None,
+    LibMpv,
+    AndroidMedia3,
+}
+
+@derive(Copy, Eq, Show)
+pub enum VideoPlaybackState {
+    Idle,
+    Preparing,
+    Playing,
+    Paused,
+    Unavailable,
+}
+
+pub struct CaptionTrack {
+    pub track_id: str,
+    pub language_code: str,
+    pub label: str,
+    pub is_auto_generated: bool,
+    pub is_rtl: bool,
+}
+
+pub struct CaptionState {
+    pub enabled: bool,
+    pub active_track_id: Option<str>,
+    pub tracks: Vec<CaptionTrack>,
+    pub solid_ink_contrast_enforced: bool,
+}
+
+pub struct VideoChapter {
+    pub index: u32,
+    pub title: str,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+pub struct VideoWatchSession {
+    pub lease: VideoPresentationLease,
+    pub backend: VideoBackendKind,
+    pub playback_state: VideoPlaybackState,
+    pub video_id: Option<str>,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub captions: CaptionState,
+    pub chapters: Vec<VideoChapter>,
+}
+
+@derive(Copy, Eq)
+pub struct VideoCloseOutcome {
+    pub lease_state: VideoLeaseState,
+    pub should_restore_music: bool,
+}
+
+pub fn VideoWatchSession.new(backend: VideoBackendKind) -> VideoWatchSession {
+    VideoWatchSession {
+        lease: VideoPresentationLease.new(),
+        backend,
+        playback_state: if backend == .None { .Unavailable } else { .Idle },
+        video_id: .None,
+        position_ms: 0,
+        duration_ms: 0,
+        captions: CaptionState {
+            enabled: false,
+            active_track_id: .None,
+            tracks: Vec.new(),
+            solid_ink_contrast_enforced: true,
+        },
+        chapters: Vec.new(),
+    }
+}
+
+/// Begins an exclusive Watch session. Strictly enforces AuthMode.AnonymousOnly
+/// and clean absent-backend fallback when no video backend is compiled/available.
+pub fn begin_watch_session(
+    mut session: VideoWatchSession,
+    conn_id: u64,
+    auth_mode: preet_contract.AuthMode,
+    prior: PriorPlayback,
+    video_id: str,
+    duration_ms: u64,
+) -> VideoLeaseState fails { VideoLeaseErr } {
+    if auth_mode != preet_contract.AuthMode.AnonymousOnly {
+        fail VideoLeaseErr { kind: .NonAnonymousAuth }
+    }
+    if session.backend == .None {
+        session.playback_state = .Unavailable
+        fail VideoLeaseErr { kind: .BackendNotReady }
+    }
+    let st = request_lease(
+        mut session.lease,
+        VideoLeaseRequest {
+            conn_id,
+            auth_mode,
+            prior,
+        },
+    )?
+    if st == .Requesting {
+        session.video_id = .Some(video_id.clone())
+        session.position_ms = 0
+        session.duration_ms = duration_ms
+        session.playback_state = .Preparing
+    }
+    st
+}
+
+/// N27 step 1: backend finishes loading/buffering before music audio is paused.
+pub fn watch_mark_backend_ready(mut session: VideoWatchSession) -> VideoLeaseState fails { VideoLeaseErr } {
+    mark_backend_ready(mut session.lease)?
+}
+
+/// N27 step 2: confirms music audio relinquished; grants exclusive video playback.
+pub fn watch_confirm_audio_relinquished(mut session: VideoWatchSession) -> VideoLeaseState fails { VideoLeaseErr } {
+    let st = confirm_audio_relinquished(mut session.lease)?
+    if st == .Granted {
+        session.playback_state = .Playing
+    }
+    st
+}
+
+/// Closes Watch mode and computes N26 music restoration decision.
+pub fn close_watch_session(
+    mut session: VideoWatchSession,
+    conn_id: u64,
+    current_queue_rev: u64,
+) -> VideoCloseOutcome fails { VideoLeaseErr } {
+    let restore = should_restore_music_on_close(session.lease, current_queue_rev)
+    let st = close_lease(mut session.lease, conn_id)?
+    session.playback_state = if session.backend == .None { .Unavailable } else { .Idle }
+    session.video_id = .None
+    session.position_ms = 0
+    VideoCloseOutcome {
+        lease_state: st,
+        should_restore_music: restore,
+    }
+}
+
+/// N25: disconnects holder client and revokes video lease in one step.
+pub fn watch_on_client_disconnect(mut session: VideoWatchSession, conn_id: u64) -> VideoLeaseState {
+    let was_holder = session.lease.holder_conn_id == conn_id
+    let st = on_client_disconnect(mut session.lease, conn_id)
+    if was_holder && st == .Idle {
+        session.playback_state = if session.backend == .None { .Unavailable } else { .Idle }
+        session.video_id = .None
+        session.position_ms = 0
+    }
+    st
+}
+
+/// Replaces available caption tracks; preserves active track if still present.
+pub fn watch_set_captions(mut session: VideoWatchSession, move tracks: Vec<CaptionTrack>) -> () {
+    let keep_active: Option<str> = match session.captions.active_track_id {
+        .Some(cur_id) => {
+            let found = false
+            for t in tracks {
+                if t.track_id == cur_id {
+                    found = true
+                }
+            }
+            if found { Option.Some(cur_id.clone()) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+    session.captions = CaptionState {
+        enabled: session.captions.enabled && keep_active != .None,
+        active_track_id: keep_active,
+        tracks,
+        solid_ink_contrast_enforced: true,
+    }
+}
+
+/// Selects a caption track by ID and enables captions. Returns false if track not found.
+pub fn watch_select_caption(mut session: VideoWatchSession, track_id: str) -> bool {
+    let found = false
+    for t in session.captions.tracks {
+        if t.track_id == track_id {
+            found = true
+        }
+    }
+    if !found {
+        return false
+    }
+    session.captions.active_track_id = .Some(track_id.clone())
+    session.captions.enabled = true
+    true
+}
+
+/// Disables captions without losing the available track list.
+pub fn watch_disable_captions(mut session: VideoWatchSession) -> () {
+    session.captions.enabled = false
+}
+
+/// Replaces chapter markers (expected in ascending start_ms order).
+pub fn watch_set_chapters(mut session: VideoWatchSession, move chapters: Vec<VideoChapter>) -> () {
+    session.chapters = chapters
+}
+
+/// Returns the active chapter index for `pos_ms`, if any.
+pub fn chapter_index_at(chapters: Vec<VideoChapter>, pos_ms: u64) -> Option<u32> {
+    let matched: Option<u32> = .None
+    for ch in chapters {
+        if pos_ms >= ch.start_ms && (ch.end_ms == 0 || pos_ms < ch.end_ms) {
+            matched = .Some(ch.index)
+        }
+    }
+    matched
+}
+
+/// Returns the start_ms of the next chapter after `pos_ms`, if one exists.
+pub fn next_chapter_start_ms(chapters: Vec<VideoChapter>, pos_ms: u64) -> Option<u64> {
+    for ch in chapters {
+        if ch.start_ms > pos_ms {
+            return .Some(ch.start_ms)
+        }
+    }
+    .None
+}
+
+/// Returns the start_ms of the previous chapter before `pos_ms` (or 0 if at first).
+pub fn prev_chapter_start_ms(chapters: Vec<VideoChapter>, pos_ms: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for ch in chapters {
+        if ch.start_ms < pos_ms {
+            best = .Some(ch.start_ms)
+        }
+    }
+    best
+}

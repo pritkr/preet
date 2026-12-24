@@ -667,3 +667,64 @@ test "adversarial omitted and unknown TLS versions fail closed" {
     assert omitted_cookie_rejected
 }
 
+test "regression: x-goog-visitor-id is treated as credential header and default ports :443/:80 normalize" {
+    assert is_credential_header("X-Goog-Visitor-Id")
+    assert is_credential_header("x-goog-visitor-id")
+    assert is_credential_header("  X-GOOG-VISITOR-ID  ")
+
+    let visitor_req = HttpRequest {
+        method: .Get,
+        url: "https://music.youtube.com/",
+        headers: [HttpHeader { name: "X-Goog-Visitor-Id", value: "Cgt2aXNpdG9yMTIz" }],
+        body: [],
+        carries_credentials: false,
+    }
+    assert request_carries_credentials(visitor_req)
+
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "X-Goog-Visitor-Id", value: "Cgt2aXNpdG9yMTIz" },
+        HttpHeader { name: "Accept", value: "application/json" },
+    ]
+
+    // Cross-origin strips X-Goog-Visitor-Id.
+    let cross = strip_headers_for_cross_origin_redirect(
+        headers,
+        "https://music.youtube.com",
+        "https://rr1.googlevideo.com",
+    )
+    assert cross.len() == 1
+    assert cross[0].name == "Accept"
+
+    // Default ports :443 (https) and :80 (http) normalize to same-origin.
+    let same_https = strip_headers_for_cross_origin_redirect(
+        headers,
+        "https://music.youtube.com:443",
+        "https://music.youtube.com",
+    )
+    assert same_https.len() == 2
+
+    let same_http = strip_headers_for_cross_origin_redirect(
+        headers,
+        "http://example.com:80",
+        "http://example.com",
+    )
+    assert same_http.len() == 2
+
+    // Non-default port or mismatched scheme:port is cross-origin and strips credentials.
+    let diff_port = strip_headers_for_cross_origin_redirect(
+        headers,
+        "https://music.youtube.com:8443",
+        "https://music.youtube.com",
+    )
+    assert diff_port.len() == 1
+    assert diff_port[0].name == "Accept"
+
+    let wrong_port_for_scheme = strip_headers_for_cross_origin_redirect(
+        headers,
+        "https://music.youtube.com:80",
+        "https://music.youtube.com",
+    )
+    assert wrong_port_for_scheme.len() == 1
+}
+
+

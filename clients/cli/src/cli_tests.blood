@@ -294,3 +294,42 @@ test "format_json_response emits schema_version 1 valid JSON and redacts secrets
     assert indic_json.contains("संगीत SAPISID=[redacted] चल रहा है")
     assert !indic_json.contains("SEC1")
 }
+
+test "import --preview/apply and update status/channel/policy commands enforce N33 and orthogonal settings" {
+    let opml = "<opml version=\"1.1\"><body><outline title=\"Chan A\" xmlUrl=\"https://www.youtube.com/feeds/videos.xml?channel_id=UC111\" /><outline title=\"Chan A Dup\" xmlUrl=\"https://www.youtube.com/channel/UC111\" /></body></opml>"
+    let cmd_prev = parse_args(["import", "--preview", opml.clone()])?
+    provide { DaemonClient.Mock } {
+        let out = dispatch(cmd_prev)?
+        assert out.contains("import preview:")
+        assert out.contains("format=opml")
+        assert out.contains("items=1")
+        assert out.contains("duplicates=1")
+    }
+
+    let plan = preet_features.build_import_plan(opml, .Opml)?
+    let cmd_apply = parse_args(["import", "apply", plan.import_plan_id, plan.plan_hash, opml.clone()])?
+    provide { DaemonClient.Mock } {
+        let out = dispatch(cmd_apply)?
+        assert out.contains("import applied:")
+        assert out.contains("inserted=1")
+        assert out.contains("skipped=0")
+    }
+
+    let u_status = parse_args(["update"])?
+    assert u_status == CliCommand.UpdateStatus
+    let u_status2 = parse_args(["update", "status"])?
+    assert u_status2 == CliCommand.UpdateStatus
+    let u_ch = parse_args(["update", "channel", "nightly"])?
+    assert u_ch == CliCommand.UpdateChannel { channel: "nightly" }
+    let u_pol = parse_args(["update", "policy", "manual-only"])?
+    assert u_pol == CliCommand.UpdatePolicy { policy: "manual-only" }
+
+    let bad_ch = try {
+        let _ = parse_args(["update", "channel", "canary"])?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "update",
+    }
+    assert bad_ch
+}
+

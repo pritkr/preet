@@ -278,3 +278,79 @@ test "N35 exit codes match frozen spec across preet_app" {
     assert json.contains("\"schema_version\": 1")
     assert json.contains("\"exit_code\": 0")
 }
+
+test "run_cli_args --json emits schema_version 1, preserves N35 exit codes, and redacts secrets" {
+    provide { DaemonClient.Loopback } {
+        let ok_leading = run_cli_args(["--json", "status"])
+        assert ok_leading.exit_code == EXIT_OK
+        assert ok_leading.stderr.is_empty()
+        assert ok_leading.stdout.contains("\"schema_version\": 1")
+        assert ok_leading.stdout.contains("\"ok\": true")
+        assert ok_leading.stdout.contains("\"exit_code\": 0")
+        assert ok_leading.stdout.contains("status: stopped")
+
+        let ok_trailing = run_cli_args(["volume", "150", "--json"])
+        assert ok_trailing.exit_code == EXIT_OK
+        assert ok_trailing.stdout.contains("\"schema_version\": 1")
+        assert ok_trailing.stdout.contains("ok: volume 150%")
+
+        let bad_usage = run_cli_args(["--json", "volume", "999"])
+        assert bad_usage.exit_code == EXIT_USAGE
+        assert bad_usage.stderr.is_empty()
+        assert bad_usage.stdout.contains("\"schema_version\": 1")
+        assert bad_usage.stdout.contains("\"ok\": false")
+        assert bad_usage.stdout.contains("\"exit_code\": 2")
+
+        let secret_usage = run_cli_args(["--json", "SAPISID=supersecretjson"])
+        assert secret_usage.exit_code == EXIT_USAGE
+        assert secret_usage.stdout.contains("\"schema_version\": 1")
+        assert !secret_usage.stdout.contains("SAPISID")
+        assert !secret_usage.stdout.contains("supersecretjson")
+    }
+
+    provide { DaemonClient.FailAuth } {
+        let out = run_cli_args(["--json", "status"])
+        assert out.exit_code == EXIT_AUTH
+        assert out.stdout.contains("\"exit_code\": 3")
+        assert out.stdout.contains("\"ok\": false")
+    }
+    provide { DaemonClient.FailNotFound } {
+        let out = run_cli_args(["--json", "status"])
+        assert out.exit_code == EXIT_NOT_FOUND
+        assert out.stdout.contains("\"exit_code\": 4")
+    }
+    provide { DaemonClient.FailSecurity } {
+        let out = run_cli_args(["--json", "status"])
+        assert out.exit_code == EXIT_SECURITY
+        assert out.stdout.contains("\"exit_code\": 5")
+    }
+    provide { DaemonClient.FailIpc } {
+        let out = run_cli_args(["--json", "status"])
+        assert out.exit_code == EXIT_RUNTIME
+        assert out.stdout.contains("\"exit_code\": 1")
+    }
+}
+
+test "apps/preet handles import --preview/apply and update commands over loopback and --json" {
+    let newpipe = "{\"subscriptions\":[{\"name\":\"Raag Lab\",\"url\":\"https://www.youtube.com/channel/UCLAB777\"}]}"
+    provide { DaemonClient.Loopback } {
+        let prev = run_cli_args(["--json", "import", "--preview", newpipe])
+        assert prev.exit_code == EXIT_OK
+        assert prev.stdout.contains("\"schema_version\": 1")
+        assert prev.stdout.contains("format=newpipe")
+        assert prev.stdout.contains("items=1")
+
+        let upd_st = run_cli_args(["--json", "update", "status"])
+        assert upd_st.exit_code == EXIT_OK
+        assert upd_st.stdout.contains("channel=stable policy=auto")
+
+        let upd_ch = run_cli_args(["update", "channel", "nightly"])
+        assert upd_ch.exit_code == EXIT_OK
+        assert upd_ch.stdout == "ok: update channel nightly"
+
+        let upd_pol = run_cli_args(["update", "policy", "manual-only"])
+        assert upd_pol.exit_code == EXIT_OK
+        assert upd_pol.stdout == "ok: update policy manual-only"
+    }
+}
+

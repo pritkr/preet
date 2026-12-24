@@ -512,3 +512,64 @@ test "merge invariants: first-occurrence order, deduplication, and duration acco
     assert(total_duration_ms(disjoint.view_of()) == 100)
     assert(total_duration_ms(disjoint.view_of()) == total_duration_ms(disjoint_a) + total_duration_ms(disjoint_b))
 }
+
+test "audit: empty names, duplicate entries, remove missing, huge index, and Devanagari title" {
+    // Empty and whitespace-only names reject cleanly.
+    let empties: Vec<str> = ["", " ", "\t\t", "   "]
+    for bad in empties {
+        let rejected = try {
+            let _ = validate_playlist_name(bad)?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "name",
+        }
+        assert(rejected)
+    }
+
+    // Devanagari playlist name (with matras/conjuncts) trims and validates cleanly.
+    let dev_name = validate_playlist_name("  संगीत केसरिया राग  ") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            "invalid"
+        },
+    }
+    assert(dev_name == "संगीत केसरिया राग")
+
+    let items: Vec<PlaylistItem> = [
+        mk_item("t1", "केसरिया", "अरिजीत सिंह", "ब्रह्मास्त्र", 268_000),
+        mk_item("t2", "रांझणा", "ए. आर. रहमान", "रांझणा", 256_000),
+        mk_item("t1", "केसरिया (डुप्लिकेट)", "अरिजीत सिंह", "ब्रह्मास्त्र", 268_000),
+    ]
+    let deduped = dedupe_by_track_id(items)
+    assert(deduped.len() == 2)
+    assert(deduped[0].title == "केसरिया")
+
+    // Removing a missing track_id is a safe no-op; removing an existing one preserves order.
+    let untouched = remove_by_track_id(deduped.view_of(), "does-not-exist")
+    assert(untouched.len() == 2)
+    assert(untouched[0].track_id == "t1")
+    assert(untouched[1].track_id == "t2")
+
+    let removed = remove_by_track_id(deduped.view_of(), "t1")
+    assert(removed.len() == 1)
+    assert(removed[0].track_id == "t2")
+    assert(removed[0].title == "रांझणा")
+
+    // Huge index on move_item returns typed ParseErr without trapping.
+    let huge_from = try {
+        let _ = move_item(deduped.view_of(), 999_999_999_999, 0)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "from_idx",
+    }
+    assert(huge_from)
+
+    let huge_to = try {
+        let _ = move_item(deduped.view_of(), 0, 999_999_999_999)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "to_idx",
+    }
+    assert(huge_to)
+}
+

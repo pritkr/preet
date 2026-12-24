@@ -47,6 +47,9 @@ fn skip_ws(input: str, start: u64) -> u64 {
 }
 
 fn skip_until_delim(input: str, start: u64) -> u64 {
+    if match_ascii_ci(input, start, "[redacted]") {
+        return start + 10
+    }
     loop (i: u64 = start) {
         if i >= input.len() || is_value_delim(input.byte(i)) {
             break i

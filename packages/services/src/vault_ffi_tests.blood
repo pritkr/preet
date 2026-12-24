@@ -1,0 +1,39 @@
+namespace preet_services;
+
+test "vault_shim FFI validates keys, zeroizes buffers, and fails closed without plaintext fallback" {
+    provide { std.mem.Arena, VaultC } {
+        assert validate_vault_key("youtube.cookies.default")
+        assert validate_vault_key("account:brand-1/session_v2")
+        assert !validate_vault_key("")
+        assert !validate_vault_key("../escape")
+        assert !validate_vault_key("bad space")
+
+        let secret: Vec<u8> = [0x53u8, 0x45u8, 0x43u8, 0x52u8]
+        zeroize_bytes(mut secret.items.slice_mut(0, 4))
+        assert secret[0] == 0u8
+        assert secret[1] == 0u8
+        assert secret[2] == 0u8
+        assert secret[3] == 0u8
+
+        // Without macOS Keychain / OS vault compiled in, OsVault must fail closed (never plaintext).
+        if !os_vault_available() {
+            provide { SecretVault.OsVault } {
+                let put_failed = try {
+                    SecretVault.put("session.key", std.bytes.of_str("val").view_of())?
+                    false
+                } catch {
+                    preet_contract.AuthErr { kind, .. } => kind == .VaultUnavailable,
+                }
+                assert put_failed
+
+                let get_failed = try {
+                    let _ = SecretVault.get("session.key")?
+                    false
+                } catch {
+                    preet_contract.AuthErr { kind, .. } => kind == .VaultUnavailable,
+                }
+                assert get_failed
+            }
+        }
+    }
+}

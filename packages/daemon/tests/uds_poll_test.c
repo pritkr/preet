@@ -370,12 +370,67 @@ static void test_overflow_isolation_n39(void) {
     printf("[PASS] overflow isolation disconnects stalled client without affecting 4 healthy clients (N39)\n");
 }
 
+static void test_pull_mode_pop_frame(void) {
+    char dir[128], sock[192];
+    make_temp_socket_path(dir, sizeof(dir), sock, sizeof(sock));
+
+    int lfd = -1;
+    assert(preet_uds_listen(sock, 8, &lfd) == PREET_UDS_OK);
+
+    preet_poll_server_t *srv = NULL;
+    assert(preet_poll_create(lfd, 9, NULL, NULL, NULL, &srv) == PREET_POLL_OK);
+
+    int c1 = -1;
+    int c2 = -1;
+    assert(preet_uds_connect(sock, &c1) == PREET_UDS_OK);
+    assert(preet_uds_connect(sock, &c2) == PREET_UDS_OK);
+    pump(srv, 6, 5);
+    assert(preet_poll_client_count(srv) == 2);
+
+    uint64_t cid = 0;
+    uint8_t small[2];
+    uint8_t buf[64];
+    size_t got = 0;
+    assert(preet_poll_pop_frame(srv, &cid, buf, sizeof(buf), &got) == PREET_POLL_ERR_EMPTY);
+
+    const char *m1 = "pull-one";
+    const char *m2 = "pull-two";
+    assert(preet_uds_send_frame(c1, (const uint8_t *)m1, strlen(m1)) == PREET_UDS_OK);
+    assert(preet_uds_send_frame(c2, (const uint8_t *)m2, strlen(m2)) == PREET_UDS_OK);
+    pump(srv, 6, 5);
+
+    /* Small buffer does not drop frame. */
+    assert(preet_poll_pop_frame(srv, &cid, small, sizeof(small), &got) == PREET_UDS_ERR_BUFFER_TOO_SMALL);
+    assert(got == strlen(m1));
+
+    assert(preet_poll_pop_frame(srv, &cid, buf, sizeof(buf) - 1, &got) == PREET_POLL_OK);
+    buf[got] = '\0';
+    assert(cid > 0);
+    assert(strcmp((char *)buf, m1) == 0 || strcmp((char *)buf, m2) == 0);
+    uint64_t first_cid = cid;
+
+    assert(preet_poll_pop_frame(srv, &cid, buf, sizeof(buf) - 1, &got) == PREET_POLL_OK);
+    buf[got] = '\0';
+    assert(cid != first_cid);
+    assert(strcmp((char *)buf, m1) == 0 || strcmp((char *)buf, m2) == 0);
+
+    assert(preet_poll_pop_frame(srv, &cid, buf, sizeof(buf), &got) == PREET_POLL_ERR_EMPTY);
+
+    preet_uds_close(c1);
+    preet_uds_close(c2);
+    preet_poll_destroy(srv);
+    (void)unlink(sock);
+    (void)rmdir(dir);
+    printf("[PASS] pull-mode preet_poll_pop_frame queues & drains multi-client frames\n");
+}
+
 int main(void) {
     test_epoch_and_state_rev();
     test_four_clients_utf8_and_disconnect();
     test_fragmented_writes();
     test_coalescing_n39();
     test_overflow_isolation_n39();
+    test_pull_mode_pop_frame();
     printf("ALL uds_poll tests passed!\n");
     return 0;
 }

@@ -1,0 +1,109 @@
+namespace preet_player;
+
+test "video watch session enforces AnonymousOnly, N27 prepare-before-relinquish, N26 restore, and N25 disconnect" {
+    // Absent backend fails closed cleanly.
+    let no_backend = VideoWatchSession.new(.None)
+    assert no_backend.playback_state == .Unavailable
+    let absent_failed = try {
+        let _ = begin_watch_session(mut no_backend, 1u64, .AnonymousOnly, .NotPlaying, "dQw4w9WgXcQ", 212_000u64)?
+        false
+    } catch {
+        VideoLeaseErr { kind } => kind == .BackendNotReady,
+    }
+    assert absent_failed
+
+    // Non-anonymous auth mode is strictly rejected.
+    let session = VideoWatchSession.new(.LibMpv)
+    let auth_rejected = try {
+        let _ = begin_watch_session(mut session, 10u64, .CookiesRequired, .Playing { queue_rev: 7u64 }, "dQw4w9WgXcQ", 212_000u64)?
+        false
+    } catch {
+        VideoLeaseErr { kind } => kind == .NonAnonymousAuth,
+    }
+    assert auth_rejected
+
+    // Valid AnonymousOnly request enters Preparing; cannot relinquish audio before backend ready (N27).
+    let st_req = begin_watch_session(mut session, 10u64, .AnonymousOnly, .Playing { queue_rev: 7u64 }, "dQw4w9WgXcQ", 212_000u64)?
+    assert st_req == .Requesting
+    assert session.playback_state == .Preparing
+
+    let n27_blocked = try {
+        let _ = watch_confirm_audio_relinquished(mut session)?
+        false
+    } catch {
+        VideoLeaseErr { kind } => kind == .BackendNotReady,
+    }
+    assert n27_blocked
+
+    // Mark backend ready -> relinquish audio -> Granted & Playing.
+    let _ = watch_mark_backend_ready(mut session)?
+    let st_grant = watch_confirm_audio_relinquished(mut session)?
+    assert st_grant == .Granted
+    assert session.playback_state == .Playing
+
+    // Close with unchanged queue_rev restores music (N26).
+    let close_ok = close_watch_session(mut session, 10u64, 7u64)?
+    assert close_ok.lease_state == .Closed
+    assert close_ok.should_restore_music
+    assert session.playback_state == .Idle
+
+    // New session where queue_rev changed must NOT restore music (N26).
+    let _ = begin_watch_session(mut session, 11u64, .AnonymousOnly, .Playing { queue_rev: 7u64 }, "vid2", 180_000u64)?
+    let _ = watch_mark_backend_ready(mut session)?
+    let _ = watch_confirm_audio_relinquished(mut session)?
+    let close_changed = close_watch_session(mut session, 11u64, 8u64)?
+    assert !close_changed.should_restore_music
+
+    // Holder disconnect revokes lease and returns to Idle in one step (N25).
+    let _ = begin_watch_session(mut session, 12u64, .AnonymousOnly, .NotPlaying, "vid3", 120_000u64)?
+    let _ = watch_mark_backend_ready(mut session)?
+    let _ = watch_confirm_audio_relinquished(mut session)?
+    let st_disc = watch_on_client_disconnect(mut session, 12u64)
+    assert st_disc == .Idle
+    assert session.playback_state == .Idle
+    assert session.video_id == .None
+}
+
+test "video watch captions and chapters state models handle selection and lookup cleanly" {
+    let session = VideoWatchSession.new(.AndroidMedia3)
+
+    let tracks: Vec<CaptionTrack> = Vec.with_capacity(2)
+    tracks.push(CaptionTrack {
+        track_id: "hi-orig",
+        language_code: "hi",
+        label: "हिन्दी",
+        is_auto_generated: false,
+        is_rtl: false,
+    })
+    tracks.push(CaptionTrack {
+        track_id: "ar-cc",
+        language_code: "ar",
+        label: "العربية",
+        is_auto_generated: false,
+        is_rtl: true,
+    })
+    watch_set_captions(mut session, move tracks)
+    assert session.captions.solid_ink_contrast_enforced
+    assert !session.captions.enabled
+    assert !watch_select_caption(mut session, "missing-track")
+    assert watch_select_caption(mut session, "hi-orig")
+    assert session.captions.enabled
+    assert session.captions.active_track_id == .Some("hi-orig")
+    watch_disable_captions(mut session)
+    assert !session.captions.enabled
+    assert session.captions.tracks.len() == 2
+
+    let chapters: Vec<VideoChapter> = Vec.with_capacity(3)
+    chapters.push(VideoChapter { index: 0, title: "Alap", start_ms: 0, end_ms: 45_000 })
+    chapters.push(VideoChapter { index: 1, title: "Jor", start_ms: 45_000, end_ms: 110_000 })
+    chapters.push(VideoChapter { index: 2, title: "Jhala", start_ms: 110_000, end_ms: 210_000 })
+    watch_set_chapters(mut session, move chapters)
+
+    assert chapter_index_at(session.chapters, 12_000) == .Some(0u32)
+    assert chapter_index_at(session.chapters, 60_000) == .Some(1u32)
+    assert chapter_index_at(session.chapters, 150_000) == .Some(2u32)
+    assert next_chapter_start_ms(session.chapters, 12_000) == .Some(45_000u64)
+    assert next_chapter_start_ms(session.chapters, 150_000) == .None
+    assert prev_chapter_start_ms(session.chapters, 12_000) == .Some(0u64)
+    assert prev_chapter_start_ms(session.chapters, 60_000) == .Some(45_000u64)
+}

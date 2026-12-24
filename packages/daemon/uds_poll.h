@@ -13,6 +13,7 @@ extern "C" {
 /* Multi-client poll() server limits (locked p2_p3_p4_consensus_plan.md). */
 #define PREET_POLL_MAX_CLIENTS        16u
 #define PREET_POLL_OUTBOUND_CAP_BYTES 4194304u /* 4 MiB per client (N39) */
+#define PREET_POLL_INBOUND_CAP        64u      /* Max queued inbound frames in pull mode */
 
 /* Status codes extending preet_uds_status_t. */
 typedef enum preet_poll_status {
@@ -26,7 +27,8 @@ typedef enum preet_poll_status {
     PREET_POLL_ERR_FULL            = -10,
     PREET_POLL_ERR_NOT_FOUND       = -11,
     PREET_POLL_ERR_OVERFLOW        = -12,
-    PREET_POLL_ERR_ALLOC           = -13
+    PREET_POLL_ERR_ALLOC           = -13,
+    PREET_POLL_ERR_EMPTY           = -14
 } preet_poll_status_t;
 
 /* Callback invoked when a complete, validated frame is received from a client. */
@@ -67,6 +69,18 @@ void preet_poll_destroy(preet_poll_server_t *srv);
  * queues, and invokes on_frame / on_disconnect synchronously.
  */
 int preet_poll_step(preet_poll_server_t *srv, int timeout_ms);
+
+/*
+ * Pop the next complete inbound frame queued in pull mode (when `on_frame == NULL`).
+ * Returns PREET_POLL_OK on success, PREET_POLL_ERR_EMPTY when no frame is queued,
+ * or PREET_UDS_ERR_BUFFER_TOO_SMALL (setting *out_len without dropping the frame)
+ * if `out_cap` is smaller than the frame payload length.
+ */
+int preet_poll_pop_frame(preet_poll_server_t *srv,
+                         uint64_t *out_conn_id,
+                         uint8_t *out_buf,
+                         size_t out_cap,
+                         size_t *out_len);
 
 /*
  * Enqueue a length-prefixed frame for `conn_id`.

@@ -334,3 +334,75 @@ test "sqlite_ffi persists settings across close and reopen" {
         }
     }
 }
+
+test "sqlite_ffi wal_checkpoint_truncate and sqlite3_backup recovery round-trip" {
+    provide { std.sys.Host, SqliteC } {
+        let src = "/tmp/preet_sqlite_ffi_backup_src.db"
+        let dst = "/tmp/preet_sqlite_ffi_backup_dst.db"
+        cleanup_db_files(src, "/tmp/preet_sqlite_ffi_backup_src.db-wal", "/tmp/preet_sqlite_ffi_backup_src.db-shm")
+        cleanup_db_files(dst, "/tmp/preet_sqlite_ffi_backup_dst.db-wal", "/tmp/preet_sqlite_ffi_backup_dst.db-shm")
+        defer {
+            cleanup_db_files(src, "/tmp/preet_sqlite_ffi_backup_src.db-wal", "/tmp/preet_sqlite_ffi_backup_src.db-shm")
+            cleanup_db_files(dst, "/tmp/preet_sqlite_ffi_backup_dst.db-wal", "/tmp/preet_sqlite_ffi_backup_dst.db-shm")
+        }
+
+        let store = try {
+            SqliteStore.open(src)?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+
+        try {
+            store.set_setting("settings.theme_id", "nocturne")?
+            store.set_setting("settings.volume_pct", "150")?
+            store.set_setting("state.queue", "1:trk_1:Raag Yaman|2:trk_2:Evening Raga")?
+            store.set_setting("state.playlists", "pl_1:Late Night:2")?
+            store.set_setting("state.offline_index", "trk_1:ExplicitlyRetained:4194304")?
+            store.set_theme_override("nocturne", "{\"accent_hue\":24}")?
+            store.wal_checkpoint_truncate()?
+            store.backup_to(dst)?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                store.close()
+                assert false
+                return
+            }
+        }
+        store.close()
+
+        // Reopen backup and confirm all settings, queue, playlists, offline index & theme overrides survived.
+        let restored = try {
+            SqliteStore.open(dst)?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+        defer { restored.close() }
+
+        try {
+            assert restored.user_version()? == 1
+            let theme = restored.get_setting("settings.theme_id")?
+            assert theme is .Some(t) && t == "nocturne"
+            let vol = restored.get_setting("settings.volume_pct")?
+            assert vol is .Some(v) && v == "150"
+            let q = restored.get_setting("state.queue")?
+            assert q is .Some(qv) && qv.contains("Raag Yaman")
+            let pl = restored.get_setting("state.playlists")?
+            assert pl is .Some(pv) && pv.contains("Late Night")
+            let off = restored.get_setting("state.offline_index")?
+            assert off is .Some(ov) && ov.contains("ExplicitlyRetained")
+            let ovr = restored.get_theme_override("nocturne")?
+            assert ovr is .Some(ov_json) && ov_json == "{\"accent_hue\":24}"
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+    }
+}

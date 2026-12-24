@@ -1,0 +1,342 @@
+namespace preet_updater;
+
+// C11 FFI bindings for `packages/services/updater/updater_lock.c` and
+// Rex-style atomic swap / rollback / SHA-256 verification runtime helpers.
+
+pub const UPD_OK: i32 = 0
+pub const UPD_ERR_INVALID_ARG: i32 = -1
+pub const UPD_ERR_LOCKED: i32 = -2
+pub const UPD_ERR_IO: i32 = -3
+pub const UPD_ERR_MISSING: i32 = -4
+
+pub extern service UpdaterLockC {
+    fn preet_updater_lock_acquire(lock_path: std.ffi.CStr, mut out_fd: i32) -> i32 = "preet_updater_lock_acquire";
+    fn preet_updater_lock_release(fd: i32) -> () = "preet_updater_lock_release";
+    fn preet_updater_atomic_swap(
+        staged_path: std.ffi.CStr,
+        target_path: std.ffi.CStr,
+        prev_path: std.ffi.CStr,
+    ) -> i32 = "preet_updater_atomic_swap";
+    fn preet_updater_rollback(
+        prev_path: std.ffi.CStr,
+        target_path: std.ffi.CStr,
+    ) -> i32 = "preet_updater_rollback";
+    fn preet_updater_ed25519_verify_hex(
+        public_key_hex: std.ffi.CStr,
+        msg: [u8],
+        signature_hex: std.ffi.CStr,
+    ) -> i32 = "preet_updater_ed25519_verify_hex";
+}
+
+priv fn upd_cstr(path: str) -> std.ffi.CStr needs { std.mem.Arena } fails { UpdateErr } {
+    try {
+        std.ffi.CStr.from_str(path)?
+    } catch {
+        std.Malformed { .. } => fail UpdateErr {
+            kind: .InvalidTransition,
+            message: "updater path contains embedded nul",
+        },
+    }
+}
+
+priv fn upd_err(rc: i32, ctx: str) -> UpdateErr {
+    match rc {
+        -2 => UpdateErr {
+            kind: .InvalidTransition,
+            message: "${ctx}: updater lock already held by another process",
+        },
+        -4 => UpdateErr {
+            kind: .InvalidTransition,
+            message: "${ctx}: required regular artifact file missing",
+        },
+        _ => UpdateErr {
+            kind: .InvalidTransition,
+            message: "${ctx}: updater filesystem operation failed",
+        },
+    }
+}
+
+/// Acquires an exclusive non-blocking process lock on `lock_path` (mode 0600, O_CLOEXEC).
+pub fn acquire_update_lock(lock_path: str) -> i32 needs { UpdaterLockC, std.mem.Arena } fails { UpdateErr } {
+    let c_path = upd_cstr(lock_path)?
+    let out_fd: i32 = -1
+    let rc = UpdaterLockC.preet_updater_lock_acquire(c_path, mut out_fd)
+    if rc != UPD_OK {
+        fail upd_err(rc, "lock_acquire")
+    }
+    out_fd
+}
+
+/// Releases an updater process lock safely.
+pub fn release_update_lock(fd: i32) -> () needs { UpdaterLockC } {
+    UpdaterLockC.preet_updater_lock_release(fd)
+}
+
+/// Atomically swaps `staged_path` into `target_path`, preserving previous binary at `prev_path`.
+pub fn atomic_swap_binary(
+    staged_path: str,
+    target_path: str,
+    prev_path: str,
+) -> () needs { UpdaterLockC, std.mem.Arena } fails { UpdateErr } {
+    let c_staged = upd_cstr(staged_path)?
+    let c_target = upd_cstr(target_path)?
+    let c_prev = upd_cstr(prev_path)?
+    let rc = UpdaterLockC.preet_updater_atomic_swap(c_staged, c_target, c_prev)
+    if rc != UPD_OK {
+        fail upd_err(rc, "atomic_swap")
+    }
+}
+
+/// Atomically restores `prev_path` back over `target_path`.
+pub fn rollback_binary(
+    prev_path: str,
+    target_path: str,
+) -> () needs { UpdaterLockC, std.mem.Arena } fails { UpdateErr } {
+    let c_prev = upd_cstr(prev_path)?
+    let c_target = upd_cstr(target_path)?
+    let rc = UpdaterLockC.preet_updater_rollback(c_prev, c_target)
+    if rc != UPD_OK {
+        fail upd_err(rc, "rollback")
+    }
+}
+
+// --- Pure-Blood SHA-256 (FIPS 180-4) for Rex-style artifact verification ---
+
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32 - n))
+}
+
+priv fn add32(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 0xFFFFFFFFu64).to_u32()
+}
+
+priv fn read_be32(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24)
+        | (data[off + 1].to_u32() << 16)
+        | (data[off + 2].to_u32() << 8)
+        | data[off + 3].to_u32()
+}
+
+priv fn push_hex32(mut out: std.bytes.Bytes, v: u32) {
+    let hex = "0123456789abcdef"
+    for idx in 0..8 {
+        let shift = (28 - idx * 4).to_u32()
+        let nib = ((v >> shift) & 15u32).to_u64()
+        out.push_byte(hex.byte(nib))
+    }
+}
+
+/// Computes lowercase hex SHA-256 digest of `payload` (FIPS 180-4).
+pub fn sha256_hex(payload: [u8]) -> str {
+    let k: [u32] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ]
+    let bit_len = payload.len() * 8
+    let buf = std.bytes.Bytes.with_capacity(payload.len() + 72)
+    for i in 0..payload.len() {
+        buf.push_byte(payload[i])
+    }
+    buf.push_byte(0x80u8)
+    while (buf.len() % 64) != 56 {
+        buf.push_byte(0u8)
+    }
+    buf.push_u64_be(bit_len)
+
+    let data = buf.view_of()
+    let h0: u32 = 0x6a09e667
+    let h1: u32 = 0xbb67ae85
+    let h2: u32 = 0x3c6ef372
+    let h3: u32 = 0xa54ff53a
+    let h4: u32 = 0x510e527f
+    let h5: u32 = 0x9b05688c
+    let h6: u32 = 0x1f83d9ab
+    let h7: u32 = 0x5be0cd19
+
+    let w: Vec<u32> = Vec.with_capacity(64)
+    for _ in 0..64 {
+        w.push(0u32)
+    }
+
+    let off: u64 = 0
+    while off < data.len() {
+        for i in 0..16 {
+            w[i] = read_be32(data, off + i * 4)
+        }
+        for i in 16..64 {
+            let s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+            let s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+            w[i] = add32(add32(w[i - 16], s0), add32(w[i - 7], s1))
+        }
+
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+
+        for i in 0..64 {
+            let S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+            let ch = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
+            let temp1 = add32(add32(add32(h, S1), ch), add32(k[i], w[i]))
+            let S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = add32(S0, maj)
+
+            h = g
+            g = f
+            f = e
+            e = add32(d, temp1)
+            d = c
+            c = b
+            b = a
+            a = add32(temp1, temp2)
+        }
+
+        h0 = add32(h0, a)
+        h1 = add32(h1, b)
+        h2 = add32(h2, c)
+        h3 = add32(h3, d)
+        h4 = add32(h4, e)
+        h5 = add32(h5, f)
+        h6 = add32(h6, g)
+        h7 = add32(h7, h)
+        off = off + 64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(64)
+    push_hex32(mut out, h0)
+    push_hex32(mut out, h1)
+    push_hex32(mut out, h2)
+    push_hex32(mut out, h3)
+    push_hex32(mut out, h4)
+    push_hex32(mut out, h5)
+    push_hex32(mut out, h6)
+    push_hex32(mut out, h7)
+    out.to_str() catch { std.Malformed { .. } => "0000000000000000000000000000000000000000000000000000000000000000" }
+}
+
+/// Constant-time hex digest comparison (returns false on mismatched length).
+pub fn constant_time_hex_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        let la = if ba >= 65 && ba <= 90 { ba + 32 } else { ba }
+        let lb = if bb >= 65 && bb <= 90 { bb + 32 } else { bb }
+        diff = diff | (la ^ lb)
+    }
+    diff == 0
+}
+
+/// Pluggable Ed25519 manifest signature verifier effect.
+pub service Ed25519Verifier {
+    fn verify(public_key_hex: str, message: [u8], signature_hex: str) -> bool;
+}
+
+/// Fail-closed default verifier until platform Ed25519 key material is provisioned.
+pub layer Ed25519Verifier.FailClosed: Ed25519Verifier {
+    fn verify(_public_key_hex: str, _message: [u8], _signature_hex: str) -> bool {
+        false
+    }
+}
+
+/// Pure-C11 RFC 8032 Ed25519 signature verifier layer (zero OpenSSL dependency).
+pub layer Ed25519Verifier.NativeC: Ed25519Verifier needs { UpdaterLockC, std.mem.Arena } {
+    fn verify(public_key_hex: str, message: [u8], signature_hex: str) -> bool {
+        let c_pk = try {
+            std.ffi.CStr.from_str(public_key_hex)?
+        } catch {
+            std.Malformed { .. } => return false,
+        }
+        let c_sig = try {
+            std.ffi.CStr.from_str(signature_hex)?
+        } catch {
+            std.Malformed { .. } => return false,
+        }
+        let rc = UpdaterLockC.preet_updater_ed25519_verify_hex(
+            c_pk,
+            message,
+            c_sig,
+        )
+        rc == UPD_OK
+    }
+}
+
+/// Verifies a signed manifest + artifact bytes using Ed25519 + SHA-256 before staging.
+pub fn verify_staged_artifact(
+    public_key_hex: str,
+    manifest_bytes: [u8],
+    signature_hex: str,
+    artifact_bytes: [u8],
+    expected_sha256_hex: str,
+    version: str,
+    version_code: u64,
+    channel: UpdateChannel,
+    platform: str,
+    protocol_major: u32,
+) -> ManifestInfo needs { Ed25519Verifier } {
+    let sig_ok = Ed25519Verifier.verify(public_key_hex, manifest_bytes, signature_hex)
+    let actual_sha = sha256_hex(artifact_bytes)
+    let sha_ok = expected_sha256_hex.len() == 64 && constant_time_hex_eq(actual_sha, expected_sha256_hex)
+    ManifestInfo {
+        version: version.clone(),
+        version_code,
+        channel,
+        platform: platform.clone(),
+        protocol_major,
+        signature_verified: sig_ok,
+        sha256_verified: sha_ok,
+    }
+}
+
+/// Executes a Rex-style locked activation & offline health-probe flow:
+/// acquires process lock -> swaps staged binary into target -> runs offline health probe ->
+/// commits on pass or atomically rolls back + records `blocked_version_code` after threshold.
+pub fn execute_locked_activation(
+    state: UpdateState,
+    lock_path: str,
+    staged_path: str,
+    target_path: str,
+    prev_path: str,
+    probes: [HealthProbe],
+) -> UpdateState needs { UpdaterLockC, std.mem.Arena } fails { UpdateErr } {
+    let fd = acquire_update_lock(lock_path)?
+    defer { release_update_lock(fd) }
+
+    let st_act = apply_event(state, .CheckpointFlushed)?
+    let swap_ok = try {
+        atomic_swap_binary(staged_path, target_path, prev_path)?
+        true
+    } catch {
+        UpdateErr { .. } => false,
+    }
+    if !swap_ok {
+        return apply_event(st_act, .InstallFailed)?
+    }
+
+    let cur = apply_event(st_act, .ActivationCompleted)?
+    for i in 0..probes.len() {
+        cur = evaluate_health_probe(cur, probes[i])?
+        if cur.phase == .Committed {
+            return cur
+        }
+        if cur.phase == .RolledBack {
+            rollback_binary(prev_path, target_path)?
+            return cur
+        }
+    }
+    cur
+}

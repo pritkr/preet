@@ -9,6 +9,8 @@ pub const QUEUE_DRAWER_MAX_WIDTH_DP: u32 = 420
 pub const DOWNLOAD_REFRESH_MAX_HZ: u32 = 4
 pub const OFFLINE_PART_SWEEP_HOURS: u64 = 24
 pub const UPDATE_AUTO_CHECK_REQUESTS_PER_DAY: u32 = 4
+pub const UPDATE_PILL_WIDTH_DP: u32 = 160
+pub const UPDATE_PILL_HEIGHT_DP: u32 = 32
 pub const KAWARP_SHARED_RENDERER_COUNT: u32 = 1
 
 pub fn has_valid_hit_target(dp: u32) -> bool {
@@ -578,6 +580,39 @@ pub struct UpdateSettingsModel {
     pub hit_target_dp: u32,
 }
 
+/// Reserved 160x32dp chrome slot for the optional "Restart to update" pill.
+/// Always reserved in layout (zero CLS) and only visible when staged/ready.
+pub struct UpdatePillSlot {
+    pub width_dp: u32,
+    pub height_dp: u32,
+    pub slot_reserved: bool,
+    pub visible: bool,
+    pub label: str,
+    pub zero_cls: bool,
+    pub forces_mid_song_restart: bool,
+}
+
+pub fn build_update_pill_slot(model: UpdateSettingsModel) -> UpdatePillSlot {
+    UpdatePillSlot {
+        width_dp: UPDATE_PILL_WIDTH_DP,
+        height_dp: UPDATE_PILL_HEIGHT_DP,
+        slot_reserved: true,
+        visible: model.phase == .ReadyToRestart,
+        label: "Restart to update",
+        zero_cls: true,
+        forces_mid_song_restart: false,
+    }
+}
+
+pub fn is_update_pill_slot_safe(slot: UpdatePillSlot) -> bool {
+    slot.width_dp == UPDATE_PILL_WIDTH_DP
+        && slot.height_dp == UPDATE_PILL_HEIGHT_DP
+        && slot.slot_reserved
+        && slot.zero_cls
+        && !slot.forces_mid_song_restart
+        && slot.label == "Restart to update"
+}
+
 pub struct SettingsScreenModel {
     pub active_section: SettingsSection,
     pub sections: [SettingsSection; 7],
@@ -1087,3 +1122,525 @@ pub fn is_queue_drawer_safe(model: QueueDrawerModel) -> bool {
         .None => true,
     }
 }
+
+// --- 5. Desktop Viewport Geometry (1440x900, 1024x700, 800x600) ---
+
+pub const SIDEBAR_EXPANDED_DP: u32 = 232
+pub const SIDEBAR_RAIL_DP: u32 = 72
+pub const DESKTOP_GRID_INSET_DP: u32 = 32
+pub const DESKTOP_GRID_GUTTER_DP: u32 = 20
+pub const DESKTOP_TILE_MIN_DP: u32 = 168
+pub const NOW_PLAYING_ARTWORK_SPLIT_PCT: u32 = 44
+pub const NOW_PLAYING_LYRICS_SPLIT_PCT: u32 = 56
+pub const VOLUME_REFERENCE_MARK_PCT: u16 = 100
+pub const MAX_VOLUME_BOOST_PCT: u16 = 200
+pub const LYRIC_ANCHOR_SYNC_P95_BUDGET_MS: u32 = 50
+pub const LIBRARY_EMPTY_TITLE: str = "Your library is empty"
+pub const LIBRARY_EMPTY_CTA: str = "Add music folder"
+
+@derive(Copy, Eq, Show)
+pub struct DesktopViewport {
+    pub width_dp: u32,
+    pub height_dp: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DesktopLayout {
+    pub viewport: DesktopViewport,
+    pub sidebar_width_dp: u32,
+    pub sidebar_expanded: bool,
+    pub content_width_dp: u32,
+    pub grid_columns: u32,
+    pub dock_width_dp: u32,
+    pub now_playing_artwork_pct: u32,
+    pub now_playing_lyrics_pct: u32,
+    pub has_overflow: bool,
+}
+
+pub fn compute_desktop_layout(width_dp: u32, height_dp: u32) -> DesktopLayout {
+    let sidebar_expanded = width_dp >= 1200
+    let sidebar_width_dp = if sidebar_expanded { SIDEBAR_EXPANDED_DP } else { SIDEBAR_RAIL_DP }
+    let content_width_dp = if width_dp > sidebar_width_dp { width_dp - sidebar_width_dp } else { 0 }
+    let usable_grid = if content_width_dp > DESKTOP_GRID_INSET_DP * 2 {
+        content_width_dp - DESKTOP_GRID_INSET_DP * 2
+    } else {
+        0
+    }
+    let stride = DESKTOP_TILE_MIN_DP + DESKTOP_GRID_GUTTER_DP
+    let raw_cols = (usable_grid + DESKTOP_GRID_GUTTER_DP) / stride
+    let grid_columns = std.num.max(std.num.min(raw_cols, 6), 1)
+    let max_dock = if width_dp > 32 { width_dp - 32 } else { width_dp }
+    let dock_width_dp = std.num.min(max_dock, 1120)
+    DesktopLayout {
+        viewport: DesktopViewport { width_dp, height_dp },
+        sidebar_width_dp,
+        sidebar_expanded,
+        content_width_dp,
+        grid_columns,
+        dock_width_dp,
+        now_playing_artwork_pct: NOW_PLAYING_ARTWORK_SPLIT_PCT,
+        now_playing_lyrics_pct: NOW_PLAYING_LYRICS_SPLIT_PCT,
+        has_overflow: sidebar_width_dp + content_width_dp > width_dp || dock_width_dp > width_dp,
+    }
+}
+
+// --- 6. Home / Explore Screen ---
+
+pub struct HomeShelfModel {
+    pub shelf_id: str,
+    pub title: str,
+    pub item_count: u32,
+    pub show_all_target: str,
+    pub tile_surface: VirtualListSurface,
+    pub hit_target_dp: u32,
+}
+
+pub struct HomeExploreScreenModel {
+    pub layout: DesktopLayout,
+    pub shelves: Vec<HomeShelfModel>,
+    pub scroll_offset_dp: u32,
+    pub partial_failure_banner: Option<str>,
+    pub uses_secondary_kawarp: bool,
+    pub line_height_ratio: f32,
+    pub rtl_safe: bool,
+}
+
+pub fn build_home_shelf(
+    shelf_id: str,
+    title: str,
+    item_count: u32,
+    show_all_target: str,
+) -> HomeShelfModel {
+    HomeShelfModel {
+        shelf_id: shelf_id.clone(),
+        title: title.clone(),
+        item_count,
+        show_all_target: show_all_target.clone(),
+        tile_surface: virtual_list_surface(),
+        hit_target_dp: MIN_HIT_TARGET_DP,
+    }
+}
+
+pub fn build_home_explore_screen(
+    width_dp: u32,
+    height_dp: u32,
+    move shelves: Vec<HomeShelfModel>,
+    scroll_offset_dp: u32,
+    partial_failure_banner: Option<str>,
+) -> HomeExploreScreenModel {
+    HomeExploreScreenModel {
+        layout: compute_desktop_layout(width_dp, height_dp),
+        shelves,
+        scroll_offset_dp,
+        partial_failure_banner: match partial_failure_banner {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        uses_secondary_kawarp: false,
+        line_height_ratio: DEVANAGARI_MIN_LINE_HEIGHT,
+        rtl_safe: true,
+    }
+}
+
+pub fn is_home_explore_safe(model: HomeExploreScreenModel) -> bool {
+    if model.layout.has_overflow
+        || model.uses_secondary_kawarp
+        || model.line_height_ratio < DEVANAGARI_MIN_LINE_HEIGHT
+        || !model.rtl_safe
+    {
+        return false
+    }
+    for shelf in model.shelves {
+        if !has_valid_hit_target(shelf.hit_target_dp)
+            || !is_virtual_list_surface_safe(shelf.tile_surface)
+        {
+            return false
+        }
+    }
+    true
+}
+
+// --- 7. Search Screen (keyboard focus, clear, empty/loading/loaded/error, stale rev drop) ---
+
+@derive(Copy, Eq, Show)
+pub enum SearchLoadState {
+    Empty,
+    Loading,
+    Loaded,
+    Error,
+}
+
+pub struct SearchScreenModel {
+    pub query: str,
+    pub focused: bool,
+    pub ime_composing: bool,
+    pub debounce_ms: u32,
+    pub active_rev: u64,
+    pub load_state: SearchLoadState,
+    pub result_count: u32,
+    pub error_message: Option<str>,
+    pub row_surface: VirtualListSurface,
+    pub hit_target_dp: u32,
+    pub uses_secondary_kawarp: bool,
+    pub line_height_ratio: f32,
+    pub rtl_safe: bool,
+}
+
+pub fn build_search_screen() -> SearchScreenModel {
+    SearchScreenModel {
+        query: "",
+        focused: false,
+        ime_composing: false,
+        debounce_ms: 180,
+        active_rev: 0,
+        load_state: .Empty,
+        result_count: 0,
+        error_message: .None,
+        row_surface: virtual_list_surface(),
+        hit_target_dp: MIN_HIT_TARGET_DP,
+        uses_secondary_kawarp: false,
+        line_height_ratio: DEVANAGARI_MIN_LINE_HEIGHT,
+        rtl_safe: true,
+    }
+}
+
+pub fn search_focus(model: SearchScreenModel, focused: bool) -> SearchScreenModel {
+    SearchScreenModel {
+        query: model.query.clone(),
+        focused,
+        ime_composing: model.ime_composing,
+        debounce_ms: model.debounce_ms,
+        active_rev: model.active_rev,
+        load_state: model.load_state,
+        result_count: model.result_count,
+        error_message: match model.error_message { .Some(e) => .Some(e.clone()), .None => .None },
+        row_surface: model.row_surface,
+        hit_target_dp: model.hit_target_dp,
+        uses_secondary_kawarp: false,
+        line_height_ratio: model.line_height_ratio,
+        rtl_safe: model.rtl_safe,
+    }
+}
+
+pub fn search_clear(model: SearchScreenModel) -> SearchScreenModel {
+    SearchScreenModel {
+        query: "",
+        focused: model.focused,
+        ime_composing: false,
+        debounce_ms: model.debounce_ms,
+        active_rev: model.active_rev + 1,
+        load_state: .Empty,
+        result_count: 0,
+        error_message: .None,
+        row_surface: model.row_surface,
+        hit_target_dp: model.hit_target_dp,
+        uses_secondary_kawarp: false,
+        line_height_ratio: model.line_height_ratio,
+        rtl_safe: model.rtl_safe,
+    }
+}
+
+pub fn search_begin_query(model: SearchScreenModel, query: str) -> SearchScreenModel {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return search_clear(model)
+    }
+    SearchScreenModel {
+        query: query.clone(),
+        focused: true,
+        ime_composing: false,
+        debounce_ms: model.debounce_ms,
+        active_rev: model.active_rev + 1,
+        load_state: .Loading,
+        result_count: 0,
+        error_message: .None,
+        row_surface: model.row_surface,
+        hit_target_dp: model.hit_target_dp,
+        uses_secondary_kawarp: false,
+        line_height_ratio: model.line_height_ratio,
+        rtl_safe: model.rtl_safe,
+    }
+}
+
+/// Applies an async search result only if `response_rev == model.active_rev` (drops stale responses).
+pub fn search_apply_response(
+    model: SearchScreenModel,
+    response_rev: u64,
+    result_count: u32,
+    error_message: Option<str>,
+) -> SearchScreenModel {
+    if response_rev != model.active_rev {
+        return SearchScreenModel {
+            query: model.query.clone(),
+            focused: model.focused,
+            ime_composing: model.ime_composing,
+            debounce_ms: model.debounce_ms,
+            active_rev: model.active_rev,
+            load_state: model.load_state,
+            result_count: model.result_count,
+            error_message: match model.error_message { .Some(e) => .Some(e.clone()), .None => .None },
+            row_surface: model.row_surface,
+            hit_target_dp: model.hit_target_dp,
+            uses_secondary_kawarp: false,
+            line_height_ratio: model.line_height_ratio,
+            rtl_safe: model.rtl_safe,
+        }
+    }
+    let next_state: SearchLoadState = match error_message {
+        .Some(_) => .Error,
+        .None => if result_count == 0 { .Empty } else { .Loaded },
+    }
+    SearchScreenModel {
+        query: model.query.clone(),
+        focused: model.focused,
+        ime_composing: model.ime_composing,
+        debounce_ms: model.debounce_ms,
+        active_rev: model.active_rev,
+        load_state: next_state,
+        result_count,
+        error_message: match error_message {
+            .Some(e) => .Some(e.clone()),
+            .None => .None,
+        },
+        row_surface: model.row_surface,
+        hit_target_dp: model.hit_target_dp,
+        uses_secondary_kawarp: false,
+        line_height_ratio: model.line_height_ratio,
+        rtl_safe: model.rtl_safe,
+    }
+}
+
+pub fn is_search_screen_safe(model: SearchScreenModel) -> bool {
+    has_valid_hit_target(model.hit_target_dp)
+        && is_virtual_list_surface_safe(model.row_surface)
+        && !model.uses_secondary_kawarp
+        && model.line_height_ratio >= DEVANAGARI_MIN_LINE_HEIGHT
+        && model.rtl_safe
+}
+
+// --- 8. Library Empty State & Sibling `.lrc` Sidecar Discovery ---
+
+pub struct LibraryEmptyState {
+    pub visible: bool,
+    pub title: str,
+    pub sole_cta_label: str,
+    pub cta_hit_target_dp: u32,
+}
+
+pub fn library_empty_state(folder_count: u64) -> LibraryEmptyState {
+    LibraryEmptyState {
+        visible: folder_count == 0,
+        title: LIBRARY_EMPTY_TITLE,
+        sole_cta_label: LIBRARY_EMPTY_CTA,
+        cta_hit_target_dp: MIN_HIT_TARGET_DP,
+    }
+}
+
+pub struct SidecarLyricDiscovery {
+    pub audio_path: str,
+    pub sidecar_lrc_path: str,
+    pub has_sidecar_lrc: bool,
+}
+
+/// Derives the sibling `.lrc` sidecar path for a local audio file (e.g. `/music/raag.flac` -> `/music/raag.lrc`).
+pub fn derive_sidecar_lrc_path(audio_path: str) -> str {
+    let n = audio_path.len()
+    if n == 0 {
+        return ""
+    }
+    let last_dot: Option<u64> = .None
+    let last_sep: Option<u64> = .None
+    for i in 0..n {
+        let b = audio_path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = .Some(i)
+        } else if b == 46u8 {
+            last_dot = .Some(i)
+        }
+    }
+    let stem_end: u64 = match last_dot {
+        .Some(dot_idx) => {
+            let valid_ext = match last_sep {
+                .Some(sep_idx) => dot_idx > sep_idx + 1,
+                .None => dot_idx > 0,
+            }
+            if valid_ext { dot_idx } else { n }
+        },
+        .None => n,
+    }
+    let out = audio_path[0..stem_end].clone()
+    out.push(".lrc")
+    out
+}
+
+pub fn build_sidecar_discovery(audio_path: str, exists: bool) -> SidecarLyricDiscovery {
+    SidecarLyricDiscovery {
+        audio_path: audio_path.clone(),
+        sidecar_lrc_path: derive_sidecar_lrc_path(audio_path),
+        has_sidecar_lrc: exists,
+    }
+}
+
+// --- 9. Full Lyrics View (whole-word Devanagari-safe, solid InkRamp, <=50ms p95 anchor sync) ---
+
+pub struct FullLyricsViewModel {
+    pub active_line: LyricLineModel,
+    pub viewport_anchor_ratio: f32,
+    pub manual_scroll_suspend_ms: u32,
+    pub show_resume_sync: bool,
+    pub anchor_sync_error_ms: u32,
+    pub uses_secondary_kawarp: bool,
+    pub rtl_safe: bool,
+}
+
+pub fn within_lyric_sync_budget(anchor_sync_error_ms: u32) -> bool {
+    anchor_sync_error_ms <= LYRIC_ANCHOR_SYNC_P95_BUDGET_MS
+}
+
+pub fn build_full_lyrics_view(
+    move active_line: LyricLineModel,
+    show_resume_sync: bool,
+    anchor_sync_error_ms: u32,
+) -> FullLyricsViewModel {
+    FullLyricsViewModel {
+        active_line,
+        viewport_anchor_ratio: 0.38,
+        manual_scroll_suspend_ms: 5000,
+        show_resume_sync,
+        anchor_sync_error_ms,
+        uses_secondary_kawarp: false,
+        rtl_safe: true,
+    }
+}
+
+pub fn is_full_lyrics_view_safe(view: FullLyricsViewModel) -> bool {
+    is_lyric_line_safe(view.active_line)
+        && !view.uses_secondary_kawarp
+        && view.rtl_safe
+        && within_lyric_sync_budget(view.anchor_sync_error_ms)
+}
+
+// --- 10. Per-Device Audio Boost Opt-In + 100% Reference Mark & Live GR Indicator ---
+
+pub struct DeviceBoostOptIn {
+    pub device_id: str,
+    pub label: str,
+    pub boost_enabled: bool,
+    pub max_gain_pct: u16,
+    pub hit_target_dp: u32,
+}
+
+pub fn build_device_boost_opt_in(
+    device_id: str,
+    label: str,
+    boost_enabled: bool,
+) -> DeviceBoostOptIn {
+    let max_gain_pct: u16 = if boost_enabled { MAX_VOLUME_BOOST_PCT } else { VOLUME_REFERENCE_MARK_PCT }
+    DeviceBoostOptIn {
+        device_id: device_id.clone(),
+        label: label.clone(),
+        boost_enabled,
+        max_gain_pct,
+        hit_target_dp: MIN_HIT_TARGET_DP,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct VolumeControlModel {
+    pub volume_pct: u16,
+    pub reference_mark_pct: u16,
+    pub is_boosted: bool,
+    pub gr_millidb: i32,
+    pub limiter_active: bool,
+}
+
+pub fn volume_keyboard_reset_100() -> u16 {
+    VOLUME_REFERENCE_MARK_PCT
+}
+
+pub fn build_volume_control(requested_pct: u16, gr_db: f32) -> VolumeControlModel {
+    let clamped = std.num.min(requested_pct, MAX_VOLUME_BOOST_PCT)
+    let safe_gr = if gr_db > 0.0 || gr_db != gr_db { 0.0 } else { gr_db }
+    let gr_millidb = (safe_gr * 1000.0).to_i32()
+    VolumeControlModel {
+        volume_pct: clamped,
+        reference_mark_pct: VOLUME_REFERENCE_MARK_PCT,
+        is_boosted: clamped > VOLUME_REFERENCE_MARK_PCT,
+        gr_millidb,
+        limiter_active: gr_millidb < 0,
+    }
+}
+
+// --- 11. OPML & NewPipe Import Preview (N33 immutable plan + (source_kind, external_id) dedupe) ---
+
+pub struct ImportPreviewModel {
+    pub plan: preet_features.ImportPlan,
+    pub new_item_count: u64,
+    pub already_present_count: u64,
+    pub duplicate_in_file_count: u64,
+    pub row_surface: VirtualListSurface,
+    pub hit_target_dp: u32,
+    pub uses_secondary_kawarp: bool,
+    pub line_height_ratio: f32,
+    pub rtl_safe: bool,
+}
+
+/// Builds an immutable N33 OPML/NewPipe import preview with `(source_kind, external_id)` dedupe counts.
+pub fn build_import_preview_model(
+    raw: str,
+    format: preet_features.ImportFormat,
+    existing_keys: [str],
+) -> ImportPreviewModel fails { preet_contract.ParseErr } {
+    let plan = preet_features.build_import_plan(raw, format)?
+    let existing: std.Set<str> = std.Set.new()
+    for i in 0..existing_keys.len() {
+        let k = existing_keys[i].trim()
+        if !k.is_empty() {
+            let _ = existing.insert(k)
+        }
+    }
+    let already_present: u64 = 0
+    let new_items: u64 = 0
+    for i in 0..plan.entries.len() {
+        let key = preet_features.canonical_import_key(format, plan.entries[i].feed_url)
+        if existing.contains(key) {
+            already_present = already_present + 1
+        } else {
+            new_items = new_items + 1
+        }
+    }
+    let dup_in_file = plan.duplicate_count
+    ImportPreviewModel {
+        plan,
+        new_item_count: new_items,
+        already_present_count: already_present,
+        duplicate_in_file_count: dup_in_file,
+        row_surface: virtual_list_surface(),
+        hit_target_dp: MIN_HIT_TARGET_DP,
+        uses_secondary_kawarp: false,
+        line_height_ratio: DEVANAGARI_MIN_LINE_HEIGHT,
+        rtl_safe: true,
+    }
+}
+
+/// Applies an N33 import preview verifying immutable `import_plan_id` and `plan_hash`.
+pub fn apply_import_preview(
+    model: ImportPreviewModel,
+    expected_plan_id: str,
+    expected_plan_hash: str,
+    existing_keys: [str],
+) -> preet_features.ImportCommitResult fails { preet_contract.ParseErr } {
+    preet_features.commit_import_plan(model.plan, expected_plan_id, expected_plan_hash, existing_keys)?
+}
+
+pub fn is_import_preview_safe(model: ImportPreviewModel) -> bool {
+    !model.plan.import_plan_id.is_empty()
+        && !model.plan.plan_hash.is_empty()
+        && has_valid_hit_target(model.hit_target_dp)
+        && is_virtual_list_surface_safe(model.row_surface)
+        && !model.uses_secondary_kawarp
+        && model.line_height_ratio >= DEVANAGARI_MIN_LINE_HEIGHT
+        && model.rtl_safe
+}
+
+

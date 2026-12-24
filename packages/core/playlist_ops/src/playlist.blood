@@ -154,3 +154,16 @@ pub fn move_item(items: [PlaylistItem], from_idx: u64, to_idx: u64) -> Vec<Playl
     }
     out
 }
+
+/// Remove every entry matching `track_id`, preserving relative order.
+/// Removing a missing `track_id` is a safe no-op returning a cloned copy.
+pub fn remove_by_track_id(items: [PlaylistItem], track_id: str) -> Vec<PlaylistItem> {
+    let out: Vec<PlaylistItem> = Vec.with_capacity(items.len())
+    for item in items {
+        if (item.track_id != track_id) {
+            out.push(clone_item(item))
+        }
+    }
+    out
+}
+

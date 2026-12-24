@@ -162,3 +162,62 @@ test "listen connect accept send_frame recv_frame round-trip" {
         let _ = cleanup_sock(TEST_SOCK_PATH)
     }
 }
+
+priv const TEST_POLL_SOCK_PATH: str = "/tmp/preet_uds_poll_ffi_test.sock"
+
+test "poll_server serves two simultaneous UDS clients with broadcast and N38 epoch/state_rev" {
+    provide { std.sys.Host, std.mem.Arena, UdsC, UdsPollC } {
+        let _ = cleanup_sock(TEST_POLL_SOCK_PATH)
+        let listen_fd = listen(TEST_POLL_SOCK_PATH, 8)?
+        let srv = poll_server_create(listen_fd, 42u64)?
+
+        assert poll_daemon_epoch(srv) == 42u64
+        assert poll_state_rev(srv) == 0u64
+        assert poll_client_count(srv) == 0u64
+        assert poll_dropped_overflow(srv) == 0u64
+
+        // Connect two simultaneous clients on the same listening UDS socket.
+        let client_a = connect(TEST_POLL_SOCK_PATH)?
+        let client_b = connect(TEST_POLL_SOCK_PATH)?
+
+        poll_step(srv, 50)?
+        assert poll_client_count(srv) == 2u64
+
+        let rev1 = poll_next_state_rev(srv)
+        let rev2 = poll_next_state_rev(srv)
+        assert rev1 == 1u64
+        assert rev2 == 2u64
+        assert poll_state_rev(srv) == 2u64
+
+        // Broadcast a semantic event (event_kind = 0) to both clients and flush via poll_step.
+        let msg = std.bytes.of_str("broadcast:state_rev=2")
+        poll_broadcast(srv, msg.view_of(), 0u32, 0u64)?
+        poll_step(srv, 50)?
+
+        let buf_a: Vec<u8> = Vec.with_capacity(64)
+        let buf_b: Vec<u8> = Vec.with_capacity(64)
+        for _ in 0..64 {
+            buf_a.push(0u8)
+            buf_b.push(0u8)
+        }
+        let len_a = recv_frame(client_a, mut buf_a.items.slice_mut(0, 64))?
+        let len_b = recv_frame(client_b, mut buf_b.items.slice_mut(0, 64))?
+        assert len_a == msg.len()
+        assert len_b == msg.len()
+        assert buf_a[0] == 0x62u8 // 'b'
+        assert buf_b[0] == 0x62u8 // 'b'
+
+        // Disconnect client_a and verify server detects EOF cleanly while client_b remains connected.
+        close(client_a)
+        poll_step(srv, 50)?
+        assert poll_client_count(srv) == 1u64
+
+        close(client_b)
+        poll_server_destroy(mut srv)
+        // Double destroy must be safe and report 0 for counters.
+        poll_server_destroy(mut srv)
+        assert poll_client_count(srv) == 0u64
+        assert poll_next_state_rev(srv) == 0u64
+        let _ = cleanup_sock(TEST_POLL_SOCK_PATH)
+    }
+}

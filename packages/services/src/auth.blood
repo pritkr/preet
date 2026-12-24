@@ -1,0 +1,277 @@
+namespace preet_services;
+
+// Account, Brand Account, AuthMode isolation, and OS Vault cookie session management.
+// Fixes all 7 Raag auth defects:
+// - Single RFC 6265 CookieStore + single SAPISIDHASH format (never space-joined triples)
+// - Brand Account isolation (`X-Goog-PageId` / `X-Goog-AuthUser` + `account_generation` bump)
+// - Strict `AuthMode` isolation (`AnonymousOnly` clients never receive cookies/Authorization)
+// - Encrypted OS vault persistence via `SecretVault` + volatile zeroization of transient buffers.
+
+pub const DEFAULT_AUTH_ORIGIN: str = "https://music.youtube.com"
+pub const DEFAULT_AUTH_HOST: str = "music.youtube.com"
+pub const VAULT_SESSION_KEY_PREFIX: str = "preet.auth.session."
+
+pub struct AccountProfile {
+    pub account_id: str,
+    pub auth_user_index: u32,
+    pub brand_page_id: Option<str>,
+    pub account_generation: u64,
+}
+
+pub struct AuthSessionState {
+    pub active_account: Option<AccountProfile>,
+    pub account_generation: u64,
+    pub signed_in: bool,
+}
+
+pub fn AuthSessionState.anonymous() -> AuthSessionState {
+    AuthSessionState {
+        active_account: .None,
+        account_generation: 1u64,
+        signed_in: false,
+    }
+}
+
+pub struct AuthHeader {
+    pub name: str,
+    pub value: str,
+}
+
+/// Switches to a personal or Brand Account profile, always bumping `account_generation`
+/// so all caches/queues/playback state invalidate cleanly on account switch.
+pub fn switch_account(
+    prev: AuthSessionState,
+    account_id: str,
+    auth_user_index: u32,
+    brand_page_id: Option<str>,
+) -> AuthSessionState fails { preet_contract.AuthErr } {
+    if account_id.trim().is_empty() {
+        fail preet_contract.AuthErr {
+            kind: .MissingCookies,
+            message: "account_id must not be empty",
+        }
+    }
+    let clean_brand: Option<str> = match brand_page_id {
+        .Some(raw) => {
+            let t = raw.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        },
+        .None => .None,
+    }
+    let next_gen = prev.account_generation + 1u64
+    AuthSessionState {
+        active_account: .Some(AccountProfile {
+            account_id: account_id.trim(),
+            auth_user_index,
+            brand_page_id: clean_brand,
+            account_generation: next_gen,
+        }),
+        account_generation: next_gen,
+        signed_in: true,
+    }
+}
+
+/// Signs out, clears the in-memory `CookieStore`, deletes the vault blob, and bumps `account_generation`.
+pub fn sign_out(
+    prev: AuthSessionState,
+    account_id: str,
+) -> AuthSessionState needs { CookieStore, SecretVault } fails { preet_contract.AuthErr } {
+    CookieStore.clear()?
+    if !account_id.trim().is_empty() {
+        let key = "${VAULT_SESSION_KEY_PREFIX}${account_id.trim()}"
+        let _ = SecretVault.delete(key)?
+    }
+    AuthSessionState {
+        active_account: .None,
+        account_generation: prev.account_generation + 1u64,
+        signed_in: false,
+    }
+}
+
+/// Enforces `AuthMode` isolation for an InnerTube client and builds outbound auth headers
+/// (`Cookie`, `Authorization: SAPISIDHASH ...`, `X-Goog-AuthUser`, and `X-Goog-PageId` for Brand Accounts).
+/// Returns an empty list for `AnonymousOnly` clients (or fails with `ForbiddenAnonymousClient` if
+/// `require_auth` is true on an anonymous-only client).
+pub fn build_auth_headers_for_client(
+    session: AuthSessionState,
+    client: preet_contract.InnerTubeClientId,
+    requested_mode: preet_contract.AuthMode,
+    host: str,
+    origin: str,
+    now_ms: u64,
+) -> Vec<AuthHeader> needs { CookieStore } fails { preet_contract.AuthErr } {
+    let cap = preet_contract.max_allowed_auth_mode(client)
+    if cap == .AnonymousOnly {
+        if requested_mode == .CookiesRequired {
+            fail preet_contract.AuthErr {
+                kind: .ForbiddenAnonymousClient,
+                message: "credentials forbidden on anonymous-only InnerTube client",
+            }
+        }
+        return []
+    }
+    if requested_mode == .AnonymousOnly || !session.signed_in {
+        if requested_mode == .CookiesRequired {
+            fail preet_contract.AuthErr {
+                kind: .MissingCookies,
+                message: "signed-in cookie session required",
+            }
+        }
+        return []
+    }
+    if !has_valid_session(host, now_ms)? {
+        if requested_mode == .CookiesRequired {
+            fail preet_contract.AuthErr {
+                kind: .ExpiredSession,
+                message: "SAPISID/SID cookie session missing or expired",
+            }
+        }
+        return []
+    }
+
+    let cookies = CookieStore.cookies_for(host, "/", now_ms)?
+    let cookie_hdr = build_cookie_header(cookies)
+    if cookie_hdr.is_empty() {
+        fail preet_contract.AuthErr {
+            kind: .MissingCookies,
+            message: "no matching cookies for host",
+        }
+    }
+
+    let sapisid_val = match CookieStore.get(host, "/", "SAPISID", now_ms)? {
+        .Some(c) => c.value,
+        .None => match CookieStore.get(host, "/", "__Secure-3PAPISID", now_ms)? {
+            .Some(c) => c.value,
+            .None => match CookieStore.get(host, "/", "__Secure-1PAPISID", now_ms)? {
+                .Some(c) => c.value,
+                .None => "",
+            },
+        },
+    }
+    if sapisid_val.is_empty() {
+        fail preet_contract.AuthErr {
+            kind: .MissingCookies,
+            message: "SAPISID cookie required for SAPISIDHASH",
+        }
+    }
+
+    let out: Vec<AuthHeader> = [
+        AuthHeader { name: "Cookie", value: cookie_hdr },
+        AuthHeader { name: "Authorization", value: sapisid_auth_header(sapisid_val, origin, now_ms) },
+        AuthHeader { name: "Origin", value: origin.clone() },
+    ]
+    match session.active_account {
+        .Some(acct) => {
+            out.push(AuthHeader { name: "X-Goog-AuthUser", value: "${acct.auth_user_index}" })
+            match acct.brand_page_id {
+                .Some(page_id) => {
+                    out.push(AuthHeader { name: "X-Goog-PageId", value: page_id.clone() })
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+/// Persists the serialized `Cookie` header snapshot for `account_id` into `SecretVault`
+/// and zeroizes the temporary byte buffer immediately via `VaultC.preet_vault_zeroize`.
+pub fn persist_session_to_vault(
+    account_id: str,
+    host: str,
+    now_ms: u64,
+) -> () needs { CookieStore, SecretVault, VaultC } fails { preet_contract.AuthErr } {
+    if account_id.trim().is_empty() {
+        fail preet_contract.AuthErr {
+            kind: .VaultUnavailable,
+            message: "account_id must not be empty",
+        }
+    }
+    let cookies = CookieStore.cookies_for(host, "/", now_ms)?
+    let serialized = build_cookie_header(cookies)
+    if serialized.is_empty() {
+        fail preet_contract.AuthErr {
+            kind: .MissingCookies,
+            message: "cannot persist empty cookie session",
+        }
+    }
+    let buf = std.bytes.of_str(serialized)
+    let key = "${VAULT_SESSION_KEY_PREFIX}${account_id.trim()}"
+    let put_res = try {
+        SecretVault.put(key, buf.view_of())?
+        true
+    } catch {
+        err => {
+            let n = buf.len()
+            zeroize_bytes(mut buf.items.slice_mut(0, n))
+            fail err
+        },
+    }
+    let n = buf.len()
+    zeroize_bytes(mut buf.items.slice_mut(0, n))
+    let _ = put_res
+}
+
+/// Restores a persisted cookie session from `SecretVault` into `CookieStore`
+/// (as Secure, HttpOnly, SameSite=Lax cookies on `.youtube.com`) and zeroizes the transient buffer.
+pub fn restore_session_from_vault(
+    account_id: str,
+    domain: str,
+    now_ms: u64,
+) -> bool needs { CookieStore, SecretVault, VaultC } fails { preet_contract.AuthErr } {
+    let key = "${VAULT_SESSION_KEY_PREFIX}${account_id.trim()}"
+    let .Some(buf) = SecretVault.get(key)? else {
+        return false
+    }
+    let n = buf.len()
+    let raw = try {
+        std.text.from_utf8_slice(buf.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            zeroize_bytes(mut buf.items.slice_mut(0, n))
+            fail preet_contract.AuthErr {
+                kind: .VaultUnavailable,
+                message: "vault session blob is not valid utf-8",
+            }
+        },
+    }
+    zeroize_bytes(mut buf.items.slice_mut(0, n))
+
+    let parts = raw.split(";")
+    let count: u64 = 0
+    for i in 0..parts.len() {
+        let pair = parts[i].trim()
+        if pair.is_empty() {
+            continue
+        }
+        let eq_opt: Option<u64> = try {
+            .Some(pair.find("=")?)
+        } catch {
+            NotFound => .None,
+        }
+        let .Some(eq) = eq_opt else {
+            continue
+        }
+        let name = pair[0..eq].trim()
+        let val = pair[(eq + 1)..pair.len()].trim()
+        if name.is_empty() || val.is_empty() {
+            continue
+        }
+        CookieStore.put(
+            Cookie {
+                name,
+                value: val,
+                domain: domain.clone(),
+                path: "/",
+                secure: true,
+                http_only: true,
+                same_site: .Lax,
+                expires_ms: .None,
+            },
+            now_ms,
+        )?
+        count = count + 1
+    }
+    count > 0
+}

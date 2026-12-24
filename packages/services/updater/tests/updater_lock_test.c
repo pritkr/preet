@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "../updater_lock.h"
 
 #include <assert.h>

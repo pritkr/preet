@@ -1,0 +1,178 @@
+namespace preetd_app;
+
+// Durable SQLite-backed SettingsStore layer built directly on `preet_storage_sqlite_ffi`.
+// Stores ONLY non-secret preferences; secrets are rejected by both `preet_settings` and `sqlite_shim.c`.
+
+priv const KEY_THEME_ID: str = "settings.theme_id"
+priv const KEY_PALETTE_ID: str = "settings.palette_id"
+priv const KEY_APPEARANCE_DARK: str = "settings.appearance_dark"
+priv const KEY_VOLUME_PCT: str = "settings.volume_pct"
+priv const KEY_AUDIO_QUALITY: str = "settings.audio_quality"
+priv const KEY_SPONSORBLOCK: str = "settings.sponsorblock_enabled"
+priv const KEY_SCROBBLE: str = "settings.scrobble_enabled"
+priv const KEY_OFFLINE_QUOTA: str = "settings.offline_quota_mb"
+priv const KEY_REDUCED_MOTION: str = "settings.reduced_motion"
+priv const KEY_REDUCED_TRANSPARENCY: str = "settings.reduced_transparency"
+
+priv fn bool_to_str(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
+priv fn str_to_bool(opt: Option<str>, fallback: bool) -> bool {
+    match opt {
+        .Some(v) => v == "1" || v == "true",
+        .None => fallback,
+    }
+}
+
+priv fn quality_to_str(q: preet_settings.AudioQuality) -> str {
+    match q {
+        .Standard => "standard",
+        .High => "high",
+        .LosslessLocal => "lossless_local",
+    }
+}
+
+priv fn str_to_quality(opt: Option<str>, fallback: preet_settings.AudioQuality) -> preet_settings.AudioQuality {
+    match opt {
+        .Some(v) => {
+            if v == "standard" { .Standard }
+            else if v == "high" { .High }
+            else if v == "lossless_local" { .LosslessLocal }
+            else { fallback }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn palette_to_str(p: Option<preet_palette.EditorialPaletteId>) -> str {
+    match p {
+        .Some(id) => match id {
+            .Terracotta => "terracotta",
+            .Atlantic => "atlantic",
+            .Olive => "olive",
+            .Garnet => "garnet",
+            .Cobalt => "cobalt",
+            .Graphite => "graphite",
+        },
+        .None => "",
+    }
+}
+
+/// Persists validated non-secret `UserSettings` into a live WAL SQLite database at `db_path`.
+pub fn save_settings_sqlite(
+    db_path: str,
+    s: preet_settings.UserSettings,
+) -> () needs { preet_storage_sqlite_ffi.SqliteKv } fails { preet_contract.ParseErr } {
+    preet_settings.validate_settings(s)?
+    preet_storage_sqlite_ffi.SqliteKv.set(db_path, KEY_THEME_ID, s.theme_id)?
+    let pal = palette_to_str(s.palette_id)
+    if pal.is_empty() {
+        let _ = preet_storage_sqlite_ffi.SqliteKv.delete(db_path, KEY_PALETTE_ID)?
+    } else {
+        preet_storage_sqlite_ffi.SqliteKv.set(db_path, KEY_PALETTE_ID, pal)?
+    }
+    preet_storage_sqlite_ffi.SqliteKv.set(db_path, KEY_APPEARANCE_DARK, bool_to_str(s.appearance_dark))?
+    preet_storage_sqlite_ffi.SqliteKv.set(db_path, KEY_VOLUME_PCT, "${s.volume_pct}")?
+    preet_storage_sqlite_ffi.SqliteKv.set(db_path, KEY_AUDIO_QUALITY, quality_to_str(s.audio_quality))?
+    preet_storage_sqlite_ffi.SqliteKv.set(db_path, KEY_SPONSORBLOCK, bool_to_str(s.sponsorblock_enabled))?
+    preet_storage_sqlite_ffi.SqliteKv.set(db_path, KEY_SCROBBLE, bool_to_str(s.scrobble_enabled))?
+    preet_storage_sqlite_ffi.SqliteKv.set(db_path, KEY_OFFLINE_QUOTA, "${s.offline_quota_mb}")?
+    preet_storage_sqlite_ffi.SqliteKv.set(db_path, KEY_REDUCED_MOTION, bool_to_str(s.reduced_motion))?
+    preet_storage_sqlite_ffi.SqliteKv.set(db_path, KEY_REDUCED_TRANSPARENCY, bool_to_str(s.reduced_transparency))?
+}
+
+/// Loads `UserSettings` from a live WAL SQLite database at `db_path`, falling back cleanly
+/// to validated defaults for any absent or partially-written keys (crash recovery safety).
+pub fn load_settings_sqlite(
+    db_path: str,
+) -> preet_settings.UserSettings needs { preet_storage_sqlite_ffi.SqliteKv } fails { preet_contract.ParseErr } {
+    let d = preet_settings.default_settings()
+
+    let theme_id = match preet_storage_sqlite_ffi.SqliteKv.get(db_path, KEY_THEME_ID)? {
+        .Some(raw) => {
+            let valid = try {
+                preet_settings.validate_theme_id(raw)?
+                true
+            } catch {
+                preet_contract.ParseErr { .. } => false,
+            }
+            if valid { raw } else { d.theme_id.clone() }
+        },
+        .None => d.theme_id.clone(),
+    }
+
+    let palette_id: Option<preet_palette.EditorialPaletteId> = match preet_storage_sqlite_ffi.SqliteKv.get(db_path, KEY_PALETTE_ID)? {
+        .Some(raw) => try {
+            .Some(preet_settings.parse_palette_id(raw)?)
+        } catch {
+            preet_contract.ParseErr { .. } => .None,
+        },
+        .None => .None,
+    }
+
+    let volume_pct: u16 = match preet_storage_sqlite_ffi.SqliteKv.get(db_path, KEY_VOLUME_PCT)? {
+        .Some(raw) => {
+            let parsed = std.num.parse_u64(raw) catch {
+                std.Malformed { .. } | std.Overflow { .. } => d.volume_pct.to_u64(),
+            }
+            if parsed <= preet_settings.MAX_VOLUME_PCT.to_u64() {
+                parsed.to_u16()
+            } else {
+                d.volume_pct
+            }
+        },
+        .None => d.volume_pct,
+    }
+
+    let offline_quota_mb: u32 = match preet_storage_sqlite_ffi.SqliteKv.get(db_path, KEY_OFFLINE_QUOTA)? {
+        .Some(raw) => {
+            let parsed = std.num.parse_u64(raw) catch {
+                std.Malformed { .. } | std.Overflow { .. } => d.offline_quota_mb.to_u64(),
+            }
+            if parsed >= preet_settings.MIN_OFFLINE_QUOTA_MB.to_u64()
+                && parsed <= preet_settings.MAX_OFFLINE_QUOTA_MB.to_u64()
+            {
+                parsed.to_u32()
+            } else {
+                d.offline_quota_mb
+            }
+        },
+        .None => d.offline_quota_mb,
+    }
+
+    preet_settings.UserSettings {
+        theme_id,
+        palette_id,
+        appearance_dark: str_to_bool(preet_storage_sqlite_ffi.SqliteKv.get(db_path, KEY_APPEARANCE_DARK)?, d.appearance_dark),
+        volume_pct,
+        audio_quality: str_to_quality(preet_storage_sqlite_ffi.SqliteKv.get(db_path, KEY_AUDIO_QUALITY)?, d.audio_quality),
+        sponsorblock_enabled: str_to_bool(preet_storage_sqlite_ffi.SqliteKv.get(db_path, KEY_SPONSORBLOCK)?, d.sponsorblock_enabled),
+        scrobble_enabled: str_to_bool(preet_storage_sqlite_ffi.SqliteKv.get(db_path, KEY_SCROBBLE)?, d.scrobble_enabled),
+        offline_quota_mb,
+        reduced_motion: str_to_bool(preet_storage_sqlite_ffi.SqliteKv.get(db_path, KEY_REDUCED_MOTION)?, d.reduced_motion),
+        reduced_transparency: str_to_bool(preet_storage_sqlite_ffi.SqliteKv.get(db_path, KEY_REDUCED_TRANSPARENCY)?, d.reduced_transparency),
+    }
+}
+
+/// Durable SQLite `SettingsStore` layer backed by `sqlite_shim.c` (WAL mode).
+pub layer SettingsStore.Sqlite(db_path: str): preet_settings.SettingsStore
+    needs { preet_storage_sqlite_ffi.SqliteKv }
+{
+    fn load() -> preet_settings.UserSettings {
+        try {
+            load_settings_sqlite(db_path)?
+        } catch {
+            preet_contract.ParseErr { .. } => preet_settings.default_settings(),
+        }
+    }
+
+    fn save(s: preet_settings.UserSettings) -> () {
+        let _ = try {
+            save_settings_sqlite(db_path, s)?
+            true
+        } catch {
+            preet_contract.ParseErr { .. } => false,
+        }
+    }
+}

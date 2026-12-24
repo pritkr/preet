@@ -630,3 +630,48 @@ test "plan_restart matrix covers every scope and protocol_major comparison" {
     }
 }
 
+test "regression: stale recovery_verified clears on transition and RollbackCompleted records blocked_version_code" {
+    // 1. Entering RolledBack via RollbackCompleted from Activating records blocked_version_code
+    //    from target_version_code and leaves recovery_verified == false.
+    let activating = UpdateState {
+        settings: default_settings(),
+        phase: .Activating,
+        current_version_code: 10,
+        current_protocol_major: 1,
+        attempts: 0,
+        blocked_version_code: .None,
+        target_version_code: .Some(15),
+        target_protocol_major: .Some(1),
+        recovery_verified: true, // even if stale true was present
+    }
+    let rolled = apply_event(activating, .RollbackCompleted)?
+    assert(rolled.phase == .RolledBack)
+    assert(rolled.blocked_version_code == .Some(15))
+    assert(!rolled.recovery_verified)
+    assert(recovery_status(rolled) == .Pending)
+
+    // Same when rolling back from InstallationFailed.
+    let failed = UpdateState {
+        phase: .InstallationFailed,
+        target_version_code: .Some(16),
+        ..activating
+    }
+    let rolled_from_fail = apply_event(failed, .RollbackCompleted)?
+    assert(rolled_from_fail.phase == .RolledBack)
+    assert(rolled_from_fail.blocked_version_code == .Some(16))
+    assert(!rolled_from_fail.recovery_verified)
+
+    // 2. Once recovery_verified becomes true in RolledBack, leaving RolledBack (e.g., StartCheck)
+    //    must clear stale recovery_verified so it cannot leak into later cycles.
+    let verified = mark_recovery_verified(rolled, offline_healthy_probe())?
+    assert(verified.recovery_verified)
+    assert(recovery_status(verified) == .Verified)
+
+    let rechecking = apply_event(verified, .StartCheck)?
+    assert(rechecking.phase == .Checking)
+    assert(!rechecking.recovery_verified)
+    assert(rechecking.blocked_version_code == .Some(15))
+    assert(recovery_status(rechecking) == .Pending)
+}
+
+

@@ -1,0 +1,82 @@
+namespace preet_http;
+
+test "PlatformTls C11 shim validates origin, redirects, headers, and fails closed on non-HTTPS or injection" {
+    provide { std.mem.Arena, CurlTlsC } {
+        assert platform_same_origin(
+            "https://music.youtube.com:443/youtubei/v1/browse",
+            "https://MUSIC.YOUTUBE.COM/youtubei/v1/player",
+        )
+        assert !platform_same_origin(
+            "https://music.youtube.com/a",
+            "https://evil.example/a",
+        )
+
+        // Same-origin redirect preserves credentials; cross-origin strips credentials.
+        let strip_same = platform_validate_redirect(
+            "https://music.youtube.com/a",
+            "https://music.youtube.com:443/b",
+            0u32,
+            5u32,
+        )?
+        assert !strip_same
+
+        let strip_cross = platform_validate_redirect(
+            "https://music.youtube.com/a",
+            "https://accounts.google.com/b",
+            0u32,
+            5u32,
+        )?
+        assert strip_cross
+
+        // https -> http downgrade MUST be rejected with TlsRejected.
+        let downgrade_rejected = try {
+            let _ = platform_validate_redirect(
+                "https://music.youtube.com/a",
+                "http://music.youtube.com/b",
+                0u32,
+                5u32,
+            )?
+            false
+        } catch {
+            preet_contract.NetErr { kind, .. } => kind == .TlsRejected,
+        }
+        assert downgrade_rejected
+
+        // Header injection guard rejects CR/LF in header values.
+        assert platform_header_safe("X-YouTube-Client-Name", "67")
+        assert !platform_header_safe("X-Test", "abc\r\nCookie: leaked")
+
+        // Live Http.PlatformTls layer rejects non-HTTPS and CRLF header injection fail-closed.
+        provide { Http.PlatformTls, Http.TlsGate } {
+            let http_req = HttpRequest {
+                method: .Get,
+                url: "http://music.youtube.com/watch?v=123",
+                headers: [],
+                body: [],
+                carries_credentials: true,
+            }
+            let non_https_rejected = try {
+                let _ = Http.send(http_req, TlsPolicy.default_fail_closed())?
+                false
+            } catch {
+                preet_contract.NetErr { kind, .. } => kind == .TlsRejected,
+            }
+            assert non_https_rejected
+
+            let crlf_req = HttpRequest {
+                method: .Get,
+                url: "https://music.youtube.com/youtubei/v1/browse",
+                headers: [HttpHeader { name: "X-Custom", value: "ok\r\nX-Inject: 1" }],
+                body: [],
+                carries_credentials: false,
+            }
+            let crlf_rejected = try {
+                let _ = Http.send(crlf_req, TlsPolicy.default_fail_closed())?
+                false
+            } catch {
+                preet_contract.NetErr { kind, .. } => kind == .TlsRejected,
+            }
+            assert crlf_rejected
+        }
+    }
+}

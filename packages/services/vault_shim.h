@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 #define PREET_VAULT_SERVICE_NAME "dev.preet.music.vault"
+#define PREET_VAULT_WIN_TARGET_PREFIX "dev.preet.music.vault/"
 #define PREET_VAULT_MAX_KEY_BYTES 128u
 #define PREET_VAULT_MAX_VALUE_BYTES 65536u
 
@@ -28,7 +29,10 @@ void preet_vault_zeroize(void *buf, size_t len);
 /* Validates key: non-NULL, 1..128 bytes, [A-Za-z0-9._:/-] only, no "..". */
 int preet_vault_validate_key(const char *key);
 
-/* Returns true only when a compiled OS keychain/keystore backend is active. */
+/* Formats the Windows Credential Manager target name: "dev.preet.music.vault/<key>". */
+int preet_vault_format_win_target(const char *key, char *out, size_t out_cap);
+
+/* Returns true only when a compiled OS keychain/keystore/WinCred backend is active. */
 bool preet_vault_backend_available(void);
 
 /* Stores or replaces a secret value under key. Never falls back to plaintext. */

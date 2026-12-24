@@ -44,6 +44,13 @@ typedef struct preet_poll_client {
     size_t tx_bytes;
 } preet_poll_client_t;
 
+typedef struct preet_in_frame {
+    struct preet_in_frame *next;
+    uint64_t conn_id;
+    uint8_t *payload;
+    size_t len;
+} preet_in_frame_t;
+
 struct preet_poll_server {
     int listen_fd;
     uint64_t daemon_epoch;
@@ -55,6 +62,11 @@ struct preet_poll_server {
     preet_poll_on_frame_fn on_frame;
     preet_poll_on_disconnect_fn on_disconnect;
     void *ctx;
+
+    /* Bounded FIFO for pull-mode inbound frames when on_frame == NULL. */
+    preet_in_frame_t *rx_head;
+    preet_in_frame_t *rx_tail;
+    size_t rx_count;
 
     preet_poll_client_t clients[PREET_POLL_MAX_CLIENTS];
 };
@@ -387,8 +399,27 @@ static void handle_client_read(preet_poll_server_t *srv, size_t slot) {
 
             if (srv->on_frame != NULL) {
                 srv->on_frame(srv->ctx, conn_id, payload, payload_len);
+                free(payload);
+            } else if (srv->rx_count < PREET_POLL_INBOUND_CAP) {
+                preet_in_frame_t *node = (preet_in_frame_t *)malloc(sizeof(*node));
+                if (node != NULL) {
+                    node->next = NULL;
+                    node->conn_id = conn_id;
+                    node->payload = payload;
+                    node->len = payload_len;
+                    if (srv->rx_tail != NULL) {
+                        srv->rx_tail->next = node;
+                    } else {
+                        srv->rx_head = node;
+                    }
+                    srv->rx_tail = node;
+                    srv->rx_count++;
+                } else {
+                    free(payload);
+                }
+            } else {
+                free(payload);
             }
-            free(payload);
         }
     }
 }
@@ -488,6 +519,17 @@ void preet_poll_destroy(preet_poll_server_t *srv) {
         }
     }
 
+    preet_in_frame_t *rx = srv->rx_head;
+    while (rx != NULL) {
+        preet_in_frame_t *next = rx->next;
+        free(rx->payload);
+        free(rx);
+        rx = next;
+    }
+    srv->rx_head = NULL;
+    srv->rx_tail = NULL;
+    srv->rx_count = 0;
+
     preet_uds_close(srv->listen_fd);
     srv->listen_fd = -1;
     free(srv);
@@ -569,6 +611,42 @@ int preet_poll_step(preet_poll_server_t *srv, int timeout_ms) {
         accept_pending(srv);
     }
 
+    return PREET_POLL_OK;
+}
+
+int preet_poll_pop_frame(preet_poll_server_t *srv,
+                         uint64_t *out_conn_id,
+                         uint8_t *out_buf,
+                         size_t out_cap,
+                         size_t *out_len) {
+    if (srv == NULL || out_conn_id == NULL || out_buf == NULL || out_len == NULL) {
+        return PREET_POLL_ERR_INVALID_ARG;
+    }
+    preet_in_frame_t *node = srv->rx_head;
+    if (node == NULL) {
+        *out_conn_id = 0;
+        *out_len = 0;
+        return PREET_POLL_ERR_EMPTY;
+    }
+    if (out_cap < node->len) {
+        *out_conn_id = node->conn_id;
+        *out_len = node->len;
+        return PREET_UDS_ERR_BUFFER_TOO_SMALL;
+    }
+
+    memcpy(out_buf, node->payload, node->len);
+    *out_conn_id = node->conn_id;
+    *out_len = node->len;
+
+    srv->rx_head = node->next;
+    if (srv->rx_head == NULL) {
+        srv->rx_tail = NULL;
+    }
+    if (srv->rx_count > 0) {
+        srv->rx_count--;
+    }
+    free(node->payload);
+    free(node);
     return PREET_POLL_OK;
 }
 

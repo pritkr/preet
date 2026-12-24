@@ -1,0 +1,505 @@
+namespace preet_e2e_tests;
+
+// Deterministic adversarial fuzz smoke suite (1000 cases per target = 5000 cases total).
+// Exercises Preet's real Blood parsers directly with zero traps, crashes, hangs, or secret leaks:
+//   1. Protobuf v3 frame + message decoder
+//   2. InnerTube JSON crawler & duration parser
+//   3. LRC lyrics parser & cursor_at (Devanagari/combining marks, huge timestamps, malformed tags)
+//   4. OPML / NewPipe import parser (XXE declarations, huge trees, duplicate IDs)
+//   5. CLI & HTTP secret redactors (idempotence + zero secret leak across mixed-case tokens)
+
+const FUZZ_CASES: u64 = 1000
+
+@overflow(wrap)
+priv fn next_rng(state: u64) -> u64 {
+    let x = state ^ (state << 13)
+    let y = x ^ (x >> 7)
+    y ^ (y << 17)
+}
+
+priv fn push_repeat(mut out: std.bytes.Bytes, s: str, count: u64) {
+    for _ in 0..count {
+        out.push_str(s)
+    }
+}
+
+priv fn fuzz_mixed_case(seed: u64, lower: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(lower.len())
+    let s = seed
+    for i in 0..lower.len() {
+        s = next_rng(s)
+        let b = lower.byte(i)
+        if b >= 97u8 && b <= 122u8 && (s & 1u64) == 1u64 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => lower.clone() }
+}
+
+// 1. Protobuf v3 frame & message decoder fuzz (1000 deterministic adversarial cases)
+test "fuzz: protobuf v3 frame and message decoder survives 1000 adversarial cases" {
+    // Explicit boundary checks: 0-byte input, 0-length frame, 1 MiB + 1 header
+    let empty_err = try {
+        let _ = preet_daemon.unframe([])?
+        false
+    } catch {
+        preet_contract.IpcErr { .. } => true,
+    }
+    assert empty_err
+
+    let over_hdr: [u8; 4] = [1u8, 0u8, 16u8, 0u8] // 1_048_577 LE (1 MiB + 1)
+    let over_err = try {
+        let _ = preet_daemon.unframe(over_hdr)?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .FrameTooLarge,
+    }
+    assert over_err
+
+    let rng: u64 = 0x9E3779B97F4A7C15u64
+    let handled: u64 = 0
+    for case_idx in 0..FUZZ_CASES {
+        rng = next_rng(rng)
+        let mode = case_idx % 6
+        let buf: Vec<u8> = Vec.new()
+
+        if mode == 0 {
+            // Length-prefixed random garbage (including 0, 1 MiB + 1, huge u32 lengths)
+            let declared: u32 = if case_idx % 18 == 0 {
+                0u32
+            } else if case_idx % 18 == 6 {
+                1_048_577u32
+            } else if case_idx % 18 == 12 {
+                0xFFFFFFFFu32
+            } else {
+                (rng & 0x3FFu64).to_u32()
+            }
+            buf.push_u32_le(declared)
+            let body_len = (rng >> 10) % 48
+            for _ in 0..body_len {
+                rng = next_rng(rng)
+                buf.push((rng & 0xFFu64).to_u8())
+            }
+            let _ = try {
+                let f = preet_daemon.unframe(buf.view_of())?
+                let _ = preet_daemon.decode_command_envelope(f.payload.view_of())?
+                true
+            } catch {
+                preet_contract.IpcErr { .. } => false,
+            }
+        } else if mode == 1 {
+            // Truncated / overflowing varints (up to 15 continuation bytes)
+            let count = 1 + (rng % 15)
+            for _ in 0..count {
+                rng = next_rng(rng)
+                buf.push((0x80u64 | (rng & 0x7Fu64)).to_u8())
+            }
+            let _ = try {
+                let _ = preet_daemon.decode_hello_request(buf.view_of())?
+                true
+            } catch {
+                preet_contract.IpcErr { .. } => false,
+            }
+        } else if mode == 2 {
+            // Invalid wire types (3, 4, 6, 7) and field number 0
+            let field_num = if (rng & 3u64) == 0u64 { 0u64 } else { 1u64 + (rng % 32) }
+            let bad_wt: u64 = match rng % 4 {
+                0 => 3u64,
+                1 => 4u64,
+                2 => 6u64,
+                _ => 7u64,
+            }
+            let tag_byte = (((field_num << 3) | bad_wt) & 0x7Fu64).to_u8()
+            buf.push(tag_byte)
+            buf.push(0x01u8)
+            let rejected = try {
+                let _ = preet_daemon.decode_event_envelope(buf.view_of())?
+                false
+            } catch {
+                preet_contract.IpcErr { kind, .. } => kind == .MalformedFrame,
+            }
+            assert rejected
+        } else if mode == 3 {
+            // Huge length-delimited field claim (claims millions/billions of bytes with tiny tail)
+            let field_num = 1u64 + (rng % 20)
+            buf.push((((field_num << 3) | 2u64) & 0x7Fu64).to_u8())
+            buf.push(0xFFu8)
+            buf.push(0xFFu8)
+            buf.push(0xFFu8)
+            buf.push(0x7Fu8)
+            buf.push(0x41u8)
+            let rejected = try {
+                let _ = preet_daemon.decode_ready_response(buf.view_of())?
+                false
+            } catch {
+                preet_contract.IpcErr { kind, .. } => kind == .MalformedFrame,
+            }
+            assert rejected
+        } else if mode == 4 {
+            // Invalid UTF-8 inside string fields (field 3 = current_track_id, field 22 = client_id)
+            buf.push(((22u64 << 3) | 2u64).to_u8())
+            buf.push(4u8)
+            buf.push(0xFFu8)
+            buf.push(0xFEu8)
+            buf.push(0xC0u8)
+            buf.push(0xAFu8)
+            let rejected = try {
+                let _ = preet_daemon.decode_command_envelope(buf.view_of())?
+                false
+            } catch {
+                preet_contract.IpcErr { kind, .. } => kind == .MalformedFrame,
+            }
+            assert rejected
+        } else {
+            // Pure pseudo-random byte streams across all 4 message decoders
+            let len = rng % 96
+            for _ in 0..len {
+                rng = next_rng(rng)
+                buf.push((rng & 0xFFu64).to_u8())
+            }
+            let _ = try {
+                let _ = preet_daemon.decode_hello_request(buf.view_of())?
+                true
+            } catch {
+                preet_contract.IpcErr { .. } => false,
+            }
+            let _ = try {
+                let _ = preet_daemon.decode_command_envelope(buf.view_of())?
+                true
+            } catch {
+                preet_contract.IpcErr { .. } => false,
+            }
+            let _ = try {
+                let _ = preet_daemon.decode_event_envelope(buf.view_of())?
+                true
+            } catch {
+                preet_contract.IpcErr { .. } => false,
+            }
+            let _ = try {
+                let _ = preet_daemon.decode_ready_response(buf.view_of())?
+                true
+            } catch {
+                preet_contract.IpcErr { .. } => false,
+            }
+        }
+        handled = handled + 1
+    }
+    assert handled == FUZZ_CASES
+}
+
+// 2. InnerTube JSON crawler & duration parser fuzz (1000 deterministic adversarial cases)
+test "fuzz: innertube json crawler and duration parser survive 1000 adversarial cases" {
+    let rng: u64 = 0xD1B54A32D192ED03u64
+    let handled: u64 = 0
+    for case_idx in 0..FUZZ_CASES {
+        rng = next_rng(rng)
+        let mode = case_idx % 5
+
+        if mode == 0 {
+            // Deep nesting beyond MAX_JSON_DEPTH (129..300) must fail cleanly without stack overflow
+            let depth = 130 + (rng % 170)
+            let b = std.bytes.Bytes.with_capacity(depth * 2 + 2)
+            let open_ch = if (rng & 1u64) == 0u64 { "[" } else { "{\"a\":" }
+            let close_ch = if (rng & 1u64) == 0u64 { "]" } else { "}" }
+            push_repeat(mut b, open_ch, depth)
+            b.push_str("0")
+            push_repeat(mut b, close_ch, depth)
+            let rejected = try {
+                let _ = preet_innertube.parse_player_candidates(b.view_of())?
+                false
+            } catch {
+                preet_contract.ParseErr { .. } => true,
+            }
+            assert rejected
+        } else if mode == 1 {
+            // Huge / overflowing / malformed numbers in player & search JSON + duration parser
+            let big = "999999999999999999999999999999999999999"
+            let payload = "{\"streamingData\":{\"adaptiveFormats\":[{\"itag\":${big},\"bitrate\":-${big},\"contentLength\":\"${big}\",\"url\":\"https://example.invalid/a\"}]}}"
+            let raw = std.bytes.of_str(payload)
+            let _ = try {
+                let _ = preet_innertube.parse_player_candidates(raw.view_of())?
+                true
+            } catch {
+                preet_contract.ParseErr { .. } => false,
+            }
+            let _ = preet_innertube.parse_duration_ms("${big}:${big}:${big}")
+            let _ = preet_innertube.parse_duration_ms("18446744073709551615:59")
+            let _ = preet_innertube.parse_duration_ms("-1:20")
+            let _ = preet_innertube.parse_duration_ms("1:2:3:4")
+            let _ = preet_innertube.parse_duration_ms("दिल:से")
+        } else if mode == 2 {
+            // Invalid UTF-8 bytes in JSON payload must fail cleanly
+            let raw: Vec<u8> = Vec.new()
+            raw.push_bytes(std.bytes.of_str("{\"tracks\":[{\"videoId\":\"").view_of())
+            let junk_len = 2 + (rng % 16)
+            for _ in 0..junk_len {
+                rng = next_rng(rng)
+                raw.push((0x80u64 | (rng & 0x7Fu64)).to_u8())
+            }
+            raw.push_bytes(std.bytes.of_str("\"}]}").view_of())
+            let rejected = try {
+                let _ = preet_innertube.parse_search_tracks(raw.view_of())?
+                false
+            } catch {
+                preet_contract.ParseErr { .. } => true,
+            }
+            assert rejected
+        } else if mode == 3 {
+            // Valid JSON followed by trailing garbage must fail cleanly
+            let tail_ch = 33u8 + (rng % 90).to_u8()
+            let b = std.bytes.Bytes.with_capacity(64)
+            b.push_str("{\"tracks\":[]} ")
+            b.push_byte(tail_ch)
+            b.push_str("garbage")
+            let rejected = try {
+                let _ = preet_innertube.parse_root(b.view_of())?
+                false
+            } catch {
+                preet_contract.ParseErr { .. } => true,
+            }
+            assert rejected
+        } else {
+            // Randomized malformed JSON tokens + duration strings
+            let b = std.bytes.Bytes.with_capacity(64)
+            let tokens: [str] = ["{", "}", "[", "]", "\"", ":", ",", "null", "true", "1e999", "\\u0000", "NaN", " ", "tracks"]
+            let count = 1 + (rng % 20)
+            for _ in 0..count {
+                rng = next_rng(rng)
+                b.push_str(tokens[rng % tokens.len()])
+            }
+            let _ = try {
+                let _ = preet_innertube.parse_search_tracks(b.view_of())?
+                true
+            } catch {
+                preet_contract.ParseErr { .. } => false,
+            }
+            let dur_s = b.to_str()?
+            let _ = preet_innertube.parse_duration_ms(dur_s)
+        }
+        handled = handled + 1
+    }
+    assert handled == FUZZ_CASES
+}
+
+// 3. LRC lyrics parser fuzz (1000 deterministic adversarial cases)
+test "fuzz: lrc lyrics parser and cursor_at survive 1000 adversarial cases" {
+    let rng: u64 = 0x94D049BB133111EBu64
+    let samples: [str] = [
+        "दिल से रे चल छैंया छैंया",
+        "किताबें प्यार क्षमता श्री कृष्णा",
+        "e\u{0301} a\u{0308} क\u{094d}ष\u{094d}त\u{094d}र",
+        "مرحبا Preet موسيقى 2026",
+        "",
+        "   \t   ",
+        "[[[[unclosed",
+        "word1\tword2   word3",
+    ]
+    let stamps: [str] = [
+        "[00:00.00]",
+        "[999999999999999999999999:59.999]",
+        "[307445734561825:51.00]",
+        "[00:60.00]",
+        "[00:01.1234]",
+        "[-5:00.00]",
+        "[]",
+        "[:]",
+        "[ti:Meta]",
+        "[00:01.00",
+        "[01:23.456][02:34.56]",
+        "[99999999999:00.00]",
+    ]
+    let handled: u64 = 0
+    for _ in 0..FUZZ_CASES {
+        rng = next_rng(rng)
+        let doc_buf = std.bytes.Bytes.with_capacity(256)
+        let lines_n = rng % 8
+        for _ in 0..lines_n {
+            rng = next_rng(rng)
+            doc_buf.push_str(stamps[rng % stamps.len()])
+            rng = next_rng(rng)
+            doc_buf.push_str(samples[rng % samples.len()])
+            doc_buf.push_str(if (rng & 1u64) == 0u64 { "\n" } else { "\r\n" })
+        }
+        let raw = doc_buf.to_str()?
+        let parsed_opt: Option<preet_lyrics.PreparedLyricsDocument> = try {
+            .Some(preet_lyrics.parse_lrc(raw, handled + 1, .Lrclib)?)
+        } catch {
+            preet_contract.ParseErr { .. } => .None,
+        }
+        if parsed_opt is .Some(doc) {
+            // Verify cursor_at across boundary timestamps (0, mid, u64.MAX) never traps
+            let _ = preet_lyrics.cursor_at(doc.clone(), 0, 1, 0)
+            let _ = preet_lyrics.cursor_at(doc.clone(), rng, 1, 0)
+            let _ = preet_lyrics.cursor_at(doc.clone(), std.u64.MAX, 1, 0)
+            // Verify whole-word safety: no word contains ASCII whitespace
+            for li in 0..doc.lines.len() {
+                for wi in 0..doc.lines[li].words.len() {
+                    let w = doc.lines[li].words[wi].text
+                    assert !w.contains(" ")
+                    assert !w.contains("\t")
+                }
+            }
+        }
+        handled = handled + 1
+    }
+    assert handled == FUZZ_CASES
+}
+
+// 4. OPML / NewPipe import parser fuzz (1000 deterministic adversarial cases)
+test "fuzz: opml and newpipe import parsers survive 1000 adversarial cases" {
+    let rng: u64 = 0xBF58476D1CE4E5B9u64
+    let handled: u64 = 0
+    for case_idx in 0..FUZZ_CASES {
+        rng = next_rng(rng)
+        let mode = case_idx % 5
+
+        if mode == 0 {
+            // XXE-like DOCTYPE / ENTITY payloads (mixed case) must be rejected with ParseErr
+            let dt = fuzz_mixed_case(rng, "<!doctype")
+            let ent = fuzz_mixed_case(next_rng(rng), "<!entity")
+            let xxe = "${dt} opml [${ent} xxe SYSTEM \"file:///etc/passwd\">]><opml><body><outline title=\"&xxe;\" xmlUrl=\"https://example.invalid/f.xml\" /></body></opml>"
+            let rejected = try {
+                let _ = preet_features.parse_opml_preview_checked(xxe)?
+                false
+            } catch {
+                preet_contract.ParseErr { field, .. } => field == "opml",
+            }
+            assert rejected
+        } else if mode == 1 {
+            // Huge / deeply nested OPML outline trees (> MAX_OPML_DEPTH = 64) must fail cleanly
+            let depth = 65 + (rng % 80)
+            let b = std.bytes.Bytes.with_capacity(depth * 32 + 64)
+            b.push_str("<opml><body>")
+            push_repeat(mut b, "<outline text=\"f\">", depth)
+            b.push_str("<outline text=\"leaf\" xmlUrl=\"https://example.invalid/leaf\" />")
+            push_repeat(mut b, "</outline>", depth)
+            b.push_str("</body></opml>")
+            let xml = b.to_str()?
+            let rejected = try {
+                let _ = preet_features.parse_opml_preview_checked(xml)?
+                false
+            } catch {
+                preet_contract.ParseErr { field, .. } => field == "outline",
+            }
+            assert rejected
+        } else if mode == 2 {
+            // Duplicate channel IDs across feed/channel/NewPipe URL variants dedupe cleanly
+            let cid = "UC_fuzz_${case_idx}"
+            let np = "{\"subscriptions\":[{\"url\":\"https://www.youtube.com/channel/${cid}\",\"name\":\"A\"},{\"url\":\"https://www.youtube.com/feeds/videos.xml?channel_id=${cid}\",\"name\":\"B\"},{\"url\":\"https://www.youtube.com/channel/${cid}/\",\"name\":\"C\"}]}"
+            let prev = preet_features.parse_newpipe_preview(np)?
+            assert prev.entries.len() == 1
+            assert prev.duplicate_count == 2
+        } else if mode == 3 {
+            // Deeply nested / malformed NewPipe JSON must fail cleanly
+            let depth = 66 + (rng % 70)
+            let b = std.bytes.Bytes.with_capacity(depth * 4 + 32)
+            b.push_str("{\"subscriptions\":")
+            push_repeat(mut b, "[", depth)
+            push_repeat(mut b, "]", depth)
+            b.push_str("}")
+            let raw = b.to_str()?
+            let rejected = try {
+                let _ = preet_features.parse_newpipe_preview(raw)?
+                false
+            } catch {
+                preet_contract.ParseErr { .. } => true,
+            }
+            assert rejected
+        } else {
+            // Randomized broken OPML / NewPipe fragments through parse_import_preview_auto
+            let frags: [str] = ["<opml>", "</opml>", "<outline ", "xmlUrl=", "\"", "'", "/>", "</outline>", "{", "}", "\"subscriptions\":", "[", "]", "bad", "<!ENTITY x \"y\">"]
+            let b = std.bytes.Bytes.with_capacity(128)
+            let count = 1 + (rng % 16)
+            for _ in 0..count {
+                rng = next_rng(rng)
+                b.push_str(frags[rng % frags.len()])
+            }
+            let raw = b.to_str()?
+            let _ = try {
+                let _ = preet_features.parse_import_preview_auto(raw)?
+                true
+            } catch {
+                preet_contract.ParseErr { .. } => false,
+            }
+        }
+        handled = handled + 1
+    }
+    assert handled == FUZZ_CASES
+}
+
+// 5. CLI & HTTP secret redactor fuzz (1000 deterministic adversarial cases: idempotence + zero leak)
+test "fuzz: cli and http secret redactors are idempotent with zero secret leaks across 1000 mixed-case inputs" {
+    let rng: u64 = 0x2545F4914F6CDD1Du64
+    let kv_keys: [str] = [
+        "sapisid",
+        "apisid",
+        "papisid",
+        "po_token",
+        "potoken",
+        "hsid",
+        "ssid",
+        "sid",
+        "signature",
+        "lsig",
+        "sig",
+        "pot",
+        "cookie",
+        "authorization",
+    ]
+    let schemes: [str] = [
+        "bearer",
+        "basic",
+        "sapisidhash",
+        "sapisid1phash",
+        "sapisid3phash",
+    ]
+    let handled: u64 = 0
+    for case_idx in 0..FUZZ_CASES {
+        rng = next_rng(rng)
+        let secret = "TOPSECRET_${case_idx}_${rng % 99991}"
+        let mode = case_idx % 5
+        let sample = if mode == 0 {
+            let k = fuzz_mixed_case(rng, kv_keys[case_idx % kv_keys.len()])
+            "prefix ${k}=${secret}&other=ok"
+        } else if mode == 1 {
+            let hdr = fuzz_mixed_case(rng, if (case_idx & 1) == 0 { "authorization" } else { "cookie" })
+            "${hdr}: ${secret}\nnext-line=ok"
+        } else if mode == 2 {
+            let sch = fuzz_mixed_case(rng, schemes[case_idx % schemes.len()])
+            "auth ${sch} ${secret} tail"
+        } else if mode == 3 {
+            let k = fuzz_mixed_case(rng, kv_keys[case_idx % kv_keys.len()])
+            "{\"${k}\": \"${secret}\", \"safe\": \"ok\"}"
+        } else {
+            let pref = fuzz_mixed_case(rng, if (case_idx & 1) == 0 { "__secure-3psid" } else { "__host-gapis" })
+            "hdr ${pref}=${secret}; benign=1"
+        }
+
+        // CLI redactor: zero secret leak + strict idempotence redact(redact(x)) == redact(x)
+        let once = preet_cli.redact_secrets(sample)
+        assert !once.contains(secret)
+        let twice = preet_cli.redact_secrets(once)
+        assert twice == once
+
+        // CLI JSON response & parse error formatting: zero secret leak
+        let json_out = preet_cli.format_json_response(false, preet_cli.EXIT_AUTH, sample)
+        assert !json_out.contains(secret)
+        assert json_out.contains("\"schema_version\": 1")
+
+        let err_out = preet_cli.format_parse_error(preet_contract.ParseErr {
+            field: "command",
+            message: sample.clone(),
+        })
+        assert !err_out.contains(secret)
+
+        // HTTP redactor: strict idempotence on all inputs
+        let http_once = preet_http.redact_secrets(sample)
+        let http_twice = preet_http.redact_secrets(http_once)
+        assert http_twice == http_once
+
+        handled = handled + 1
+    }
+    assert handled == FUZZ_CASES
+}

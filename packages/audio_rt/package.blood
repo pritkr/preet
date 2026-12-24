@@ -3,6 +3,7 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "preet_contract", source: .Path { path: "../contract" } }
+        Dep { name: "preet_audio_policy", source: .Path { path: "../core/audio_policy" } }
     ]
     caps: []
     ffi: Ffi {

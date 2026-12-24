@@ -13,7 +13,7 @@ android {
         consumerProguardFiles("consumer-rules.pro")
 
         ndk {
-            // Locked consensus waiver: Blood v0.0.21 emits arm64-v8a cdylib only.
+            // Locked consensus waiver: Blood v0.0.22 emits arm64-v8a cdylib only.
             abiFilters += "arm64-v8a"
         }
 

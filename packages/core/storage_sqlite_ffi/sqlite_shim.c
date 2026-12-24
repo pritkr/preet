@@ -411,3 +411,57 @@ PreetDbStatus preet_db_get_theme_override(
         "SELECT json_blob FROM theme_overrides WHERE theme_id = ?1;";
     return exec_kv_get(db, kSql, theme_id, out_buf, out_cap, out_len);
 }
+
+PreetDbStatus preet_db_wal_checkpoint_truncate(PreetDb *db) {
+    if (db == NULL || db->handle == NULL) {
+        return PREET_DB_ERR_INVALID_ARG;
+    }
+    int log_frames = 0;
+    int checkpointed = 0;
+    int rc = sqlite3_wal_checkpoint_v2(
+        db->handle,
+        "main",
+        SQLITE_CHECKPOINT_TRUNCATE,
+        &log_frames,
+        &checkpointed
+    );
+    return rc == SQLITE_OK ? PREET_DB_OK : PREET_DB_ERR_SQLITE;
+}
+
+PreetDbStatus preet_db_backup_to(PreetDb *db, const char *dest_path) {
+    if (db == NULL || db->handle == NULL || dest_path == NULL || dest_path[0] == '\0') {
+        return PREET_DB_ERR_INVALID_ARG;
+    }
+    if (contains_secret_token(dest_path)) {
+        return PREET_DB_ERR_SECRET_REJECTED;
+    }
+
+    sqlite3 *dest = NULL;
+    int rc = sqlite3_open_v2(
+        dest_path,
+        &dest,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+        NULL
+    );
+    if (rc != SQLITE_OK) {
+        if (dest != NULL) {
+            sqlite3_close_v2(dest);
+        }
+        return PREET_DB_ERR_SQLITE;
+    }
+
+    sqlite3_backup *backup = sqlite3_backup_init(dest, "main", db->handle, "main");
+    if (backup == NULL) {
+        sqlite3_close_v2(dest);
+        return PREET_DB_ERR_SQLITE;
+    }
+
+    int step_rc = sqlite3_backup_step(backup, -1);
+    int finish_rc = sqlite3_backup_finish(backup);
+    sqlite3_close_v2(dest);
+
+    if (step_rc != SQLITE_DONE || finish_rc != SQLITE_OK) {
+        return PREET_DB_ERR_SQLITE;
+    }
+    return PREET_DB_OK;
+}

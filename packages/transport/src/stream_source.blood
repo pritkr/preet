@@ -79,3 +79,148 @@ pub layer StreamSource.Empty: StreamSource {
 
     fn close() {}
 }
+
+/// Validates a stream's MIME type and YouTube/YTM itag before opening a transport.
+/// Rejects empty/malformed MIME strings, non-audio/video media types, or invalid itags (0 or > 9999)
+/// without trapping or echoing untrusted input.
+pub fn validate_media_format(mime_type: str, itag: u32) -> () fails { TransportErr } {
+    if itag == 0 || itag > 9999 {
+        fail transport_err(.NotFound, 0, "invalid media itag")
+    }
+    let trimmed = mime_type.trim()
+    if trimmed.is_empty() {
+        fail transport_err(.NotFound, 0, "empty media mime type")
+    }
+    let is_audio = trimmed.starts_with("audio/")
+    let is_video = trimmed.starts_with("video/")
+    if !is_audio && !is_video {
+        fail transport_err(.NotFound, 0, "unsupported media mime type")
+    }
+    // Reject control characters or CRLF injection in MIME strings.
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32 || b == 127 {
+            fail transport_err(.NotFound, 0, "malformed media mime type")
+        }
+    }
+    // Must have a non-empty subtype after the leading "audio/" or "video/".
+    if trimmed.len() <= 6 {
+        fail transport_err(.NotFound, 0, "missing media mime subtype")
+    }
+    let first_sub = trimmed.byte(6)
+    if first_sub == 59 || first_sub == 32 {
+        fail transport_err(.NotFound, 0, "missing media mime subtype")
+    }
+}
+
+@derive(Copy, Eq)
+pub struct StreamSessionState {
+    pub kind: StreamKind,
+    pub total_bytes: u64,
+    pub byte_offset: u64,
+    pub discontinuity_id: u64,
+    pub chunks_fetched: u64,
+    pub cancelled: bool,
+    pub session_expired: bool,
+    pub eof: bool,
+}
+
+pub fn stream_session_init(kind: StreamKind, total_bytes: u64) -> StreamSessionState {
+    StreamSessionState {
+        kind,
+        total_bytes,
+        byte_offset: 0,
+        discontinuity_id: 0,
+        chunks_fetched: 0,
+        cancelled: false,
+        session_expired: false,
+        eof: total_bytes == 0,
+    }
+}
+
+/// Cooperatively cancels an active stream session; subsequent chunk fetches fail closed.
+pub fn stream_session_cancel(s: StreamSessionState) -> StreamSessionState {
+    StreamSessionState {
+        kind: s.kind,
+        total_bytes: s.total_bytes,
+        byte_offset: s.byte_offset,
+        discontinuity_id: s.discontinuity_id,
+        chunks_fetched: s.chunks_fetched,
+        cancelled: true,
+        session_expired: s.session_expired,
+        eof: s.eof,
+    }
+}
+
+/// Seeks to `target_offset` within `total_bytes`, clearing EOF and bumping `discontinuity_id`.
+pub fn stream_session_seek(
+    s: StreamSessionState,
+    target_offset: u64,
+) -> StreamSessionState fails { TransportErr } {
+    if s.cancelled {
+        fail transport_err(.Forbidden, 0, "stream session cancelled")
+    }
+    if s.session_expired {
+        fail transport_err(.Forbidden, 401, "stream session expired")
+    }
+    if s.total_bytes == 0 || target_offset >= s.total_bytes {
+        fail transport_err(.RangeRejected, 416, "seek offset out of range")
+    }
+    StreamSessionState {
+        kind: s.kind,
+        total_bytes: s.total_bytes,
+        byte_offset: target_offset,
+        discontinuity_id: s.discontinuity_id + 1,
+        chunks_fetched: s.chunks_fetched,
+        cancelled: false,
+        session_expired: false,
+        eof: false,
+    }
+}
+
+/// Maps HTTP status codes during streaming: 401/403 mark `session_expired` and fail with typed `Forbidden`.
+pub fn stream_session_check_status(
+    s: StreamSessionState,
+    http_status: u16,
+) -> StreamSessionState fails { TransportErr } {
+    if http_status == 401 || http_status == 403 {
+        fail transport_err(.Forbidden, http_status, "stream auth session expired or forbidden")
+    }
+    if http_status == 416 {
+        fail transport_err(.RangeRejected, 416, "stream range not satisfiable")
+    }
+    if http_status == 404 || http_status == 410 {
+        fail transport_err(.NotFound, http_status, "stream url expired or not found")
+    }
+    s
+}
+
+/// Plans and advances one chunk (`<= MAX_CHUNK_BYTES = 1 MiB`) across multi-megabyte DirectRange or SabrUmp streams.
+pub fn stream_session_next_chunk(
+    s: StreamSessionState,
+    requested_chunk_bytes: u64,
+) -> (StreamSessionState, ByteRange) fails { TransportErr } {
+    if s.cancelled {
+        fail transport_err(.Forbidden, 0, "stream session cancelled")
+    }
+    if s.session_expired {
+        fail transport_err(.Forbidden, 401, "stream session expired")
+    }
+    if s.eof {
+        fail transport_err(.RangeRejected, 416, "stream already at eof")
+    }
+    let range = plan_range_request(s.byte_offset, s.total_bytes, requested_chunk_bytes)?
+    let next_offset = range.end_inclusive + 1
+    let next = StreamSessionState {
+        kind: s.kind,
+        total_bytes: s.total_bytes,
+        byte_offset: next_offset,
+        discontinuity_id: s.discontinuity_id,
+        chunks_fetched: s.chunks_fetched + 1,
+        cancelled: false,
+        session_expired: false,
+        eof: next_offset >= s.total_bytes,
+    }
+    (next, range)
+}
+

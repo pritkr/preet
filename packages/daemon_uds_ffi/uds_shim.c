@@ -20,6 +20,7 @@
 
 #define PREET_UDS_IO_TIMEOUT_SEC 5
 
+#if !(defined(__linux__) && defined(SOCK_CLOEXEC))
 static int set_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFD);
     if (flags < 0) {
@@ -33,6 +34,7 @@ static int set_cloexec(int fd) {
     }
     return PREET_UDS_OK;
 }
+#endif
 
 static int open_unix_socket(void) {
 #if defined(SOCK_CLOEXEC)

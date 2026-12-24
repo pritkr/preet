@@ -1,0 +1,23 @@
+[Unit]
+Description=Preet local music playback daemon (preetd)
+Documentation=https://github.com/pritkr/preet
+After=graphical-session.target sound.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/preetd
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+MemoryDenyWriteExecute=false
+
+[Install]
+WantedBy=default.target

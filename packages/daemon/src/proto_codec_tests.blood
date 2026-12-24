@@ -1,0 +1,133 @@
+namespace preet_daemon;
+
+test "proto_codec round-trips HelloRequest, CommandEnvelope, and EventEnvelope over length-delimited frames" {
+    let hello = ProtoHelloRequest {
+        supported_versions: [1u32, 2u32],
+        client_kind: .Tui,
+        known_epoch: 9u64,
+        last_sequence: 42u64,
+        subscribe_audio_levels: true,
+    }
+    let hello_framed = frame(encode_hello_request(hello).view_of())?
+    let hello_unframed = unframe(hello_framed.view_of())?
+    let hello_dec = decode_hello_request(hello_unframed.payload.view_of())?
+    assert hello_dec.supported_versions.len() == 2
+    assert hello_dec.supported_versions[0] == 1u32
+    assert hello_dec.supported_versions[1] == 2u32
+    assert hello_dec.client_kind == .Tui
+    assert hello_dec.known_epoch == 9u64
+    assert hello_dec.last_sequence == 42u64
+    assert hello_dec.subscribe_audio_levels
+
+    // CommandEnvelope with SetVolume float32 round-trip
+    let cmd = ProtoCommandEnvelope {
+        request_id: 101u64,
+        command: .SetVolume { level: 1.5 },
+    }
+    let cmd_dec = decode_command_envelope(encode_command_envelope(cmd).view_of())?
+    assert cmd_dec.request_id == 101u64
+    match cmd_dec.command {
+        .SetVolume { level } => assert level > 1.49 && level < 1.51,
+        _ => assert false,
+    }
+
+    // EventEnvelope carrying PlayerState, PlaybackAnchor, and QueueSnapshot (with Devanagari title)
+    let track = preet_contract.Track {
+        id: "vid_hi_01",
+        title: "सपने और संगीत",
+        artists: [preet_contract.ArtistRef { id: "ar_1", name: "Preet Ensemble" }],
+        album: .Some(preet_contract.AlbumRef { id: "al_1", title: "Nocturne" }),
+        duration_ms: 214_000u64,
+        kind: .Song,
+        artwork_rev: 5u64,
+        is_explicit: false,
+        is_local: false,
+    }
+    let q_snap = preet_contract.QueueSnapshot {
+        queue_rev: 12u64,
+        current_index: .Some(0u64),
+        entries: [preet_contract.QueueEntry { item_id: 77u64, track, added_by_user: true }],
+    }
+    let ev_q = ProtoEventEnvelope {
+        epoch: 3u64,
+        seq: 88u64,
+        event: .QueueChanged { queue: q_snap },
+    }
+    let ev_q_dec = decode_event_envelope(encode_event_envelope(ev_q).view_of())?
+    assert ev_q_dec.epoch == 3u64
+    assert ev_q_dec.seq == 88u64
+    match ev_q_dec.event {
+        .QueueChanged { queue } => {
+            assert queue.queue_rev == 12u64
+            assert queue.current_index == .Some(0u64)
+            assert queue.entries.len() == 1
+            assert queue.entries[0].item_id == 77u64
+            assert queue.entries[0].track.title == "सपने और संगीत"
+            assert queue.entries[0].added_by_user
+        },
+        _ => assert false,
+    }
+
+    let anchor = preet_contract.PlaybackAnchor {
+        epoch: 3u64,
+        sequence: 89u64,
+        media_generation: 2u64,
+        discontinuity_id: 1u64,
+        position_ms: 15_250u64,
+        wall_time_ms: 1_700_000_000_000u64,
+        presentation_latency_ms: 24u32,
+        rate: 1.0,
+        playing: true,
+    }
+    let ev_a = ProtoEventEnvelope {
+        epoch: 3u64,
+        seq: 89u64,
+        event: .PlaybackAnchor { anchor },
+    }
+    let ev_a_dec = decode_event_envelope(encode_event_envelope(ev_a).view_of())?
+    match ev_a_dec.event {
+        .PlaybackAnchor { anchor } => {
+            assert anchor.position_ms == 15_250u64
+            assert anchor.presentation_latency_ms == 24u32
+            assert anchor.rate > 0.99 && anchor.rate < 1.01
+            assert anchor.playing
+        },
+        _ => assert false,
+    }
+}
+
+test "proto_codec rejects malformed/truncated frames with typed IpcErr and skips unknown fields" {
+    // Missing oneof command fails cleanly
+    let empty: Vec<u8> = Vec.new()
+    let empty_cmd_err = try {
+        let _ = decode_command_envelope(empty.view_of())?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .MalformedFrame,
+    }
+    assert empty_cmd_err
+
+    // Truncated varint / bogus bytes never trap
+    let bad_bytes: [u8] = [0x80u8, 0x80u8, 0x80u8]
+    let bad_ev_err = try {
+        let _ = decode_event_envelope(bad_bytes)?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .MalformedFrame,
+    }
+    assert bad_ev_err
+
+    // Forward-compatibility: unknown field 99 is skipped cleanly
+    let w = std.bytes.Writer.new()
+    push_u64_field(mut w, 1, 7u64)
+    push_u64_field(mut w, 2, 11u64)
+    push_str_field(mut w, 99, "future-extension")
+    push_u64_field(mut w, 14, 55u64)
+    let fwd = decode_event_envelope(std.bytes.Writer.into_vec(move w).view_of())?
+    assert fwd.epoch == 7u64
+    assert fwd.seq == 11u64
+    match fwd.event {
+        .LyricsChanged { lyrics_rev } => assert lyrics_rev == 55u64,
+        _ => assert false,
+    }
+}

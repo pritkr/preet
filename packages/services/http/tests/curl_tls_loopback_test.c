@@ -185,31 +185,118 @@ static bool openssl_available(void) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-static bool generate_self_signed_cert(const char *cert_path, const char *key_path) {
+static bool run_cmd_silent(char *const argv[]) {
     pid_t pid = fork();
     if (pid < 0) {
         return false;
     }
     if (pid == 0) {
         redirect_stdio_to_devnull();
-        char *argv[] = {
-            "openssl", "req", "-x509",
-            "-newkey", "rsa:2048",
-            "-keyout", (char *)key_path,
-            "-out", (char *)cert_path,
-            "-days", "1",
-            "-nodes",
-            "-subj", "/CN=127.0.0.1",
-            "-addext", "subjectAltName=IP:127.0.0.1",
-            NULL
-        };
-        execvp("openssl", argv);
+        execvp(argv[0], argv);
         _exit(127);
     }
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool generate_self_signed_cert(const char *cert_path, const char *key_path,
+                                      const char *subj, const char *san_ext) {
+    char *argv[] = {
+        "openssl", "req", "-x509",
+        "-newkey", "rsa:2048",
+        "-keyout", (char *)key_path,
+        "-out", (char *)cert_path,
+        "-days", "1",
+        "-nodes",
+        "-subj", (char *)subj,
+        "-addext", (char *)san_ext,
+        NULL
+    };
+    return run_cmd_silent(argv);
+}
+
+static bool generate_expired_cert(const char *tmpdir, const char *cert_path, const char *key_path) {
+    char ca_key[256], ca_crt[256], csr_path[256], idx_path[256], ser_path[256], cnf_path[256];
+    char newcerts_dir[256];
+    snprintf(ca_key, sizeof(ca_key), "%s/ca.key", tmpdir);
+    snprintf(ca_crt, sizeof(ca_crt), "%s/ca.crt", tmpdir);
+    snprintf(csr_path, sizeof(csr_path), "%s/leaf.csr", tmpdir);
+    snprintf(idx_path, sizeof(idx_path), "%s/index.txt", tmpdir);
+    snprintf(ser_path, sizeof(ser_path), "%s/serial", tmpdir);
+    snprintf(cnf_path, sizeof(cnf_path), "%s/ca.cnf", tmpdir);
+    snprintf(newcerts_dir, sizeof(newcerts_dir), "%s", tmpdir);
+
+    FILE *f_idx = fopen(idx_path, "wb");
+    if (f_idx == NULL) return false;
+    fclose(f_idx);
+
+    FILE *f_ser = fopen(ser_path, "wb");
+    if (f_ser == NULL) return false;
+    fputs("01\n", f_ser);
+    fclose(f_ser);
+
+    FILE *f_cnf = fopen(cnf_path, "wb");
+    if (f_cnf == NULL) return false;
+    fprintf(f_cnf,
+            "[ca]\n"
+            "default_ca = CA_default\n"
+            "[CA_default]\n"
+            "dir = %s\n"
+            "database = %s\n"
+            "new_certs_dir = %s\n"
+            "certificate = %s\n"
+            "serial = %s\n"
+            "private_key = %s\n"
+            "default_md = sha256\n"
+            "policy = policy_any\n"
+            "x509_extensions = v3_leaf\n"
+            "[policy_any]\n"
+            "commonName = supplied\n"
+            "[v3_leaf]\n"
+            "subjectAltName = IP:127.0.0.1\n",
+            tmpdir, idx_path, newcerts_dir, ca_crt, ser_path, ca_key);
+    fclose(f_cnf);
+
+    char *ca_argv[] = {
+        "openssl", "req", "-x509", "-newkey", "rsa:2048",
+        "-keyout", ca_key, "-out", ca_crt, "-days", "1", "-nodes",
+        "-subj", "/CN=PreetTestCA", NULL
+    };
+    if (!run_cmd_silent(ca_argv)) return false;
+
+    char *csr_argv[] = {
+        "openssl", "req", "-new", "-newkey", "rsa:2048",
+        "-keyout", (char *)key_path, "-out", csr_path, "-nodes",
+        "-subj", "/CN=127.0.0.1", NULL
+    };
+    if (!run_cmd_silent(csr_argv)) return false;
+
+    char *sign_argv[] = {
+        "openssl", "ca", "-batch", "-notext",
+        "-config", cnf_path,
+        "-startdate", "20200101000000Z",
+        "-enddate", "20200102000000Z",
+        "-in", csr_path,
+        "-out", (char *)cert_path,
+        NULL
+    };
+    bool ok = run_cmd_silent(sign_argv);
+
+    (void)unlink(ca_key);
+    (void)unlink(ca_crt);
+    (void)unlink(csr_path);
+    (void)unlink(idx_path);
+    (void)unlink(ser_path);
+    (void)unlink(cnf_path);
+    char extra[280];
+    snprintf(extra, sizeof(extra), "%s/index.txt.old", tmpdir); (void)unlink(extra);
+    snprintf(extra, sizeof(extra), "%s/index.txt.attr", tmpdir); (void)unlink(extra);
+    snprintf(extra, sizeof(extra), "%s/index.txt.attr.old", tmpdir); (void)unlink(extra);
+    snprintf(extra, sizeof(extra), "%s/serial.old", tmpdir); (void)unlink(extra);
+    snprintf(extra, sizeof(extra), "%s/01.pem", tmpdir); (void)unlink(extra);
+    return ok;
 }
 
 static uint16_t reserve_ephemeral_port(void) {
@@ -269,12 +356,7 @@ static void reap_child(pid_t pid) {
     }
 }
 
-static void test_loopback_tls_rejects_self_signed(void) {
-    if (!openssl_available()) {
-        printf("SKIP: openssl not available; skipping live loopback TLS negative-cert test\n");
-        return;
-    }
-
+static void run_negative_cert_case(const char *label, int mode, int *false_accept_count) {
     char tmpdir[] = "/tmp/preet_curl_tls_XXXXXX";
     if (mkdtemp(tmpdir) == NULL) {
         CHECK(false, "mkdtemp failed for /tmp/preet_curl_tls_XXXXXX");
@@ -287,9 +369,16 @@ static void test_loopback_tls_rejects_self_signed(void) {
     snprintf(key_path, sizeof(key_path), "%s/key.pem", tmpdir);
 
     pid_t server_pid = -1;
-
-    if (!generate_self_signed_cert(cert_path, key_path)) {
-        CHECK(false, "openssl failed to generate temporary self-signed cert");
+    bool cert_ok = false;
+    if (mode == 0) {
+        cert_ok = generate_self_signed_cert(cert_path, key_path, "/CN=127.0.0.1", "subjectAltName=IP:127.0.0.1");
+    } else if (mode == 1) {
+        cert_ok = generate_self_signed_cert(cert_path, key_path, "/CN=wrong.example.invalid", "subjectAltName=DNS:wrong.example.invalid");
+    } else {
+        cert_ok = generate_expired_cert(tmpdir, cert_path, key_path);
+    }
+    if (!cert_ok) {
+        CHECK(false, "openssl failed to generate negative-cert fixture");
         goto cleanup;
     }
 
@@ -324,7 +413,7 @@ static void test_loopback_tls_rejects_self_signed(void) {
 
     char url[512];
     snprintf(url, sizeof(url),
-             "https://127.0.0.1:%u/stream?api_key=SECRET_KEY_12345&token=SUPER_SECRET_TOKEN#SECRET_FRAG",
+             "https://127.0.0.1:%u/stream?api_key=SECRET_KEY_12345&SAPISID=SECRET_COOKIE#SECRET_FRAG",
              (unsigned)port);
 
     uint8_t body_buf[4096];
@@ -353,15 +442,17 @@ static void test_loopback_tls_rejects_self_signed(void) {
         sleep_ms(50);
     }
 
-    CHECK_STATUS(st, PREET_HTTP_ERR_TLS_REJECTED,
-                 "libcurl must reject untrusted self-signed loopback certificate");
-    CHECK(st != PREET_HTTP_OK, "self-signed TLS handshake must never succeed");
+    if (st == PREET_HTTP_OK) {
+        (*false_accept_count)++;
+    }
+    CHECK_STATUS(st, PREET_HTTP_ERR_TLS_REJECTED, label);
+    CHECK(st != PREET_HTTP_OK, "negative-cert TLS handshake must never succeed");
     CHECK(resp.body_len == 0, "rejected TLS request must return 0 body bytes");
     CHECK(resp.final_url[0] == '\0', "rejected TLS request must leave final_url empty");
     CHECK(strstr(resp.error_url, "SECRET_KEY_12345") == NULL,
           "error_url must not leak api_key query parameter");
-    CHECK(strstr(resp.error_url, "SUPER_SECRET_TOKEN") == NULL,
-          "error_url must not leak token query parameter");
+    CHECK(strstr(resp.error_url, "SECRET_COOKIE") == NULL,
+          "error_url must not leak SAPISID query parameter");
     CHECK(strstr(resp.error_url, "SECRET_FRAG") == NULL,
           "error_url must not leak URL fragment");
     CHECK(strchr(resp.error_url, '?') == NULL,
@@ -371,14 +462,26 @@ static void test_loopback_tls_rejects_self_signed(void) {
     CHECK(strstr(preet_http_status_str(st), "SECRET") == NULL,
           "status string must not leak secrets");
 
-    printf("INFO: loopback TLS test result: %s (error_url=%s, body_len=%zu)\n",
-           preet_http_status_str(st), resp.error_url, resp.body_len);
+    printf("INFO: loopback TLS [%s] -> %s (error_url=%s, body_len=%zu)\n",
+           label, preet_http_status_str(st), resp.error_url, resp.body_len);
 
 cleanup:
     reap_child(server_pid);
     (void)unlink(cert_path);
     (void)unlink(key_path);
     (void)rmdir(tmpdir);
+}
+
+static void test_loopback_tls_negative_cert_matrix(void) {
+    if (!openssl_available()) {
+        printf("SKIP: openssl not available; skipping live loopback TLS negative-cert test\n");
+        return;
+    }
+    int false_accept = 0;
+    run_negative_cert_case("self-signed", 0, &false_accept);
+    run_negative_cert_case("wrong-host", 1, &false_accept);
+    run_negative_cert_case("expired", 2, &false_accept);
+    CHECK(false_accept == 0, "false_accept must be strictly 0 across all negative-cert cases");
 }
 #endif
 
@@ -388,7 +491,7 @@ int main(void) {
     test_header_injection_rejected();
 
 #ifdef PREET_HTTP_USE_LIBCURL
-    test_loopback_tls_rejects_self_signed();
+    test_loopback_tls_negative_cert_matrix();
 #else
     /* Verify fail-closed unavailable status when compiled without libcurl. */
     uint8_t buf[64];

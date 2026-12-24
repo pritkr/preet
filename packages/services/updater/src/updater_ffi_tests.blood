@@ -1,0 +1,229 @@
+namespace preet_updater;
+
+priv fn rm_if_exists(path: str) -> () needs { std.sys.Fs } {
+    let _ = try {
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.remove(path)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "FIPS 180-4 sha256_hex matches NIST test vectors and verify_staged_artifact enforces Ed25519 + SHA-256" {
+    assert sha256_hex(std.bytes.of_str("").view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex(std.bytes.of_str("abc").view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let payload = std.bytes.of_str("preet-binary-v2")
+    let good_sha = sha256_hex(payload.view_of())
+    assert constant_time_hex_eq(good_sha, good_sha)
+    assert !constant_time_hex_eq(good_sha, "0000000000000000000000000000000000000000000000000000000000000000")
+
+    // FailClosed verifier must reject unverified Ed25519 signatures even when SHA-256 matches.
+    provide { Ed25519Verifier.FailClosed } {
+        let info = verify_staged_artifact(
+            "pubkey",
+            std.bytes.of_str("manifest").view_of(),
+            "sig",
+            payload.view_of(),
+            good_sha,
+            "0.2.0",
+            200u64,
+            .Stable,
+            "linux-x86_64",
+            1u32,
+        )
+        assert !info.signature_verified
+        assert info.sha256_verified
+    }
+}
+
+test "execute_locked_activation swaps atomically and rolls back on failed offline health probe" {
+    let lock_path = "/tmp/preet_upd_ffi_test.lock"
+    let staged_path = "/tmp/preet_upd_ffi_staged.bin"
+    let target_path = "/tmp/preet_upd_ffi_target.bin"
+    let prev_path = "/tmp/preet_upd_ffi_prev.bin"
+
+    provide { std.sys.Host, std.mem.Arena, UpdaterLockC } {
+        rm_if_exists(lock_path)
+        rm_if_exists(staged_path)
+        rm_if_exists(target_path)
+        rm_if_exists(prev_path)
+
+        std.sys.write_text(target_path, "v1-old-binary")?
+        std.sys.write_text(staged_path, "v2-bad-binary")?
+
+        let st0 = initial_state(default_settings(), 100u64, 1u32)
+        let st1 = apply_event(st0, .StartCheck)?
+        let manifest = ManifestInfo {
+            version: "0.2.0",
+            version_code: 200u64,
+            channel: .Stable,
+            platform: "linux-x86_64",
+            protocol_major: 1u32,
+            signature_verified: true,
+            sha256_verified: true,
+        }
+        let st2 = accept_update(st1, manifest, "linux-x86_64")?
+        let st3 = apply_event(st2, .DownloadFinished)?
+        let st4 = apply_event(st3, .VerificationPassed)?
+        let st5 = apply_event(st4, .RequestRestart)?
+        let st6 = apply_event(st5, .BeginCheckpoint)?
+
+        // Two failed local readiness probes trigger automatic atomic rollback + blocked_version_code.
+        let bad_probe = HealthProbe {
+            uds_bind_ok: false,
+            sqlite_quick_check_ok: true,
+            host_registry_ok: true,
+            network_online: false,
+        }
+        let rolled = execute_locked_activation(
+            st6,
+            lock_path,
+            staged_path,
+            target_path,
+            prev_path,
+            [bad_probe, bad_probe],
+        )?
+        assert rolled.phase == .RolledBack
+        assert rolled.blocked_version_code == .Some(200u64)
+        assert std.sys.Fs.read_text(target_path)? == "v1-old-binary"
+
+        // Re-attempting the blocked version_code must be rejected (anti-rollback-loop guard).
+        let retry_state = apply_event(rolled, .StartCheck)?
+        let blocked_res = try {
+            let _ = accept_update(retry_state, manifest, "linux-x86_64")?
+            false
+        } catch {
+            UpdateErr { kind, .. } => kind == .BlockedVersion,
+        }
+        assert blocked_res
+
+        rm_if_exists(lock_path)
+        rm_if_exists(staged_path)
+        rm_if_exists(target_path)
+        rm_if_exists(prev_path)
+    }
+}
+
+test "Ed25519Verifier.NativeC enforces RFC 8032 positive, tampered, wrong-key, truncated, and downgrade vectors" {
+    // Official RFC 8032 §7.1 test vectors (public, zero private keys).
+    let pk_empty = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    let sig_empty = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+
+    let pk_msg2 = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+    let sig_msg2 = "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    let msg2_bytes: [u8] = [0x72u8]
+    let tampered_bytes: [u8] = [0x73u8]
+    let artifact = std.bytes.of_str("preet-release-v0.2.0")
+    let artifact_sha = sha256_hex(artifact.view_of())
+
+    provide { std.mem.Arena, UpdaterLockC, Ed25519Verifier.NativeC } {
+        // 1. Positive RFC 8032 vectors (empty + 1-byte message)
+        let ok_empty = verify_staged_artifact(
+            pk_empty,
+            std.bytes.of_str("").view_of(),
+            sig_empty,
+            artifact.view_of(),
+            artifact_sha,
+            "0.2.0",
+            200u64,
+            .Stable,
+            "linux-x86_64",
+            1u32,
+        )
+        assert ok_empty.signature_verified
+        assert ok_empty.sha256_verified
+
+        let ok_msg2 = verify_staged_artifact(
+            pk_msg2,
+            msg2_bytes,
+            sig_msg2,
+            artifact.view_of(),
+            artifact_sha,
+            "0.2.0",
+            200u64,
+            .Stable,
+            "linux-x86_64",
+            1u32,
+        )
+        assert ok_msg2.signature_verified
+        assert ok_msg2.sha256_verified
+
+        // 2. Tampered manifest payload -> rejected
+        let tampered = verify_staged_artifact(
+            pk_msg2,
+            tampered_bytes,
+            sig_msg2,
+            artifact.view_of(),
+            artifact_sha,
+            "0.2.0",
+            200u64,
+            .Stable,
+            "linux-x86_64",
+            1u32,
+        )
+        assert !tampered.signature_verified
+
+        // 3. Wrong public key -> rejected
+        let wrong_key = verify_staged_artifact(
+            pk_empty,
+            msg2_bytes,
+            sig_msg2,
+            artifact.view_of(),
+            artifact_sha,
+            "0.2.0",
+            200u64,
+            .Stable,
+            "linux-x86_64",
+            1u32,
+        )
+        assert !wrong_key.signature_verified
+
+        // 4. Truncated signature -> rejected
+        let truncated = verify_staged_artifact(
+            pk_msg2,
+            msg2_bytes,
+            "92a009a9f0d4",
+            artifact.view_of(),
+            artifact_sha,
+            "0.2.0",
+            200u64,
+            .Stable,
+            "linux-x86_64",
+            1u32,
+        )
+        assert !truncated.signature_verified
+
+        // 5. Downgrade rejection (version_code <= current_version_code even when sig+sha pass)
+        let st_check = apply_event(initial_state(default_settings(), 250u64, 1u32), .StartCheck)?
+        let downgraded = try {
+            let _ = accept_update(st_check, ok_msg2, "linux-x86_64")?
+            false
+        } catch {
+            UpdateErr { kind, .. } => kind == .DowngradeRejected,
+        }
+        assert downgraded
+
+        // 6. Offline health probe commit path (network_online: false still commits!)
+        let st_ok = apply_event(initial_state(default_settings(), 100u64, 1u32), .StartCheck)?
+        let st_acc = accept_update(st_ok, ok_msg2, "linux-x86_64")?
+        let st_dl = apply_event(st_acc, .DownloadFinished)?
+        let st_ver = apply_event(st_dl, .VerificationPassed)?
+        let st_req = apply_event(st_ver, .RequestRestart)?
+        let st_chk = apply_event(st_req, .BeginCheckpoint)?
+        let st_act = apply_event(st_chk, .CheckpointFlushed)?
+        let st_hc = apply_event(st_act, .ActivationCompleted)?
+        let offline_probe = HealthProbe {
+            uds_bind_ok: true,
+            sqlite_quick_check_ok: true,
+            host_registry_ok: true,
+            network_online: false,
+        }
+        let committed = evaluate_health_probe(st_hc, offline_probe)?
+        assert committed.phase == .Committed
+        assert HEALTH_PROBE_TIMEOUT_MS == 5_000u64
+    }
+}
+

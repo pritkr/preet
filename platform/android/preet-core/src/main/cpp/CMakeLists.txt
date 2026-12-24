@@ -25,10 +25,10 @@ target_compile_options(preet_jni PRIVATE
 
 target_link_libraries(preet_jni PRIVATE m)
 
-# Link the Blood v0.0.21 arm64-v8a cdylib when present.
+# Link the Blood v0.0.22 arm64-v8a cdylib when present.
 set(PREET_CORE_SO
     "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libpreet_core.so"
-    CACHE FILEPATH "Path to libpreet_core.so emitted by Blood v0.0.21"
+    CACHE FILEPATH "Path to libpreet_core.so emitted by Blood v0.0.22"
 )
 
 if(EXISTS "${PREET_CORE_SO}")

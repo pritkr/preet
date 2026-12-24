@@ -1,0 +1,64 @@
+namespace preetd_app;
+
+priv fn rm_db_files(base: str) -> () needs { std.sys.Fs } {
+    cleanup_test_path(base)
+    cleanup_test_path("${base}-wal")
+    cleanup_test_path("${base}-shm")
+}
+
+test "SettingsStore.Sqlite persists across reopen and recovers cleanly from interrupted/corrupt values" {
+    let db_path = "/tmp/preetd_sqlite_settings_test.db"
+    provide { std.sys.Host, preet_storage_sqlite_ffi.SqliteC, preet_storage_sqlite_ffi.SqliteKv.Live } {
+        rm_db_files(db_path)
+
+        let custom = preet_settings.UserSettings {
+            theme_id: "everforest-dark",
+            palette_id: .Some(.Terracotta),
+            appearance_dark: true,
+            volume_pct: 175u16,
+            audio_quality: .LosslessLocal,
+            sponsorblock_enabled: false,
+            scrobble_enabled: false,
+            offline_quota_mb: 4096u32,
+            reduced_motion: true,
+            reduced_transparency: true,
+        }
+        provide { SettingsStore.Sqlite(db_path) } {
+            preet_settings.update_settings(custom)?
+        }
+
+        // Reopen fresh SQLite connection and verify all persisted preferences survived.
+        let reloaded = load_settings_sqlite(db_path)?
+        assert reloaded.theme_id == "everforest-dark"
+        assert reloaded.palette_id == .Some(.Terracotta)
+        assert reloaded.appearance_dark
+        assert reloaded.volume_pct == 175u16
+        assert reloaded.audio_quality == .LosslessLocal
+        assert !reloaded.sponsorblock_enabled
+        assert reloaded.offline_quota_mb == 4096u32
+        assert reloaded.reduced_motion
+        assert reloaded.reduced_transparency
+
+        // Simulate partial/corrupted out-of-range value written directly to SQLite (interrupted write / downgrade):
+        // loader must recover safely to defaults without trapping.
+        let raw_db = preet_storage_sqlite_ffi.SqliteStore.open(db_path)?
+        raw_db.set_setting("settings.volume_pct", "9999")?
+        raw_db.set_setting("settings.theme_id", "nonexistent-corrupt-theme")?
+        // Zero-secret invariant: sqlite_shim rejects secret substrings even on raw writes.
+        let secret_rejected = try {
+            raw_db.set_setting("settings.note", "SAPISID=should_never_persist")?
+            false
+        } catch {
+            preet_contract.ParseErr { .. } => true,
+        }
+        assert secret_rejected
+        raw_db.close()
+
+        let recovered = load_settings_sqlite(db_path)?
+        assert recovered.volume_pct == 100u16
+        assert recovered.theme_id == "studio"
+        assert recovered.offline_quota_mb == 4096u32
+
+        rm_db_files(db_path)
+    }
+}

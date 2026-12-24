@@ -2,4 +2,13 @@ Package {
     name: "preet_updater"
     version: "0.1.0"
     caps: []
+    test_caps: [.Fs]
+    ffi: Ffi {
+        symbols: ["preet_updater_*"]
+        common: Link {
+            c_sources: ["updater_lock.c", "ed25519_verify.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
+    }
 }

@@ -249,3 +249,130 @@ test "verify_and_eval fails closed on hash mismatch and unavailable solver" {
         assert unavailable
     }
 }
+
+/// Low-level C11 FFI bindings to `packages/solver_ffi/quickjs_shim.c`.
+pub extern service QuickJsC {
+    fn create_default(mut out_vm: Option<std.ffi.MutPtr<u8>>) -> i32 = "preet_qjs_create_default";
+    fn set_phase(vm: std.ffi.MutPtr<u8>, is_preprocess: i32) -> i32 = "preet_qjs_set_phase";
+    fn set_heap_limit(vm: std.ffi.MutPtr<u8>, max_bytes: std.ffi.CSize) -> i32 = "preet_qjs_set_heap_limit";
+    fn idle_tick(vm: std.ffi.MutPtr<u8>, now_ms: u64) -> i32 = "preet_qjs_idle_tick";
+    fn get_heap_limit(vm: std.ffi.MutPtr<u8>) -> std.ffi.CSize = "preet_qjs_get_heap_limit";
+    fn get_stack_limit(vm: std.ffi.MutPtr<u8>) -> std.ffi.CSize = "preet_qjs_get_stack_limit";
+    fn get_watchdog_ms(vm: std.ffi.MutPtr<u8>) -> u32 = "preet_qjs_get_watchdog_ms";
+    fn is_active(vm: std.ffi.MutPtr<u8>) -> i32 = "preet_qjs_is_active";
+    fn eval_jsc(
+        vm: std.ffi.MutPtr<u8>,
+        bundle_js: [u8],
+        request_json: [u8],
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+        now_ms: u64,
+    ) -> i32 = "preet_qjs_eval_jsc";
+    fn destroy(vm: std.ffi.MutPtr<u8>) -> () = "preet_qjs_destroy";
+}
+
+/// Evaluates `jsc(request_json)` through `quickjs_shim.c` with two-phase budgets
+/// (preprocess: 128 MiB desktop / 96 MiB Android, 1 MiB stack, 3000 ms;
+///  steady: 32 MiB heap, 512 KiB stack, 250 ms; 20 s idle teardown).
+pub fn eval_via_quickjs_shim(
+    bundle_js: str,
+    request_json: str,
+    is_preprocess: bool,
+    now_ms: u64,
+) -> str needs { QuickJsC } fails { preet_contract.SolverErr } {
+    let vm_opt: Option<std.ffi.MutPtr<u8>> = .None
+    let rc_create = QuickJsC.create_default(mut vm_opt)
+    if rc_create != 0 {
+        fail status_to_solver_err(rc_create)
+    }
+    let .Some(vm) = vm_opt else {
+        fail status_to_solver_err(5)
+    }
+    defer { QuickJsC.destroy(vm) }
+
+    let phase_flag: i32 = if is_preprocess { 1 } else { 0 }
+    let rc_phase = QuickJsC.set_phase(vm, phase_flag)
+    if rc_phase != 0 {
+        fail status_to_solver_err(rc_phase)
+    }
+
+    let out_buf: Vec<u8> = Vec.with_capacity(65536)
+    for _ in 0..65536 {
+        out_buf.push(0u8)
+    }
+    let out_len = std.ffi.CSize.from_u64(0)
+    let rc_eval = QuickJsC.eval_jsc(
+        vm,
+        std.bytes.of_str(bundle_js).view_of(),
+        std.bytes.of_str(request_json).view_of(),
+        mut out_buf.items.slice_mut(0, 65536),
+        mut out_len,
+        now_ms,
+    )
+    if rc_eval != 0 {
+        fail status_to_solver_err(rc_eval)
+    }
+    let n = out_len.to_u64()
+    try {
+        std.text.from_utf8_slice(out_buf.view_of()[0..n])?
+    } catch {
+        std.Malformed { .. } => fail status_to_solver_err(5),
+    }
+}
+
+/// Solver layer wired directly to `quickjs_shim.c` (fails closed with Unavailable
+/// when QuickJS-NG is not linked into the binary).
+pub layer Solver.QuickJs: Solver needs { QuickJsC } {
+    fn eval_jsc(bundle_js: str, request_json: str) -> str fails { preet_contract.SolverErr } {
+        eval_via_quickjs_shim(bundle_js, request_json, false, 1000u64)?
+    }
+}
+
+test "QuickJsC two-phase budgets switch between steady and preprocess and tear down after 20s idle" {
+    provide { QuickJsC } {
+        let vm_opt: Option<std.ffi.MutPtr<u8>> = .None
+        assert QuickJsC.create_default(mut vm_opt) == 0
+        let .Some(vm) = vm_opt else {
+            assert false
+            return
+        }
+        defer { QuickJsC.destroy(vm) }
+
+        // Default steady budgets: 32 MiB heap, 512 KiB stack, 250 ms watchdog.
+        assert QuickJsC.get_heap_limit(vm).to_u64() == HEAP_STEADY_BYTES
+        assert QuickJsC.get_stack_limit(vm).to_u64() == STACK_STEADY_BYTES
+        assert QuickJsC.get_watchdog_ms(vm) == WATCHDOG_MS
+
+        // Preprocess phase: 128 MiB desktop heap, 1 MiB stack, 3000 ms watchdog.
+        assert QuickJsC.set_phase(vm, 1) == 0
+        assert QuickJsC.get_heap_limit(vm).to_u64() == HEAP_PREPROCESS_BYTES
+        assert QuickJsC.get_stack_limit(vm).to_u64() == STACK_PREPROCESS_BYTES
+        assert QuickJsC.get_watchdog_ms(vm) == PREPROCESS_WATCHDOG_MS
+
+        // Switch back to steady phase.
+        assert QuickJsC.set_phase(vm, 0) == 0
+        assert QuickJsC.get_heap_limit(vm).to_u64() == HEAP_STEADY_BYTES
+        assert QuickJsC.get_stack_limit(vm).to_u64() == STACK_STEADY_BYTES
+        assert QuickJsC.get_watchdog_ms(vm) == WATCHDOG_MS
+
+        // Stub backend returns Unavailable (6) and marks active so idle teardown triggers at 20s.
+        let out_buf: Vec<u8> = Vec.with_capacity(256)
+        for _ in 0..256 {
+            out_buf.push(0u8)
+        }
+        let out_len = std.ffi.CSize.from_u64(0)
+        let rc = QuickJsC.eval_jsc(
+            vm,
+            std.bytes.of_str("function jsc(x){return x;}").view_of(),
+            std.bytes.of_str("{}").view_of(),
+            mut out_buf.items.slice_mut(0, 256),
+            mut out_len,
+            1000u64,
+        )
+        assert rc == 6
+        assert QuickJsC.is_active(vm) == 1
+        assert QuickJsC.idle_tick(vm, 20_999u64) == 0
+        assert QuickJsC.idle_tick(vm, 21_000u64) == 1
+        assert QuickJsC.is_active(vm) == 0
+    }
+}

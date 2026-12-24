@@ -181,3 +181,98 @@ test "scan_folder uses FolderReader.Empty and rejects invalid roots" {
         assert(trav_rejected)
     }
 }
+
+test "FolderReader.LocalFs scans real filesystem with Devanagari audio and .lrc sidecars" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("preet-local-folders-") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        let root = tmp.path()
+        let sub = "${root}/संगीत"
+        std.sys.Fs.make_dir_all(sub) catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.write_text("${sub}/कुन फाया कुन.flac", "fake-flac-payload") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.write_text("${sub}/कुन फाया कुन.lrc", "[00:01.00] कुन फाया कुन\n") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.write_text("${root}/track.mp3", "fake-mp3") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.write_text("${root}/empty.opus", "") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.write_text("${root}/.hidden.mp3", "secret-hidden") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.write_text("${root}/notes.txt", "ignore me") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+
+        provide { FolderReader.LocalFs } {
+            let scanned = scan_folder(root) catch {
+                preet_contract.ParseErr { .. } => {
+                    assert(false)
+                    return
+                },
+            }
+            assert(scanned.len() == 2)
+        }
+
+        let paired = scan_folder_with_sidecars(root) catch {
+            preet_contract.ParseErr { .. } => {
+                assert(false)
+                return
+            },
+        }
+        assert(paired.len() == 2)
+        let saw_hindi = false
+        let saw_mp3 = false
+        for i in 0..paired.len() {
+            if paired[i].entry.rel_path == "संगीत/कुन फाया कुन.flac" {
+                saw_hindi = true
+                assert(paired[i].lrc_rel_path == .Some("संगीत/कुन फाया कुन.lrc"))
+            } else if paired[i].entry.rel_path == "track.mp3" {
+                saw_mp3 = true
+                assert(paired[i].lrc_rel_path == .None)
+            }
+        }
+        assert(saw_hindi)
+        assert(saw_mp3)
+
+        let cleaned = try {
+            std.r#test.TempDir.close(move tmp)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert(cleaned)
+    }
+}
+

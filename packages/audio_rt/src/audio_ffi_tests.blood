@@ -1,0 +1,90 @@
+namespace preet_audio_rt;
+
+test "audio_rt FFI enforces clamp-before-unmute and 0..200% volume split" {
+    provide { AudioMailbox } {
+        init_mailbox(1u64, 256u32)
+        assert mailbox_underruns() == 0u64
+
+        // Policy with boost disabled must clamp 200% down to unity 1.0 before unmute.
+        let clamped_off = apply_device_switch(
+            2.0,
+            DeviceBoostPolicy {
+                device_supports_boost: false,
+                opted_in: true,
+                device_max_boost: 2.0,
+            },
+        )
+        assert clamped_off == UNITY_BOOST
+
+        // Policy with opt-in disabled must also clamp 200% down to unity 1.0.
+        let clamped_no_optin = apply_device_switch(
+            2.0,
+            DeviceBoostPolicy {
+                device_supports_boost: true,
+                opted_in: false,
+                device_max_boost: 2.0,
+            },
+        )
+        assert clamped_no_optin == UNITY_BOOST
+
+        // Supported + opted-in allows up to device_max_boost (<= 2.0).
+        let allowed = apply_device_switch(
+            1.75,
+            DeviceBoostPolicy {
+                device_supports_boost: true,
+                opted_in: true,
+                device_max_boost: 2.0,
+            },
+        )
+        assert allowed > 1.74 && allowed < 1.76
+
+        // Release muted clamp after device settles.
+        set_muted_clamp(false)
+
+        provide { BoostSink.Live } {
+            let player_gain = apply_requested_volume(1.5, 1.0)
+            assert player_gain == 1.0
+            let half_gain = apply_requested_volume(0.5, 1.0)
+            assert half_gain > 0.49 && half_gain < 0.51
+        }
+
+        // GR telemetry is finite and <= 0.0 dB.
+        let gr_db = mailbox_last_gr_db()
+        assert gr_db <= 0.0
+
+        // Bridge through preet_audio_policy.resolve_gain_on_device_switch:
+        // Unknown device clamps 180% -> 100% with mute_before_apply.
+        let (unknown_dec, unknown_applied) = apply_policy_device_switch(
+            preet_audio_policy.DeviceSwitchRequest {
+                requested_gain_pct: 180u32,
+                pref: .None,
+                supports_pcm_boost: true,
+            },
+        )
+        assert unknown_dec.clamped
+        assert unknown_dec.mute_before_apply
+        assert unknown_dec.effective_gain_pct == 100u32
+        assert unknown_dec.reason == .UnknownDevice
+        assert unknown_applied == UNITY_BOOST
+
+        // Opted-in PCM device with 160% cap allows 160% boost cleanly.
+        let (opted_dec, opted_applied) = apply_policy_device_switch(
+            preet_audio_policy.DeviceSwitchRequest {
+                requested_gain_pct: 190u32,
+                pref: .Some(preet_audio_policy.DeviceBoostPref {
+                    key: preet_audio_policy.DeviceKey {
+                        device_id: "usb-dac-1",
+                        name_hash: 42u64,
+                    },
+                    boost_opted_in: true,
+                    max_gain_pct: 160u32,
+                }),
+                supports_pcm_boost: true,
+            },
+        )
+        assert opted_dec.clamped
+        assert opted_dec.effective_gain_pct == 160u32
+        assert opted_dec.reason == .AboveDeviceMax
+        assert opted_applied > 1.59 && opted_applied < 1.61
+    }
+}

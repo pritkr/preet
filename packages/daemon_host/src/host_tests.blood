@@ -419,3 +419,39 @@ test "status summaries are zero-secret and omit track metadata payloads" {
     assert !paused_summary.contains("POTOKEN456")
     assert !paused_summary.contains("\n")
 }
+
+test "audit: ShowSource, Replay with secret JSON, Probe, unknown command, and zero secret echo" {
+    let host = DaemonHost.new()
+
+    let (h1, src_msg) = execute_cli(move host, preet_cli.CliCommand.ShowSource)?
+    assert src_msg == "source: none"
+    assert h1.cursor.seq == 0
+
+    let secret_json = "{\"Cookie\":\"SID=SECRET_SID_99; SAPISID=SECRET_SAPI_88\",\"Authorization\":\"SAPISIDHASH 1700000000_SECRET_HASH\",\"po_token\":\"SECRET_POT_77\",\"url\":\"https://rr1.googlevideo.com/videoplayback?sig=SECRET_SIG_66\"}"
+    let (h2, replay_msg) = execute_cli(move h1, preet_cli.CliCommand.Replay { input: secret_json })?
+    assert replay_msg.starts_with("replay: ok: replay ")
+    assert !replay_msg.contains("SECRET_SID_99")
+    assert !replay_msg.contains("SECRET_SAPI_88")
+    assert !replay_msg.contains("SECRET_HASH")
+    assert !replay_msg.contains("SECRET_POT_77")
+    assert !replay_msg.contains("SECRET_SIG_66")
+    assert !replay_msg.contains("SAPISID")
+    assert !replay_msg.contains("Cookie")
+    assert h2.cursor.seq == 0
+
+    let (h3, probe_msg) = execute_cli(move h2, preet_cli.CliCommand.Probe)?
+    assert probe_msg == "probe: ok"
+    assert h3.cursor.seq == 0
+
+    // Unknown CLI command fails typed without echoing secret arguments.
+    let unknown_rejected = try {
+        let _ = preet_cli.parse_args(["unknown-cmd-SAPISID=LEAK99"])?
+        false
+    } catch {
+        preet_contract.ParseErr { field, message } => {
+            field == "command" && !message.contains("LEAK99") && !message.contains("SAPISID")
+        },
+    }
+    assert unknown_rejected
+}
+

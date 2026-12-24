@@ -596,3 +596,102 @@ test "StreamSource.Empty returns empty chunks, no duration, and rejects inverted
         assert rejected
     }
 }
+
+test "audit: validate_media_format rejects invalid MIME and itag while accepting valid audio/video" {
+    let ok: bool = try {
+        validate_media_format("audio/webm; codecs=\"opus\"", 251)?
+        validate_media_format("audio/mp4; codecs=\"mp4a.40.2\"", 140)?
+        validate_media_format("video/mp4; codecs=\"avc1.4d401f\"", 136)?
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert ok
+
+    let bad_itags: Vec<u32> = [0, 10000, std.u32.MAX]
+    for bad_tag in bad_itags {
+        let rejected = try {
+            validate_media_format("audio/webm", bad_tag)?
+            false
+        } catch {
+            TransportErr { kind, .. } => kind == .NotFound,
+        }
+        assert rejected
+    }
+
+    let bad_mimes: Vec<str> = [
+        "",
+        "   ",
+        "text/html",
+        "application/octet-stream",
+        "audio/",
+        "audio/; codecs=opus",
+        "audio/webm\r\nX-Injected: 1",
+        "video/",
+    ]
+    for bad_mime in bad_mimes {
+        let rejected = try {
+            validate_media_format(bad_mime, 251)?
+            false
+        } catch {
+            TransportErr { kind, message, .. } => kind == .NotFound && !message.contains("Injected"),
+        }
+        assert rejected
+    }
+}
+
+test "StreamSessionState handles >1 MiB multi-chunk DirectRange & SabrUmp, seek discontinuity, cancel, and 401/403 expiry" {
+    // 2.5 MiB DirectRange stream across 3 chunks capped at 1 MiB each.
+    let total: u64 = 2_621_440
+    let s0 = stream_session_init(.DirectRange, total)
+    let ok_multi = try {
+        let (s1, r1) = stream_session_next_chunk(s0, 2_000_000)?
+        assert r1.start == 0 && r1.end_inclusive == MAX_CHUNK_BYTES - 1
+        assert !s1.eof && s1.chunks_fetched == 1
+
+        let (s2, r2) = stream_session_next_chunk(s1, MAX_CHUNK_BYTES)?
+        assert r2.start == MAX_CHUNK_BYTES && r2.end_inclusive == (2 * MAX_CHUNK_BYTES) - 1
+        assert !s2.eof && s2.chunks_fetched == 2
+
+        let (s3, r3) = stream_session_next_chunk(s2, MAX_CHUNK_BYTES)?
+        assert r3.start == 2 * MAX_CHUNK_BYTES && r3.end_inclusive == total - 1
+        assert s3.eof && s3.chunks_fetched == 3
+
+        // Seek back into middle clears EOF and increments discontinuity_id.
+        let s4 = stream_session_seek(s3, 524_288)?
+        assert !s4.eof && s4.byte_offset == 524_288 && s4.discontinuity_id == 1
+
+        // Cooperative cancel rejects subsequent chunk fetches cleanly.
+        let s5 = stream_session_cancel(s4)
+        let cancel_rejected = try {
+            let _ = stream_session_next_chunk(s5, 65_536)?
+            false
+        } catch {
+            TransportErr { kind, .. } => kind == .Forbidden,
+        }
+        assert cancel_rejected
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert ok_multi
+
+    // SabrUmp >1 MiB progression + 401/403 expired session mapping.
+    let sabr0 = stream_session_init(.SabrUmp, 3_145_728)
+    let expired_401 = try {
+        let _ = stream_session_check_status(sabr0, 401)?
+        false
+    } catch {
+        TransportErr { kind, http_status, .. } => kind == .Forbidden && http_status == 401,
+    }
+    assert expired_401
+
+    let expired_403 = try {
+        let _ = stream_session_check_status(sabr0, 403)?
+        false
+    } catch {
+        TransportErr { kind, http_status, .. } => kind == .Forbidden && http_status == 403,
+    }
+    assert expired_403
+}
+

@@ -7,13 +7,61 @@ pub fn bad_to_parse(field: str, err: std.json.Bad) -> preet_contract.ParseErr {
     }
 }
 
-pub fn parse_root(bytes: [u8]) -> std.json.Cursor fails { preet_contract.ParseErr } {
+pub const MAX_JSON_BYTES: u64 = 4_194_304
+pub const MAX_JSON_DEPTH: u64 = 128
+
+priv fn check_json_limits(bytes: [u8]) -> () fails { preet_contract.ParseErr } {
     if bytes.len() == 0 {
         fail preet_contract.ParseErr {
             field: "$",
             message: "empty json payload",
         }
     }
+    if bytes.len() > MAX_JSON_BYTES {
+        fail preet_contract.ParseErr {
+            field: "$",
+            message: "json payload exceeds maximum size",
+        }
+    }
+    let decoded = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail preet_contract.ParseErr {
+            field: "$",
+            message: "invalid utf-8 in json payload",
+        },
+    }
+    let depth: u64 = 0
+    let in_str = false
+    let escaped = false
+    for i in 0..decoded.len() {
+        let b = decoded.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else if b == 34u8 {
+            in_str = true
+        } else if b == 123u8 || b == 91u8 {
+            depth = depth + 1
+            if depth > MAX_JSON_DEPTH {
+                fail preet_contract.ParseErr {
+                    field: "$",
+                    message: "json nesting exceeds maximum depth",
+                }
+            }
+        } else if b == 125u8 || b == 93u8 {
+            if depth > 0 {
+                depth = depth - 1
+            }
+        }
+    }
+}
+
+pub fn parse_root(bytes: [u8]) -> std.json.Cursor fails { preet_contract.ParseErr } {
+    check_json_limits(bytes)?
     let c = std.json.Cursor.new(bytes)
     let probe = std.json.Cursor.new(bytes)
     probe.skip_value() catch {

@@ -1,0 +1,1012 @@
+namespace preet_daemon;
+
+// Typed Protobuf v3 message codec matching `proto/preet_ipc.proto` 1:1.
+// Uses length-delimited u32_le framing from `codec.blood` (MAX_CONTROL_FRAME_BYTES = 1 MiB).
+// Untrusted bytes never trap: malformed/truncated payloads fail with `preet_contract.IpcErr`.
+
+priv fn malformed(msg: str) -> preet_contract.IpcErr {
+    preet_contract.IpcErr {
+        kind: preet_contract.IpcErrKind.MalformedFrame,
+        message: msg.clone(),
+    }
+}
+
+priv fn read_str(mut r: WireReader) -> str fails { preet_contract.IpcErr } {
+    let raw = read_bytes(mut r)?
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail malformed("malformed frame: invalid utf-8 string"),
+    }
+}
+
+// Pure IEEE-754 binary32 encoding for trusted finite floats (NaN/Inf normalize to 0.0).
+pub fn f32_to_ieee_bits(val: f32) -> u32 {
+    if val != val || val == 0.0 {
+        return 0u32
+    }
+    let sign: u32 = if val < 0.0 { 1u32 << 31 } else { 0u32 }
+    let x: f64 = if val < 0.0 { (-val).to_f64() } else { val.to_f64() }
+    if x > 3.4028234e38 {
+        return sign | 0x7F800000u32
+    }
+    let exp: i32 = 127
+    while x >= 2.0 && exp < 254 {
+        x = x * 0.5
+        exp = exp + 1
+    }
+    while x < 1.0 && exp > 1 {
+        x = x * 2.0
+        exp = exp - 1
+    }
+    if x < 1.0 {
+        // Subnormal
+        let sub = (x * 8388608.0 + 0.5).to_u64()
+        let mant: u32 = if sub > 0x7FFFFFu64 { 0x7FFFFFu32 } else { sub.to_u32() }
+        return sign | mant
+    }
+    let frac = (x - 1.0) * 8388608.0 + 0.5
+    let mant_u64 = frac.to_u64()
+    if mant_u64 >= 8388608u64 {
+        let next_exp = exp + 1
+        if next_exp >= 255 {
+            return sign | 0x7F800000u32
+        }
+        return sign | (next_exp.to_u32() << 23)
+    }
+    sign | (exp.to_u32() << 23) | (mant_u64.to_u32() & 0x7FFFFFu32)
+}
+
+// Pure IEEE-754 binary32 decoding (NaN/Inf fail closed to 0.0).
+pub fn ieee_bits_to_f32(bits: u32) -> f32 {
+    let sign = (bits >> 31) != 0u32
+    let exp = ((bits >> 23) & 0xFFu32).to_i32()
+    let mant = bits & 0x7FFFFFu32
+    if exp == 255 {
+        return 0.0
+    }
+    if exp == 0 && mant == 0u32 {
+        return 0.0
+    }
+    let mag: f64 = if exp == 0 {
+        let m = mant.to_f64() / 8388608.0
+        let s: f64 = m
+        for _ in 0..126 {
+            s = s * 0.5
+        }
+        s
+    } else {
+        let m = 1.0 + mant.to_f64() / 8388608.0
+        let shift = exp - 127
+        let s: f64 = m
+        if shift > 0 {
+            for _ in 0..shift {
+                s = s * 2.0
+            }
+        } else if shift < 0 {
+            for _ in 0..(-shift) {
+                s = s * 0.5
+            }
+        }
+        s
+    }
+    if sign { (-mag).to_f32() } else { mag.to_f32() }
+}
+
+pub fn push_f32_field(mut w: std.bytes.Writer, field_number: u32, value: f32) {
+    push_fixed32_field(mut w, field_number, f32_to_ieee_bits(value))
+}
+
+pub fn read_f32(mut r: WireReader) -> f32 fails { preet_contract.IpcErr } {
+    ieee_bits_to_f32(read_fixed32(mut r)?)
+}
+
+priv fn expect_wire(tag: FieldTag, expected: WireType) -> () fails { preet_contract.IpcErr } {
+    if tag.wire_type != expected {
+        fail malformed("malformed frame: wire type mismatch")
+    }
+}
+
+priv fn client_kind_to_u64(k: preet_contract.ClientKind) -> u64 {
+    match k {
+        .BloodUi => 1,
+        .NshDesktop => 2,
+        .NshAndroid => 3,
+        .Tui => 4,
+        .Cli => 5,
+    }
+}
+
+priv fn u64_to_client_kind(v: u64) -> preet_contract.ClientKind fails { preet_contract.IpcErr } {
+    match v {
+        1 => .BloodUi,
+        2 => .NshDesktop,
+        3 => .NshAndroid,
+        4 => .Tui,
+        5 => .Cli,
+        _ => fail malformed("malformed frame: unknown ClientKind"),
+    }
+}
+
+priv fn player_status_to_u64(s: preet_contract.PlayerStatus) -> u64 {
+    match s {
+        .Stopped => 0,
+        .Buffering => 1,
+        .Playing => 2,
+        .Paused => 3,
+        .Error => 4,
+    }
+}
+
+priv fn u64_to_player_status(v: u64) -> preet_contract.PlayerStatus fails { preet_contract.IpcErr } {
+    match v {
+        0 => .Stopped,
+        1 => .Buffering,
+        2 => .Playing,
+        3 => .Paused,
+        4 => .Error,
+        _ => fail malformed("malformed frame: unknown PlayerStatus"),
+    }
+}
+
+priv fn repeat_mode_to_u64(m: preet_contract.RepeatMode) -> u64 {
+    match m {
+        .Off => 0,
+        .All => 1,
+        .One => 2,
+    }
+}
+
+priv fn u64_to_repeat_mode(v: u64) -> preet_contract.RepeatMode fails { preet_contract.IpcErr } {
+    match v {
+        0 => .Off,
+        1 => .All,
+        2 => .One,
+        _ => fail malformed("malformed frame: unknown RepeatMode"),
+    }
+}
+
+// ---------- HelloRequest (proto/preet_ipc.proto lines 32-38) ----------
+
+pub struct ProtoHelloRequest {
+    pub supported_versions: Vec<u32>,
+    pub client_kind: preet_contract.ClientKind,
+    pub known_epoch: u64,
+    pub last_sequence: u64,
+    pub subscribe_audio_levels: bool,
+}
+
+pub fn encode_hello_request(req: ProtoHelloRequest) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    for i in 0..req.supported_versions.len() {
+        push_u64_field(mut w, 1, req.supported_versions[i].to_u64())
+    }
+    push_u64_field(mut w, 2, client_kind_to_u64(req.client_kind))
+    if req.known_epoch != 0 {
+        push_u64_field(mut w, 3, req.known_epoch)
+    }
+    if req.last_sequence != 0 {
+        push_u64_field(mut w, 4, req.last_sequence)
+    }
+    if req.subscribe_audio_levels {
+        push_bool_field(mut w, 5, true)
+    }
+    std.bytes.Writer.into_vec(move w)
+}
+
+pub fn decode_hello_request(data: [u8]) -> ProtoHelloRequest fails { preet_contract.IpcErr } {
+    let r = WireReader.new(data)
+    let versions: Vec<u32> = Vec.new()
+    let kind: preet_contract.ClientKind = .Cli
+    let has_kind = false
+    let known_epoch: u64 = 0
+    let last_sequence: u64 = 0
+    let subscribe_audio_levels = false
+
+    while !r.is_empty() {
+        let tag = read_tag(mut r)?
+        if tag.field_number == 1 {
+            if tag.wire_type == .Varint {
+                versions.push(read_u64(mut r)?.to_u32())
+            } else if tag.wire_type == .LengthDelimited {
+                let packed = read_bytes(mut r)?
+                let pr = WireReader.new(packed)
+                while !pr.is_empty() {
+                    versions.push(read_u64(mut pr)?.to_u32())
+                }
+            } else {
+                fail malformed("malformed frame: invalid wire type for supported_versions")
+            }
+        } else if tag.field_number == 2 {
+            expect_wire(tag, .Varint)?
+            kind = u64_to_client_kind(read_u64(mut r)?)?
+            has_kind = true
+        } else if tag.field_number == 3 {
+            expect_wire(tag, .Varint)?
+            known_epoch = read_u64(mut r)?
+        } else if tag.field_number == 4 {
+            expect_wire(tag, .Varint)?
+            last_sequence = read_u64(mut r)?
+        } else if tag.field_number == 5 {
+            expect_wire(tag, .Varint)?
+            subscribe_audio_levels = read_bool(mut r)?
+        } else {
+            skip_field(mut r, tag.wire_type)?
+        }
+    }
+    if !has_kind {
+        fail malformed("malformed frame: HelloRequest missing client_kind")
+    }
+    ProtoHelloRequest {
+        supported_versions: versions,
+        client_kind: kind,
+        known_epoch,
+        last_sequence,
+        subscribe_audio_levels,
+    }
+}
+
+// ---------- AudioCapabilities, DomainRevisions, ReadyResponse (proto/preet_ipc.proto lines 40-54, 120-128) ----------
+
+pub struct ProtoAudioCaps {
+    pub max_volume: f32,
+    pub has_limiter: bool,
+    pub limiter_ceiling_dbtp: f32,
+    pub sample_rate_hz: u32,
+}
+
+pub struct ProtoDomainRevisions {
+    pub queue_rev: u64,
+    pub lyrics_rev: u64,
+    pub artwork_rev: u64,
+    pub settings_rev: u64,
+    pub downloads_rev: u64,
+    pub local_library_rev: u64,
+}
+
+pub struct ProtoReadyResponse {
+    pub protocol_version: u32,
+    pub epoch: u64,
+    pub seq: u64,
+    pub resync_required: bool,
+    pub audio_caps: ProtoAudioCaps,
+    pub revisions: ProtoDomainRevisions,
+    pub player: preet_contract.PlayerState,
+    pub queue: preet_contract.QueueSnapshot,
+}
+
+pub fn encode_audio_caps(c: ProtoAudioCaps) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_f32_field(mut w, 1, c.max_volume)
+    if c.has_limiter {
+        push_bool_field(mut w, 2, true)
+    }
+    push_f32_field(mut w, 3, c.limiter_ceiling_dbtp)
+    push_u64_field(mut w, 4, c.sample_rate_hz.to_u64())
+    std.bytes.Writer.into_vec(move w)
+}
+
+pub fn decode_audio_caps(data: [u8]) -> ProtoAudioCaps fails { preet_contract.IpcErr } {
+    let r = WireReader.new(data)
+    let max_volume: f32 = 1.0
+    let has_limiter = false
+    let limiter_ceiling_dbtp: f32 = -1.0
+    let sample_rate_hz: u32 = 48000
+    while !r.is_empty() {
+        let tag = read_tag(mut r)?
+        if tag.field_number == 1 {
+            expect_wire(tag, .Fixed32)?
+            max_volume = read_f32(mut r)?
+        } else if tag.field_number == 2 {
+            expect_wire(tag, .Varint)?
+            has_limiter = read_bool(mut r)?
+        } else if tag.field_number == 3 {
+            expect_wire(tag, .Fixed32)?
+            limiter_ceiling_dbtp = read_f32(mut r)?
+        } else if tag.field_number == 4 {
+            expect_wire(tag, .Varint)?
+            sample_rate_hz = read_u64(mut r)?.to_u32()
+        } else {
+            skip_field(mut r, tag.wire_type)?
+        }
+    }
+    ProtoAudioCaps { max_volume, has_limiter, limiter_ceiling_dbtp, sample_rate_hz }
+}
+
+pub fn encode_domain_revisions(rev: ProtoDomainRevisions) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_u64_field(mut w, 1, rev.queue_rev)
+    push_u64_field(mut w, 2, rev.lyrics_rev)
+    push_u64_field(mut w, 3, rev.artwork_rev)
+    push_u64_field(mut w, 4, rev.settings_rev)
+    push_u64_field(mut w, 5, rev.downloads_rev)
+    push_u64_field(mut w, 6, rev.local_library_rev)
+    std.bytes.Writer.into_vec(move w)
+}
+
+pub fn decode_domain_revisions(data: [u8]) -> ProtoDomainRevisions fails { preet_contract.IpcErr } {
+    let r = WireReader.new(data)
+    let queue_rev: u64 = 0
+    let lyrics_rev: u64 = 0
+    let artwork_rev: u64 = 0
+    let settings_rev: u64 = 0
+    let downloads_rev: u64 = 0
+    let local_library_rev: u64 = 0
+    while !r.is_empty() {
+        let tag = read_tag(mut r)?
+        if tag.field_number == 1 {
+            expect_wire(tag, .Varint)?
+            queue_rev = read_u64(mut r)?
+        } else if tag.field_number == 2 {
+            expect_wire(tag, .Varint)?
+            lyrics_rev = read_u64(mut r)?
+        } else if tag.field_number == 3 {
+            expect_wire(tag, .Varint)?
+            artwork_rev = read_u64(mut r)?
+        } else if tag.field_number == 4 {
+            expect_wire(tag, .Varint)?
+            settings_rev = read_u64(mut r)?
+        } else if tag.field_number == 5 {
+            expect_wire(tag, .Varint)?
+            downloads_rev = read_u64(mut r)?
+        } else if tag.field_number == 6 {
+            expect_wire(tag, .Varint)?
+            local_library_rev = read_u64(mut r)?
+        } else {
+            skip_field(mut r, tag.wire_type)?
+        }
+    }
+    ProtoDomainRevisions {
+        queue_rev,
+        lyrics_rev,
+        artwork_rev,
+        settings_rev,
+        downloads_rev,
+        local_library_rev,
+    }
+}
+
+pub fn encode_ready_response(resp: ProtoReadyResponse) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_u64_field(mut w, 1, resp.protocol_version.to_u64())
+    push_u64_field(mut w, 2, resp.epoch)
+    push_u64_field(mut w, 3, resp.seq)
+    let caps = encode_audio_caps(resp.audio_caps)
+    push_bytes_field(mut w, 4, caps.view_of())
+    let revs = encode_domain_revisions(resp.revisions)
+    push_bytes_field(mut w, 5, revs.view_of())
+    let ps = encode_player_state(resp.player)
+    push_bytes_field(mut w, 6, ps.view_of())
+    let qs = encode_queue_snapshot(resp.queue)
+    push_bytes_field(mut w, 7, qs.view_of())
+    if resp.resync_required {
+        push_bool_field(mut w, 8, true)
+    }
+    std.bytes.Writer.into_vec(move w)
+}
+
+pub fn decode_ready_response(data: [u8]) -> ProtoReadyResponse fails { preet_contract.IpcErr } {
+    let r = WireReader.new(data)
+    let protocol_version: u32 = 0
+    let epoch: u64 = 0
+    let seq: u64 = 0
+    let resync_required = false
+    let audio_caps = ProtoAudioCaps {
+        max_volume: 1.0,
+        has_limiter: false,
+        limiter_ceiling_dbtp: -1.0,
+        sample_rate_hz: 48000,
+    }
+    let revisions = ProtoDomainRevisions {
+        queue_rev: 0,
+        lyrics_rev: 0,
+        artwork_rev: 0,
+        settings_rev: 0,
+        downloads_rev: 0,
+        local_library_rev: 0,
+    }
+    let player = preet_contract.PlayerState {
+        status: .Stopped,
+        current_item_id: .None,
+        current_track_id: .None,
+        media_generation: 0,
+        discontinuity_id: 0,
+        requested_volume: 1.0,
+        backend_max_volume: preet_contract.MAX_VOLUME,
+        muted: false,
+        repeat: .Off,
+        shuffle: false,
+        duration_ms: 0,
+        error_message: .None,
+    }
+    let queue = preet_contract.QueueSnapshot {
+        queue_rev: 0,
+        current_index: .None,
+        entries: [],
+    }
+    while !r.is_empty() {
+        let tag = read_tag(mut r)?
+        if tag.field_number == 1 {
+            expect_wire(tag, .Varint)?
+            protocol_version = read_u64(mut r)?.to_u32()
+        } else if tag.field_number == 2 {
+            expect_wire(tag, .Varint)?
+            epoch = read_u64(mut r)?
+        } else if tag.field_number == 3 {
+            expect_wire(tag, .Varint)?
+            seq = read_u64(mut r)?
+        } else if tag.field_number == 4 {
+            expect_wire(tag, .LengthDelimited)?
+            audio_caps = decode_audio_caps(read_bytes(mut r)?)?
+        } else if tag.field_number == 5 {
+            expect_wire(tag, .LengthDelimited)?
+            revisions = decode_domain_revisions(read_bytes(mut r)?)?
+        } else if tag.field_number == 6 {
+            expect_wire(tag, .LengthDelimited)?
+            player = decode_player_state(read_bytes(mut r)?)?
+        } else if tag.field_number == 7 {
+            expect_wire(tag, .LengthDelimited)?
+            queue = decode_queue_snapshot(read_bytes(mut r)?)?
+        } else if tag.field_number == 8 {
+            expect_wire(tag, .Varint)?
+            resync_required = read_bool(mut r)?
+        } else {
+            skip_field(mut r, tag.wire_type)?
+        }
+    }
+    ProtoReadyResponse {
+        protocol_version,
+        epoch,
+        seq,
+        resync_required,
+        audio_caps,
+        revisions,
+        player,
+        queue,
+    }
+}
+
+// ---------- PlayerState (proto/preet_ipc.proto lines 56-69) ----------
+
+pub fn encode_player_state(ps: preet_contract.PlayerState) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_u64_field(mut w, 1, player_status_to_u64(ps.status))
+    match ps.current_item_id {
+        .Some(id) => push_u64_field(mut w, 2, id),
+        .None => (),
+    }
+    match ps.current_track_id {
+        .Some(tid) => push_str_field(mut w, 3, tid),
+        .None => (),
+    }
+    push_u64_field(mut w, 4, ps.media_generation)
+    push_u64_field(mut w, 5, ps.discontinuity_id)
+    push_f32_field(mut w, 6, ps.requested_volume)
+    push_f32_field(mut w, 7, ps.backend_max_volume)
+    if ps.muted {
+        push_bool_field(mut w, 8, true)
+    }
+    push_u64_field(mut w, 9, repeat_mode_to_u64(ps.repeat))
+    if ps.shuffle {
+        push_bool_field(mut w, 10, true)
+    }
+    push_u64_field(mut w, 11, ps.duration_ms)
+    match ps.error_message {
+        .Some(msg) => push_str_field(mut w, 12, msg),
+        .None => (),
+    }
+    std.bytes.Writer.into_vec(move w)
+}
+
+pub fn decode_player_state(data: [u8]) -> preet_contract.PlayerState fails { preet_contract.IpcErr } {
+    let r = WireReader.new(data)
+    let status: preet_contract.PlayerStatus = .Stopped
+    let current_item_id: Option<u64> = .None
+    let current_track_id: Option<str> = .None
+    let media_generation: u64 = 0
+    let discontinuity_id: u64 = 0
+    let requested_volume: f32 = 1.0
+    let backend_max_volume: f32 = preet_contract.MAX_VOLUME
+    let muted = false
+    let repeat: preet_contract.RepeatMode = .Off
+    let shuffle = false
+    let duration_ms: u64 = 0
+    let error_message: Option<str> = .None
+
+    while !r.is_empty() {
+        let tag = read_tag(mut r)?
+        if tag.field_number == 1 {
+            expect_wire(tag, .Varint)?
+            status = u64_to_player_status(read_u64(mut r)?)?
+        } else if tag.field_number == 2 {
+            expect_wire(tag, .Varint)?
+            let v = read_u64(mut r)?
+            current_item_id = if v == 0 { .None } else { .Some(v) }
+        } else if tag.field_number == 3 {
+            expect_wire(tag, .LengthDelimited)?
+            let s = read_str(mut r)?
+            current_track_id = if s.is_empty() { .None } else { .Some(s) }
+        } else if tag.field_number == 4 {
+            expect_wire(tag, .Varint)?
+            media_generation = read_u64(mut r)?
+        } else if tag.field_number == 5 {
+            expect_wire(tag, .Varint)?
+            discontinuity_id = read_u64(mut r)?
+        } else if tag.field_number == 6 {
+            expect_wire(tag, .Fixed32)?
+            requested_volume = read_f32(mut r)?
+        } else if tag.field_number == 7 {
+            expect_wire(tag, .Fixed32)?
+            backend_max_volume = read_f32(mut r)?
+        } else if tag.field_number == 8 {
+            expect_wire(tag, .Varint)?
+            muted = read_bool(mut r)?
+        } else if tag.field_number == 9 {
+            expect_wire(tag, .Varint)?
+            repeat = u64_to_repeat_mode(read_u64(mut r)?)?
+        } else if tag.field_number == 10 {
+            expect_wire(tag, .Varint)?
+            shuffle = read_bool(mut r)?
+        } else if tag.field_number == 11 {
+            expect_wire(tag, .Varint)?
+            duration_ms = read_u64(mut r)?
+        } else if tag.field_number == 12 {
+            expect_wire(tag, .LengthDelimited)?
+            let s = read_str(mut r)?
+            error_message = if s.is_empty() { .None } else { .Some(s) }
+        } else {
+            skip_field(mut r, tag.wire_type)?
+        }
+    }
+    preet_contract.PlayerState {
+        status,
+        current_item_id,
+        current_track_id,
+        media_generation,
+        discontinuity_id,
+        requested_volume,
+        backend_max_volume,
+        muted,
+        repeat,
+        shuffle,
+        duration_ms,
+        error_message,
+    }
+}
+
+// ---------- PlaybackAnchor (proto/preet_ipc.proto lines 71-81) ----------
+
+pub fn encode_playback_anchor(a: preet_contract.PlaybackAnchor) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_u64_field(mut w, 1, a.epoch)
+    push_u64_field(mut w, 2, a.sequence)
+    push_u64_field(mut w, 3, a.media_generation)
+    push_u64_field(mut w, 4, a.discontinuity_id)
+    push_u64_field(mut w, 5, a.position_ms)
+    push_u64_field(mut w, 6, a.wall_time_ms)
+    push_u64_field(mut w, 7, a.presentation_latency_ms.to_u64())
+    push_f32_field(mut w, 8, a.rate)
+    if a.playing {
+        push_bool_field(mut w, 9, true)
+    }
+    std.bytes.Writer.into_vec(move w)
+}
+
+pub fn decode_playback_anchor(data: [u8]) -> preet_contract.PlaybackAnchor fails { preet_contract.IpcErr } {
+    let r = WireReader.new(data)
+    let epoch: u64 = 0
+    let sequence: u64 = 0
+    let media_generation: u64 = 0
+    let discontinuity_id: u64 = 0
+    let position_ms: u64 = 0
+    let wall_time_ms: u64 = 0
+    let presentation_latency_ms: u32 = 0
+    let rate: f32 = 1.0
+    let playing = false
+
+    while !r.is_empty() {
+        let tag = read_tag(mut r)?
+        if tag.field_number == 1 {
+            expect_wire(tag, .Varint)?
+            epoch = read_u64(mut r)?
+        } else if tag.field_number == 2 {
+            expect_wire(tag, .Varint)?
+            sequence = read_u64(mut r)?
+        } else if tag.field_number == 3 {
+            expect_wire(tag, .Varint)?
+            media_generation = read_u64(mut r)?
+        } else if tag.field_number == 4 {
+            expect_wire(tag, .Varint)?
+            discontinuity_id = read_u64(mut r)?
+        } else if tag.field_number == 5 {
+            expect_wire(tag, .Varint)?
+            position_ms = read_u64(mut r)?
+        } else if tag.field_number == 6 {
+            expect_wire(tag, .Varint)?
+            wall_time_ms = read_u64(mut r)?
+        } else if tag.field_number == 7 {
+            expect_wire(tag, .Varint)?
+            presentation_latency_ms = read_u64(mut r)?.to_u32()
+        } else if tag.field_number == 8 {
+            expect_wire(tag, .Fixed32)?
+            rate = read_f32(mut r)?
+        } else if tag.field_number == 9 {
+            expect_wire(tag, .Varint)?
+            playing = read_bool(mut r)?
+        } else {
+            skip_field(mut r, tag.wire_type)?
+        }
+    }
+    preet_contract.PlaybackAnchor {
+        epoch,
+        sequence,
+        media_generation,
+        discontinuity_id,
+        position_ms,
+        wall_time_ms,
+        presentation_latency_ms,
+        rate,
+        playing,
+    }
+}
+
+// ---------- Track, QueueEntry, QueueSnapshot (lines 96-118) ----------
+
+pub fn encode_track(t: preet_contract.Track) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_str_field(mut w, 1, t.id)
+    push_str_field(mut w, 2, t.title)
+    for i in 0..t.artists.len() {
+        push_str_field(mut w, 3, t.artists[i].name)
+    }
+    match t.album {
+        .Some(a) => push_str_field(mut w, 4, a.title),
+        .None => (),
+    }
+    push_u64_field(mut w, 5, t.duration_ms)
+    push_u64_field(mut w, 6, t.artwork_rev)
+    if t.is_explicit {
+        push_bool_field(mut w, 7, true)
+    }
+    if t.is_local {
+        push_bool_field(mut w, 8, true)
+    }
+    std.bytes.Writer.into_vec(move w)
+}
+
+pub fn decode_track(data: [u8]) -> preet_contract.Track fails { preet_contract.IpcErr } {
+    let r = WireReader.new(data)
+    let id = ""
+    let title = ""
+    let artists: Vec<preet_contract.ArtistRef> = Vec.new()
+    let album: Option<preet_contract.AlbumRef> = .None
+    let duration_ms: u64 = 0
+    let artwork_rev: u64 = 0
+    let is_explicit = false
+    let is_local = false
+
+    while !r.is_empty() {
+        let tag = read_tag(mut r)?
+        if tag.field_number == 1 {
+            expect_wire(tag, .LengthDelimited)?
+            id = read_str(mut r)?
+        } else if tag.field_number == 2 {
+            expect_wire(tag, .LengthDelimited)?
+            title = read_str(mut r)?
+        } else if tag.field_number == 3 {
+            expect_wire(tag, .LengthDelimited)?
+            let name = read_str(mut r)?
+            artists.push(preet_contract.ArtistRef { id: "", name })
+        } else if tag.field_number == 4 {
+            expect_wire(tag, .LengthDelimited)?
+            let s = read_str(mut r)?
+            album = if s.is_empty() { .None } else { .Some(preet_contract.AlbumRef { id: "", title: s }) }
+        } else if tag.field_number == 5 {
+            expect_wire(tag, .Varint)?
+            duration_ms = read_u64(mut r)?
+        } else if tag.field_number == 6 {
+            expect_wire(tag, .Varint)?
+            artwork_rev = read_u64(mut r)?
+        } else if tag.field_number == 7 {
+            expect_wire(tag, .Varint)?
+            is_explicit = read_bool(mut r)?
+        } else if tag.field_number == 8 {
+            expect_wire(tag, .Varint)?
+            is_local = read_bool(mut r)?
+        } else {
+            skip_field(mut r, tag.wire_type)?
+        }
+    }
+    let kind: preet_contract.MediaKind = if is_local { .LocalFile } else { .Song }
+    preet_contract.Track {
+        id,
+        title,
+        artists,
+        album,
+        duration_ms,
+        kind,
+        artwork_rev,
+        is_explicit,
+        is_local,
+    }
+}
+
+pub fn encode_queue_snapshot(q: preet_contract.QueueSnapshot) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_u64_field(mut w, 1, q.queue_rev)
+    match q.current_index {
+        .Some(idx) => {
+            push_bool_field(mut w, 2, true)
+            push_u64_field(mut w, 3, idx)
+        },
+        .None => (),
+    }
+    for i in 0..q.entries.len() {
+        let e = q.entries[i]
+        let ew = std.bytes.Writer.new()
+        push_u64_field(mut ew, 1, e.item_id)
+        let tb = encode_track(e.track)
+        push_bytes_field(mut ew, 2, tb.view_of())
+        if e.added_by_user {
+            push_bool_field(mut ew, 3, true)
+        }
+        let eb = std.bytes.Writer.into_vec(move ew)
+        push_bytes_field(mut w, 4, eb.view_of())
+    }
+    std.bytes.Writer.into_vec(move w)
+}
+
+pub fn decode_queue_snapshot(data: [u8]) -> preet_contract.QueueSnapshot fails { preet_contract.IpcErr } {
+    let r = WireReader.new(data)
+    let queue_rev: u64 = 0
+    let has_current_index = false
+    let raw_current_index: u64 = 0
+    let entries: Vec<preet_contract.QueueEntry> = Vec.new()
+
+    while !r.is_empty() {
+        let tag = read_tag(mut r)?
+        if tag.field_number == 1 {
+            expect_wire(tag, .Varint)?
+            queue_rev = read_u64(mut r)?
+        } else if tag.field_number == 2 {
+            expect_wire(tag, .Varint)?
+            has_current_index = read_bool(mut r)?
+        } else if tag.field_number == 3 {
+            expect_wire(tag, .Varint)?
+            raw_current_index = read_u64(mut r)?
+        } else if tag.field_number == 4 {
+            expect_wire(tag, .LengthDelimited)?
+            let eb = read_bytes(mut r)?
+            let er = WireReader.new(eb)
+            let item_id: u64 = 0
+            let track = preet_contract.Track {
+                id: "",
+                title: "",
+                artists: [],
+                album: .None,
+                duration_ms: 0,
+                kind: .Song,
+                artwork_rev: 0,
+                is_explicit: false,
+                is_local: false,
+            }
+            let added_by_user = false
+            while !er.is_empty() {
+                let et = read_tag(mut er)?
+                if et.field_number == 1 {
+                    expect_wire(et, .Varint)?
+                    item_id = read_u64(mut er)?
+                } else if et.field_number == 2 {
+                    expect_wire(et, .LengthDelimited)?
+                    track = decode_track(read_bytes(mut er)?)?
+                } else if et.field_number == 3 {
+                    expect_wire(et, .Varint)?
+                    added_by_user = read_bool(mut er)?
+                } else {
+                    skip_field(mut er, et.wire_type)?
+                }
+            }
+            entries.push(preet_contract.QueueEntry { item_id, track, added_by_user })
+        } else {
+            skip_field(mut r, tag.wire_type)?
+        }
+    }
+    let current_index: Option<u64> = if has_current_index { .Some(raw_current_index) } else { .None }
+    preet_contract.QueueSnapshot {
+        queue_rev,
+        current_index,
+        entries,
+    }
+}
+
+// ---------- CommandEnvelope (proto/preet_ipc.proto lines 130-148) ----------
+
+pub enum ProtoCommand {
+    Play,
+    Pause,
+    TogglePlayPause,
+    Stop,
+    Next,
+    Previous,
+    SeekMs { pos_ms: u64 },
+    SetVolume { level: f32 },
+    SetMuted { muted: bool },
+    SetRepeat { mode: preet_contract.RepeatMode },
+    SetShuffle { enabled: bool },
+    SubscribeAudioLevels { enabled: bool },
+    AcquireVideoLease { client_id: str },
+    ReleaseVideoLease { lease_id: u64 },
+}
+
+pub struct ProtoCommandEnvelope {
+    pub request_id: u64,
+    pub command: ProtoCommand,
+}
+
+pub fn encode_command_envelope(env: ProtoCommandEnvelope) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_u64_field(mut w, 1, env.request_id)
+    match env.command {
+        .Play => push_bool_field(mut w, 10, true),
+        .Pause => push_bool_field(mut w, 11, true),
+        .TogglePlayPause => push_bool_field(mut w, 12, true),
+        .Stop => push_bool_field(mut w, 13, true),
+        .Next => push_bool_field(mut w, 14, true),
+        .Previous => push_bool_field(mut w, 15, true),
+        .SeekMs { pos_ms } => push_u64_field(mut w, 16, pos_ms),
+        .SetVolume { level } => push_f32_field(mut w, 17, level),
+        .SetMuted { muted } => push_bool_field(mut w, 18, muted),
+        .SetRepeat { mode } => push_u64_field(mut w, 19, repeat_mode_to_u64(mode)),
+        .SetShuffle { enabled } => push_bool_field(mut w, 20, enabled),
+        .SubscribeAudioLevels { enabled } => push_bool_field(mut w, 21, enabled),
+        .AcquireVideoLease { client_id } => push_str_field(mut w, 22, client_id),
+        .ReleaseVideoLease { lease_id } => push_u64_field(mut w, 23, lease_id),
+    }
+    std.bytes.Writer.into_vec(move w)
+}
+
+pub fn decode_command_envelope(data: [u8]) -> ProtoCommandEnvelope fails { preet_contract.IpcErr } {
+    let r = WireReader.new(data)
+    let request_id: u64 = 0
+    let cmd_opt: Option<ProtoCommand> = .None
+
+    while !r.is_empty() {
+        let tag = read_tag(mut r)?
+        if tag.field_number == 1 {
+            expect_wire(tag, .Varint)?
+            request_id = read_u64(mut r)?
+        } else if tag.field_number == 10 {
+            expect_wire(tag, .Varint)?
+            let _ = read_bool(mut r)?
+            cmd_opt = .Some(.Play)
+        } else if tag.field_number == 11 {
+            expect_wire(tag, .Varint)?
+            let _ = read_bool(mut r)?
+            cmd_opt = .Some(.Pause)
+        } else if tag.field_number == 12 {
+            expect_wire(tag, .Varint)?
+            let _ = read_bool(mut r)?
+            cmd_opt = .Some(.TogglePlayPause)
+        } else if tag.field_number == 13 {
+            expect_wire(tag, .Varint)?
+            let _ = read_bool(mut r)?
+            cmd_opt = .Some(.Stop)
+        } else if tag.field_number == 14 {
+            expect_wire(tag, .Varint)?
+            let _ = read_bool(mut r)?
+            cmd_opt = .Some(.Next)
+        } else if tag.field_number == 15 {
+            expect_wire(tag, .Varint)?
+            let _ = read_bool(mut r)?
+            cmd_opt = .Some(.Previous)
+        } else if tag.field_number == 16 {
+            expect_wire(tag, .Varint)?
+            cmd_opt = .Some(.SeekMs { pos_ms: read_u64(mut r)? })
+        } else if tag.field_number == 17 {
+            expect_wire(tag, .Fixed32)?
+            cmd_opt = .Some(.SetVolume { level: read_f32(mut r)? })
+        } else if tag.field_number == 18 {
+            expect_wire(tag, .Varint)?
+            cmd_opt = .Some(.SetMuted { muted: read_bool(mut r)? })
+        } else if tag.field_number == 19 {
+            expect_wire(tag, .Varint)?
+            cmd_opt = .Some(.SetRepeat { mode: u64_to_repeat_mode(read_u64(mut r)?)? })
+        } else if tag.field_number == 20 {
+            expect_wire(tag, .Varint)?
+            cmd_opt = .Some(.SetShuffle { enabled: read_bool(mut r)? })
+        } else if tag.field_number == 21 {
+            expect_wire(tag, .Varint)?
+            cmd_opt = .Some(.SubscribeAudioLevels { enabled: read_bool(mut r)? })
+        } else if tag.field_number == 22 {
+            expect_wire(tag, .LengthDelimited)?
+            cmd_opt = .Some(.AcquireVideoLease { client_id: read_str(mut r)? })
+        } else if tag.field_number == 23 {
+            expect_wire(tag, .Varint)?
+            cmd_opt = .Some(.ReleaseVideoLease { lease_id: read_u64(mut r)? })
+        } else {
+            skip_field(mut r, tag.wire_type)?
+        }
+    }
+    let .Some(command) = cmd_opt else {
+        fail malformed("malformed frame: CommandEnvelope missing command oneof")
+    }
+    ProtoCommandEnvelope { request_id, command }
+}
+
+// ---------- EventEnvelope (proto/preet_ipc.proto lines 150-161) ----------
+
+pub enum ProtoEvent {
+    PlayerChanged { state: preet_contract.PlayerState },
+    PlaybackAnchor { anchor: preet_contract.PlaybackAnchor },
+    QueueChanged { queue: preet_contract.QueueSnapshot },
+    LyricsChanged { lyrics_rev: u64 },
+    CommandFailed { message: str },
+}
+
+pub struct ProtoEventEnvelope {
+    pub epoch: u64,
+    pub seq: u64,
+    pub event: ProtoEvent,
+}
+
+pub fn encode_event_envelope(env: ProtoEventEnvelope) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_u64_field(mut w, 1, env.epoch)
+    push_u64_field(mut w, 2, env.seq)
+    match env.event {
+        .PlayerChanged { state } => {
+            let b = encode_player_state(state)
+            push_bytes_field(mut w, 10, b.view_of())
+        },
+        .PlaybackAnchor { anchor } => {
+            let b = encode_playback_anchor(anchor)
+            push_bytes_field(mut w, 11, b.view_of())
+        },
+        .QueueChanged { queue } => {
+            let b = encode_queue_snapshot(queue)
+            push_bytes_field(mut w, 12, b.view_of())
+        },
+        .LyricsChanged { lyrics_rev } => push_u64_field(mut w, 14, lyrics_rev),
+        .CommandFailed { message } => push_str_field(mut w, 15, message),
+    }
+    std.bytes.Writer.into_vec(move w)
+}
+
+pub fn decode_event_envelope(data: [u8]) -> ProtoEventEnvelope fails { preet_contract.IpcErr } {
+    let r = WireReader.new(data)
+    let epoch: u64 = 0
+    let seq: u64 = 0
+    let ev_opt: Option<ProtoEvent> = .None
+
+    while !r.is_empty() {
+        let tag = read_tag(mut r)?
+        if tag.field_number == 1 {
+            expect_wire(tag, .Varint)?
+            epoch = read_u64(mut r)?
+        } else if tag.field_number == 2 {
+            expect_wire(tag, .Varint)?
+            seq = read_u64(mut r)?
+        } else if tag.field_number == 10 {
+            expect_wire(tag, .LengthDelimited)?
+            ev_opt = .Some(.PlayerChanged { state: decode_player_state(read_bytes(mut r)?)? })
+        } else if tag.field_number == 11 {
+            expect_wire(tag, .LengthDelimited)?
+            ev_opt = .Some(.PlaybackAnchor { anchor: decode_playback_anchor(read_bytes(mut r)?)? })
+        } else if tag.field_number == 12 {
+            expect_wire(tag, .LengthDelimited)?
+            ev_opt = .Some(.QueueChanged { queue: decode_queue_snapshot(read_bytes(mut r)?)? })
+        } else if tag.field_number == 14 {
+            expect_wire(tag, .Varint)?
+            ev_opt = .Some(.LyricsChanged { lyrics_rev: read_u64(mut r)? })
+        } else if tag.field_number == 15 {
+            expect_wire(tag, .LengthDelimited)?
+            ev_opt = .Some(.CommandFailed { message: read_str(mut r)? })
+        } else {
+            skip_field(mut r, tag.wire_type)?
+        }
+    }
+    let .Some(event) = ev_opt else {
+        fail malformed("malformed frame: EventEnvelope missing event oneof")
+    }
+    ProtoEventEnvelope { epoch, seq, event }
+}

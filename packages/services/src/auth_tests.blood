@@ -1,0 +1,172 @@
+namespace preet_services;
+
+test "auth enforces AuthMode isolation, Brand Account X-Goog-PageId, account_generation bump, and vault round-trip" {
+    provide { CookieStore.Memory, SecretVault.Memory, VaultC } {
+        let now_ms: u64 = 1_700_000_000_000
+
+        // Seed valid SAPISID + SID session cookies for .youtube.com.
+        CookieStore.put(
+            Cookie {
+                name: "SAPISID",
+                value: "test_sapisid_value",
+                domain: ".youtube.com",
+                path: "/",
+                secure: true,
+                http_only: false,
+                same_site: .Lax,
+                expires_ms: .Some(now_ms + 3_600_000),
+            },
+            now_ms,
+        )?
+        CookieStore.put(
+            Cookie {
+                name: "SID",
+                value: "test_sid_value",
+                domain: ".youtube.com",
+                path: "/",
+                secure: true,
+                http_only: true,
+                same_site: .Lax,
+                expires_ms: .Some(now_ms + 3_600_000),
+            },
+            now_ms,
+        )?
+
+        let anon = AuthSessionState.anonymous()
+        assert anon.account_generation == 1u64
+
+        // Switch to Brand Account: bumps account_generation and attaches X-Goog-PageId.
+        let brand = switch_account(anon, "brand-acc-1", 2u32, .Some("109876543210"))?
+        assert brand.account_generation == 2u64
+        assert brand.signed_in
+
+        // AnonymousOnly client (AndroidVr) MUST NOT receive cookies/auth headers.
+        let vr_headers = build_auth_headers_for_client(
+            brand,
+            .AndroidVr,
+            .CookiesOrAnonymous,
+            DEFAULT_AUTH_HOST,
+            DEFAULT_AUTH_ORIGIN,
+            now_ms,
+        )?
+        assert vr_headers.is_empty()
+
+        let vr_forced_err = try {
+            let _ = build_auth_headers_for_client(
+                brand,
+                .AndroidVr,
+                .CookiesRequired,
+                DEFAULT_AUTH_HOST,
+                DEFAULT_AUTH_ORIGIN,
+                now_ms,
+            )?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, .. } => kind == .ForbiddenAnonymousClient,
+        }
+        assert vr_forced_err
+
+        // WebRemix allows cookies and gets canonical SAPISIDHASH + X-Goog-AuthUser + X-Goog-PageId.
+        let hdrs = build_auth_headers_for_client(
+            brand,
+            .WebRemix,
+            .CookiesRequired,
+            DEFAULT_AUTH_HOST,
+            DEFAULT_AUTH_ORIGIN,
+            now_ms,
+        )?
+        let has_cookie = false
+        let has_sapisidhash = false
+        let has_page_id = false
+        let has_auth_user = false
+        for h in hdrs {
+            if h.name == "Cookie" && h.value.contains("SAPISID=test_sapisid_value") {
+                has_cookie = true
+            }
+            if h.name == "Authorization" && h.value.starts_with("SAPISIDHASH 1700000000_") {
+                has_sapisidhash = true
+            }
+            if h.name == "X-Goog-PageId" && h.value == "109876543210" {
+                has_page_id = true
+            }
+            if h.name == "X-Goog-AuthUser" && h.value == "2" {
+                has_auth_user = true
+            }
+        }
+        assert has_cookie
+        assert has_sapisidhash
+        assert has_page_id
+        assert has_auth_user
+
+        // Persist to vault (zeroizing transient buffer), clear CookieStore, and restore.
+        persist_session_to_vault("brand-acc-1", DEFAULT_AUTH_HOST, now_ms)?
+        CookieStore.clear()?
+        assert !has_valid_session(DEFAULT_AUTH_HOST, now_ms)?
+
+        let restored = restore_session_from_vault("brand-acc-1", ".youtube.com", now_ms)?
+        assert restored
+        assert has_valid_session(DEFAULT_AUTH_HOST, now_ms)?
+
+        // Sign out clears CookieStore, deletes vault key, and bumps account_generation.
+        let after_out = sign_out(brand, "brand-acc-1")?
+        assert !after_out.signed_in
+        assert after_out.account_generation == 3u64
+        assert !has_valid_session(DEFAULT_AUTH_HOST, now_ms)?
+        assert SecretVault.get("${VAULT_SESSION_KEY_PREFIX}brand-acc-1")?.is_none()
+    }
+}
+
+test "auth rejects expired cookies cleanly without leaking cookie values in error messages" {
+    provide { CookieStore.Memory, SecretVault.Memory, VaultC } {
+        let issued_ms: u64 = 1_700_000_000_000
+        let after_expiry_ms: u64 = issued_ms + 7_200_000
+
+        CookieStore.put(
+            Cookie {
+                name: "SAPISID",
+                value: "EXPIRED_SECRET_SAPISID_999",
+                domain: ".youtube.com",
+                path: "/",
+                secure: true,
+                http_only: false,
+                same_site: .Lax,
+                expires_ms: .Some(issued_ms + 3_600_000),
+            },
+            issued_ms,
+        )?
+        CookieStore.put(
+            Cookie {
+                name: "SID",
+                value: "EXPIRED_SECRET_SID_999",
+                domain: ".youtube.com",
+                path: "/",
+                secure: true,
+                http_only: true,
+                same_site: .Lax,
+                expires_ms: .Some(issued_ms + 3_600_000),
+            },
+            issued_ms,
+        )?
+        assert has_valid_session(DEFAULT_AUTH_HOST, issued_ms + 1_000)?
+        assert !has_valid_session(DEFAULT_AUTH_HOST, after_expiry_ms)?
+
+        let session = switch_account(AuthSessionState.anonymous(), "exp-acc", 0u32, .None)?
+        let rejected = try {
+            let _ = build_auth_headers_for_client(
+                session,
+                .WebRemix,
+                .CookiesRequired,
+                DEFAULT_AUTH_HOST,
+                DEFAULT_AUTH_ORIGIN,
+                after_expiry_ms,
+            )?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, message } =>
+                kind == .ExpiredSession
+                    && !message.contains("EXPIRED_SECRET_SAPISID_999")
+                    && !message.contains("EXPIRED_SECRET_SID_999"),
+        }
+        assert rejected
+    }
+}

@@ -172,6 +172,48 @@ impl LibraryViewModel {
         folder.state = FolderState::PermissionRevoked;
         true
     }
+
+    /// Empty-library prompt showing `"Your library is empty"` + sole CTA `"Add music folder"`.
+    pub fn empty_state(&self) -> LibraryEmptyState {
+        LibraryEmptyState {
+            visible: self.folders.is_empty(),
+            title: LIBRARY_EMPTY_TITLE,
+            sole_cta_label: LIBRARY_EMPTY_CTA,
+        }
+    }
+}
+
+pub const LIBRARY_EMPTY_TITLE: &str = "Your library is empty";
+pub const LIBRARY_EMPTY_CTA: &str = "Add music folder";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LibraryEmptyState {
+    pub visible: bool,
+    pub title: &'static str,
+    pub sole_cta_label: &'static str,
+}
+
+/// Discovered sibling `.lrc` sidecar file paired with a local audio file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidecarLyricMatch {
+    pub audio_path: String,
+    pub sidecar_lrc_path: String,
+    pub exists: bool,
+}
+
+/// Derives the sibling `.lrc` sidecar path for a local audio file (e.g. `track.flac` -> `track.lrc`).
+pub fn derive_sidecar_lrc_path(audio_path: &str) -> String {
+    if audio_path.is_empty() {
+        return String::new();
+    }
+    let last_sep = audio_path.rfind(['/', '\\']);
+    let last_dot = audio_path.rfind('.');
+    let stem_end = match (last_dot, last_sep) {
+        (Some(dot), Some(sep)) if dot > sep + 1 => dot,
+        (Some(dot), None) if dot > 0 => dot,
+        _ => audio_path.len(),
+    };
+    format!("{}.lrc", &audio_path[..stem_end])
 }
 
 // ---------------------------------------------------------------------------
@@ -576,10 +618,16 @@ impl UpdateLifecycle {
 }
 
 pub const RESTART_TO_UPDATE_LABEL: &str = "Restart to update";
+pub const UPDATE_PILL_WIDTH_DP: u16 = 160;
+pub const UPDATE_PILL_HEIGHT_DP: u16 = 32;
 
-/// Subtle optional pill model shown only when an update is staged.
+/// Subtle optional pill model in a reserved 160x32dp chrome slot (zero CLS).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdatePillModel {
+    pub width_dp: u16,
+    pub height_dp: u16,
+    pub slot_reserved: bool,
+    pub zero_cls: bool,
     pub visible: bool,
     pub label: &'static str,
     pub target_version: Option<String>,
@@ -598,6 +646,10 @@ impl UpdatePillModel {
             None
         };
         Self {
+            width_dp: UPDATE_PILL_WIDTH_DP,
+            height_dp: UPDATE_PILL_HEIGHT_DP,
+            slot_reserved: true,
+            zero_cls: true,
             visible: lifecycle.shows_restart_pill(),
             label: RESTART_TO_UPDATE_LABEL,
             target_version,
@@ -612,6 +664,26 @@ pub fn format_rollback_notice(recovered_version: &str) -> String {
     )
 }
 
+/// Per-device audio boost opt-in policy (default off -> 100% unity ceiling).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceBoostOptIn {
+    pub device_id: String,
+    pub device_name: String,
+    pub boost_enabled: bool,
+    pub max_gain_pct: u16,
+}
+
+impl DeviceBoostOptIn {
+    pub fn new(device_id: impl Into<String>, device_name: impl Into<String>, boost_enabled: bool) -> Self {
+        Self {
+            device_id: device_id.into(),
+            device_name: device_name.into(),
+            boost_enabled,
+            max_gain_pct: if boost_enabled { 200 } else { 100 },
+        }
+    }
+}
+
 /// Pure view model for the Settings & Brand Accounts screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsViewModel {
@@ -621,6 +693,7 @@ pub struct SettingsViewModel {
     pub cookie_draft: String,
     pub update_settings: UpdateSettings,
     pub update_lifecycle: UpdateLifecycle,
+    pub device_boost_opt_ins: Vec<DeviceBoostOptIn>,
 }
 
 impl SettingsViewModel {
@@ -632,6 +705,7 @@ impl SettingsViewModel {
             cookie_draft: String::new(),
             update_settings: UpdateSettings::default(),
             update_lifecycle: UpdateLifecycle::Idle,
+            device_boost_opt_ins: Vec::new(),
         }
     }
 
@@ -643,6 +717,34 @@ impl SettingsViewModel {
     pub fn clear_cookie_draft(&mut self) {
         self.cookie_draft.clear();
         self.cookie_draft.shrink_to_fit();
+    }
+
+    /// Sets or updates per-device boost opt-in (default off/100%, opted-in up to 200%).
+    pub fn set_device_boost_opt_in(
+        &mut self,
+        device_id: impl Into<String>,
+        device_name: impl Into<String>,
+        boost_enabled: bool,
+    ) {
+        let id = device_id.into();
+        let name = device_name.into();
+        if let Some(existing) = self.device_boost_opt_ins.iter_mut().find(|d| d.device_id == id) {
+            existing.device_name = name;
+            existing.boost_enabled = boost_enabled;
+            existing.max_gain_pct = if boost_enabled { 200 } else { 100 };
+        } else {
+            self.device_boost_opt_ins
+                .push(DeviceBoostOptIn::new(id, name, boost_enabled));
+        }
+    }
+
+    /// Returns the effective max gain % for a device (100% unless explicitly opted in).
+    pub fn effective_device_max_gain_pct(&self, device_id: &str) -> u16 {
+        self.device_boost_opt_ins
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .map(|d| d.max_gain_pct)
+            .unwrap_or(100)
     }
 
     pub fn update_pill(
@@ -833,6 +935,400 @@ impl QueueDrawerModel {
     pub fn clear_upcoming(&mut self) {
         self.upcoming.clear();
         self.last_removed = None;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Home / Explore & Search Screen View Models
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomeShelfViewModel {
+    pub id: String,
+    pub title: String,
+    pub item_count: usize,
+    pub show_all_route: String,
+    pub tile_blur_dp: u32,
+}
+
+impl HomeShelfViewModel {
+    pub fn new(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        item_count: usize,
+        show_all_route: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            item_count,
+            show_all_route: show_all_route.into(),
+            tile_blur_dp: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HomeExploreViewModel {
+    pub shelves: Vec<HomeShelfViewModel>,
+    pub scroll_offset_dp: u32,
+    pub partial_failure_notice: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchLoadState {
+    #[default]
+    Empty,
+    Loading,
+    Loaded,
+    Error,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchScreenViewModel {
+    pub query: String,
+    pub focused: bool,
+    pub ime_composing: bool,
+    pub active_rev: u64,
+    pub load_state: SearchLoadState,
+    pub result_count: usize,
+    pub error_message: Option<String>,
+}
+
+impl SearchScreenViewModel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn focus(&mut self) {
+        self.focused = true;
+    }
+
+    pub fn clear(&mut self) {
+        self.query.clear();
+        self.ime_composing = false;
+        self.active_rev = self.active_rev.saturating_add(1);
+        self.load_state = SearchLoadState::Empty;
+        self.result_count = 0;
+        self.error_message = None;
+    }
+
+    pub fn begin_query(&mut self, query: impl Into<String>) -> u64 {
+        let q = query.into();
+        if q.trim().is_empty() {
+            self.clear();
+            return self.active_rev;
+        }
+        self.query = q;
+        self.focused = true;
+        self.active_rev = self.active_rev.saturating_add(1);
+        self.load_state = SearchLoadState::Loading;
+        self.result_count = 0;
+        self.error_message = None;
+        self.active_rev
+    }
+
+    /// Applies an async search result only if `rev == self.active_rev`.
+    pub fn apply_response(
+        &mut self,
+        rev: u64,
+        result_count: usize,
+        error: Option<String>,
+    ) -> bool {
+        if rev != self.active_rev {
+            return false;
+        }
+        if let Some(msg) = error {
+            self.load_state = SearchLoadState::Error;
+            self.result_count = 0;
+            self.error_message = Some(msg);
+        } else {
+            self.load_state = if result_count == 0 {
+                SearchLoadState::Empty
+            } else {
+                SearchLoadState::Loaded
+            };
+            self.result_count = result_count;
+            self.error_message = None;
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. OPML & NewPipe Import Preview (N33 immutable plan + dedupe)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportSourceKind {
+    Opml,
+    NewPipe,
+}
+
+impl ImportSourceKind {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Opml => "opml",
+            Self::NewPipe => "newpipe",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportEntryModel {
+    pub title: String,
+    pub feed_url: String,
+    pub external_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportPlanViewModel {
+    pub import_plan_id: String,
+    pub plan_hash: String,
+    pub source_kind: ImportSourceKind,
+    pub entries: Vec<ImportEntryModel>,
+    pub duplicate_in_file_count: usize,
+    pub already_present_count: usize,
+    pub tile_blur_dp: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportCommitResult {
+    pub import_plan_id: String,
+    pub inserted: Vec<ImportEntryModel>,
+    pub skipped_existing: usize,
+}
+
+pub fn normalize_import_external_id(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(pos) = trimmed.find("channel_id=") {
+        let rest = &trimmed[pos + "channel_id=".len()..];
+        let id = rest
+            .split(['/', '?', '#', '&', ' ', '\t', '\r', '\n'])
+            .next()
+            .unwrap_or("");
+        if !id.is_empty() {
+            return format!("yt:channel:{id}");
+        }
+    }
+    if let Some(pos) = trimmed.find("/channel/") {
+        let rest = &trimmed[pos + "/channel/".len()..];
+        let id = rest
+            .split(['/', '?', '#', '&', ' ', '\t', '\r', '\n'])
+            .next()
+            .unwrap_or("");
+        if !id.is_empty() {
+            return format!("yt:channel:{id}");
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn canonical_import_key(kind: ImportSourceKind, external_id: &str) -> String {
+    if external_id.is_empty() {
+        return String::new();
+    }
+    format!("{}:{external_id}", kind.tag())
+}
+
+fn fnv1a_64_update(mut h: u64, s: &str) -> u64 {
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(1_099_511_628_211);
+    }
+    h
+}
+
+fn compute_import_plan_hash(kind: ImportSourceKind, entries: &[ImportEntryModel]) -> String {
+    let mut h1: u64 = 14_695_981_039_346_656_037;
+    let mut h2: u64 = 1_099_511_628_211 ^ 14_695_981_039_346_656_037;
+    h1 = fnv1a_64_update(h1, kind.tag());
+    h1 = fnv1a_64_update(h1, &format!("|{}|", entries.len()));
+    h2 = fnv1a_64_update(h2, &format!("{}:{}:", entries.len(), kind.tag()));
+    for e in entries {
+        h1 = fnv1a_64_update(h1, &e.title);
+        h1 = fnv1a_64_update(h1, "\u{001f}");
+        h1 = fnv1a_64_update(h1, &e.external_id);
+        h1 = fnv1a_64_update(h1, "\u{001f}");
+        h1 = fnv1a_64_update(h1, &e.feed_url);
+        h1 = fnv1a_64_update(h1, "\n");
+        h2 = fnv1a_64_update(h2, &e.external_id);
+        h2 = fnv1a_64_update(h2, "|");
+        h2 = fnv1a_64_update(h2, &e.title);
+        h2 = fnv1a_64_update(h2, "\n");
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let rest = &tag[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].trim().to_string())
+}
+
+fn finalize_import_plan(
+    kind: ImportSourceKind,
+    raw: Vec<(String, String)>,
+    existing_keys: &[String],
+) -> ImportPlanViewModel {
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    let mut duplicate_in_file_count = 0usize;
+    for (title, url) in raw {
+        let ext_id = normalize_import_external_id(&url);
+        if ext_id.is_empty() {
+            continue;
+        }
+        if !seen.insert(ext_id.clone()) {
+            duplicate_in_file_count += 1;
+            continue;
+        }
+        entries.push(ImportEntryModel {
+            title: if title.trim().is_empty() {
+                url.trim().to_string()
+            } else {
+                title.trim().to_string()
+            },
+            feed_url: url.trim().to_string(),
+            external_id: ext_id,
+        });
+    }
+    let existing: std::collections::HashSet<&str> =
+        existing_keys.iter().map(|s| s.trim()).collect();
+    let already_present_count = entries
+        .iter()
+        .filter(|e| existing.contains(canonical_import_key(kind, &e.external_id).as_str()))
+        .count();
+    let plan_hash = compute_import_plan_hash(kind, &entries);
+    let import_plan_id = format!("plan-{}-{}", kind.tag(), &plan_hash[..16]);
+    ImportPlanViewModel {
+        import_plan_id,
+        plan_hash,
+        source_kind: kind,
+        entries,
+        duplicate_in_file_count,
+        already_present_count,
+        tile_blur_dp: 0,
+    }
+}
+
+pub fn build_opml_import_plan(
+    xml: &str,
+    existing_keys: &[String],
+) -> Result<ImportPlanViewModel, &'static str> {
+    let trimmed = xml.trim();
+    if !trimmed.contains("<opml") || !trimmed.contains("</opml>") {
+        return Err("missing OPML root element");
+    }
+    let mut raw = Vec::new();
+    let mut rest = trimmed;
+    while let Some(idx) = rest.find("<outline") {
+        let after = &rest[idx..];
+        let Some(end) = after.find('>') else {
+            return Err("unterminated outline tag");
+        };
+        let tag = &after[..=end];
+        if let Some(url) = extract_xml_attr(tag, "xmlUrl") {
+            let title = extract_xml_attr(tag, "title")
+                .or_else(|| extract_xml_attr(tag, "text"))
+                .unwrap_or_else(|| url.clone());
+            raw.push((title, url));
+        }
+        rest = &after[end + 1..];
+    }
+    Ok(finalize_import_plan(ImportSourceKind::Opml, raw, existing_keys))
+}
+
+pub fn build_newpipe_import_plan(
+    json: &str,
+    existing_keys: &[String],
+) -> Result<ImportPlanViewModel, &'static str> {
+    let trimmed = json.trim();
+    if !trimmed.starts_with('{') || !trimmed.contains("\"subscriptions\"") {
+        return Err("invalid NewPipe JSON");
+    }
+    let mut raw = Vec::new();
+    let mut rest = trimmed;
+    while let Some(url_pos) = rest.find("\"url\"") {
+        let after_url = &rest[url_pos + 5..];
+        let Some(colon) = after_url.find(':') else {
+            return Err("malformed url field");
+        };
+        let val_part = after_url[colon + 1..].trim_start();
+        if !val_part.starts_with('"') {
+            return Err("url must be string");
+        }
+        let val_inner = &val_part[1..];
+        let Some(val_end) = val_inner.find('"') else {
+            return Err("unterminated url string");
+        };
+        let url = val_inner[..val_end].to_string();
+        // Look backward in the current object slice for "name" if present.
+        let obj_start = rest[..url_pos].rfind('{').unwrap_or(0);
+        let obj_prefix = &rest[obj_start..url_pos];
+        let name = obj_prefix
+            .find("\"name\"")
+            .and_then(|np| {
+                let s = obj_prefix[np + 6..].find(':').map(|c| obj_prefix[np + 6 + c + 1..].trim_start())?;
+                let inner = s.strip_prefix('"')?;
+                let end = inner.find('"')?;
+                Some(inner[..end].to_string())
+            })
+            .unwrap_or_else(|| url.clone());
+        raw.push((name, url));
+        rest = &val_inner[val_end + 1..];
+    }
+    Ok(finalize_import_plan(
+        ImportSourceKind::NewPipe,
+        raw,
+        existing_keys,
+    ))
+}
+
+impl ImportPlanViewModel {
+    /// N33 atomic commit check: verifies immutable `import_plan_id` + `plan_hash`
+    /// and deduplicates on `(source_kind, external_id)` against `existing_keys`.
+    pub fn commit(
+        &self,
+        expected_plan_id: &str,
+        expected_plan_hash: &str,
+        existing_keys: &[String],
+    ) -> Result<ImportCommitResult, &'static str> {
+        if expected_plan_id.is_empty() || self.import_plan_id != expected_plan_id {
+            return Err("import_plan_id mismatch");
+        }
+        if expected_plan_hash.is_empty() || self.plan_hash != expected_plan_hash {
+            return Err("plan_hash mismatch");
+        }
+        let recomputed = compute_import_plan_hash(self.source_kind, &self.entries);
+        if recomputed != self.plan_hash {
+            return Err("import plan mutated after preview");
+        }
+        let mut seen: std::collections::HashSet<String> = existing_keys
+            .iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let mut inserted = Vec::new();
+        let mut skipped_existing = 0usize;
+        for entry in &self.entries {
+            let key = canonical_import_key(self.source_kind, &entry.external_id);
+            if !seen.insert(key) {
+                skipped_existing += 1;
+                continue;
+            }
+            inserted.push(entry.clone());
+        }
+        Ok(ImportCommitResult {
+            import_plan_id: self.import_plan_id.clone(),
+            inserted,
+            skipped_existing,
+        })
     }
 }
 
@@ -1267,4 +1763,113 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn library_empty_state_sidecar_home_search_and_device_boost_opt_in() {
+        let lib = LibraryViewModel::new();
+        let empty = lib.empty_state();
+        assert!(empty.visible);
+        assert_eq!(empty.title, "Your library is empty");
+        assert_eq!(empty.sole_cta_label, "Add music folder");
+
+        assert_eq!(
+            derive_sidecar_lrc_path("/music/raag_yaman.flac"),
+            "/music/raag_yaman.lrc"
+        );
+        assert_eq!(derive_sidecar_lrc_path("track"), "track.lrc");
+        let sidecar = SidecarLyricMatch {
+            audio_path: "/music/raag_yaman.flac".into(),
+            sidecar_lrc_path: derive_sidecar_lrc_path("/music/raag_yaman.flac"),
+            exists: true,
+        };
+        assert!(sidecar.exists);
+
+        let home = HomeExploreViewModel {
+            shelves: vec![HomeShelfViewModel::new("quick", "Quick picks", 10, "home/quick")],
+            scroll_offset_dp: 240,
+            partial_failure_notice: None,
+        };
+        assert_eq!(home.shelves[0].tile_blur_dp, 0);
+        assert_eq!(home.scroll_offset_dp, 240);
+
+        let mut search = SearchScreenViewModel::new();
+        search.focus();
+        assert!(search.focused);
+        let rev1 = search.begin_query("राग");
+        assert_eq!(search.load_state, SearchLoadState::Loading);
+        let rev2 = search.begin_query("राग यमन");
+        assert!(!search.apply_response(rev1, 99, None));
+        assert!(search.apply_response(rev2, 4, None));
+        assert_eq!(search.load_state, SearchLoadState::Loaded);
+        assert_eq!(search.result_count, 4);
+        search.clear();
+        assert_eq!(search.load_state, SearchLoadState::Empty);
+        assert!(search.query.is_empty());
+
+        let mut settings = SettingsViewModel::new(BrandAccountId {
+            auth_user: 0,
+            page_id: "primary".into(),
+        });
+        assert_eq!(settings.effective_device_max_gain_pct("bt-unknown"), 100);
+        settings.set_device_boost_opt_in("desk-dac", "Desk DAC", true);
+        assert_eq!(settings.effective_device_max_gain_pct("desk-dac"), 200);
+        settings.set_device_boost_opt_in("desk-dac", "Desk DAC", false);
+        assert_eq!(settings.effective_device_max_gain_pct("desk-dac"), 100);
+    }
+
+    #[test]
+    fn reserved_update_pill_slot_is_160x32_zero_cls_and_import_preview_enforces_n33() {
+        let mut settings = SettingsViewModel::new(BrandAccountId {
+            auth_user: 0,
+            page_id: "primary".into(),
+        });
+        let hidden_pill = settings.update_pill(None, None);
+        assert_eq!(hidden_pill.width_dp, 160);
+        assert_eq!(hidden_pill.height_dp, 32);
+        assert!(hidden_pill.slot_reserved);
+        assert!(hidden_pill.zero_cls);
+        assert!(!hidden_pill.visible);
+
+        settings.update_lifecycle = UpdateLifecycle::Staged;
+        let ready_pill = settings.update_pill(Some("0.2.0".into()), None);
+        assert_eq!(ready_pill.width_dp, 160);
+        assert_eq!(ready_pill.height_dp, 32);
+        assert!(ready_pill.slot_reserved);
+        assert!(ready_pill.zero_cls);
+        assert!(ready_pill.visible);
+
+        // OPML N33 preview + dedupe + tamper rejection + commit
+        let opml = "<opml version=\"1.1\"><body><outline title=\"Chan A\" xmlUrl=\"https://www.youtube.com/feeds/videos.xml?channel_id=UC111\" /><outline title=\"Chan A Dup\" xmlUrl=\"https://www.youtube.com/channel/UC111\" /><outline title=\"Chan B\" xmlUrl=\"https://www.youtube.com/feeds/videos.xml?channel_id=UC222\" /></body></opml>";
+        let existing = vec!["opml:yt:channel:UC111".to_string()];
+        let mut plan = build_opml_import_plan(opml, &existing).expect("opml plan");
+        assert_eq!(plan.tile_blur_dp, 0);
+        assert_eq!(plan.duplicate_in_file_count, 1);
+        assert_eq!(plan.already_present_count, 1);
+        assert_eq!(plan.entries.len(), 2);
+
+        let committed = plan
+            .commit(&plan.import_plan_id, &plan.plan_hash, &existing)
+            .expect("commit");
+        assert_eq!(committed.skipped_existing, 1);
+        assert_eq!(committed.inserted.len(), 1);
+        assert_eq!(committed.inserted[0].title, "Chan B");
+
+        // Mutating plan entries after preview invalidates plan_hash (N33).
+        plan.entries[0].title = "Tampered".into();
+        assert!(plan
+            .commit(&plan.import_plan_id, &plan.plan_hash, &existing)
+            .is_err());
+
+        // NewPipe N33 preview + dedupe
+        let newpipe = r#"{"subscriptions":[{"name":"Studio","url":"https://www.youtube.com/channel/UC999"},{"name":"Studio Dup","url":"https://www.youtube.com/feeds/videos.xml?channel_id=UC999"}]}"#;
+        let np = build_newpipe_import_plan(newpipe, &[]).expect("newpipe plan");
+        assert_eq!(np.duplicate_in_file_count, 1);
+        assert_eq!(np.entries.len(), 1);
+        let np_commit = np
+            .commit(&np.import_plan_id, &np.plan_hash, &[])
+            .expect("newpipe commit");
+        assert_eq!(np_commit.inserted.len(), 1);
+        assert_eq!(np_commit.inserted[0].title, "Studio");
+    }
 }
+

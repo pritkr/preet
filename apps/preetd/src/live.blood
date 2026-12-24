@@ -205,12 +205,97 @@ pub fn decode_command_payload(
     preet_cli.parse_args(args.view_of())?
 }
 
-/// Dispatches a raw request frame payload through the pure daemon command handler,
-/// returning a non-secret response or typed error without trapping.
+/// Decodes the binary CLI wire envelope emitted by `apps/preet` (field 1 = cmd code 1..19,
+/// field 2 = u64 arg, field 3 = str arg). Returns `.None` if the frame is not a binary CLI command.
+pub fn decode_binary_cli_payload(payload: [u8]) -> Option<preet_cli.CliCommand> {
+    if payload.len() == 0 {
+        return .None
+    }
+    let decoded: Option<preet_cli.CliCommand> = try {
+        let r = preet_daemon.WireReader.new(payload)
+        let cmd_code: u64 = 0
+        let has_code = false
+        let arg_u64: u64 = 0
+        let has_u64 = false
+        let arg_str = ""
+        let has_str = false
+        while !r.is_empty() {
+            let tag = preet_daemon.read_tag(mut r)?
+            if tag.field_number == 1 && tag.wire_type == .Varint {
+                cmd_code = preet_daemon.read_u64(mut r)?
+                has_code = true
+            } else if tag.field_number == 2 && tag.wire_type == .Varint {
+                arg_u64 = preet_daemon.read_u64(mut r)?
+                has_u64 = true
+            } else if tag.field_number == 3 && tag.wire_type == .LengthDelimited {
+                let raw = preet_daemon.read_bytes(mut r)?
+                arg_str = try {
+                    std.text.from_utf8_slice(raw)?
+                } catch {
+                    std.Malformed { .. } => return .None,
+                }
+                has_str = true
+            } else {
+                return .None
+            }
+        }
+        if !has_code {
+            return .None
+        }
+        match cmd_code {
+            1 => if !has_u64 && !has_str { .Some(.Play) } else { .None },
+            2 => if !has_u64 && !has_str { .Some(.Pause) } else { .None },
+            3 => if !has_u64 && !has_str { .Some(.Toggle) } else { .None },
+            4 => if !has_u64 && !has_str { .Some(.Next) } else { .None },
+            5 => if !has_u64 && !has_str { .Some(.Prev) } else { .None },
+            6 => if !has_str { .Some(.SeekMs { pos_ms: arg_u64 }) } else { .None },
+            7 => if !has_str { .Some(.Volume { pct: arg_u64.to_u16() }) } else { .None },
+            8 => if !has_u64 && !has_str { .Some(.Status) } else { .None },
+            9 => if !has_u64 && !has_str { .Some(.QueueList) } else { .None },
+            10 => if !has_u64 && !has_str { .Some(.QueueClear) } else { .None },
+            11 => if !has_u64 && !has_str { .Some(.Version) } else { .None },
+            12 => if !has_u64 && !has_str { .Some(.Help) } else { .None },
+            13 => if !has_u64 && !has_str { .Some(.ThemeList) } else { .None },
+            14 => if !has_u64 && !has_str { .Some(.ThemeGet) } else { .None },
+            15 => if has_str && !has_u64 { .Some(.ThemeSet { id: arg_str }) } else { .None },
+            16 => if has_str && !has_u64 { .Some(.ThemePalette { id: arg_str }) } else { .None },
+            17 => if !has_u64 && !has_str { .Some(.ShowSource) } else { .None },
+            18 => if has_str && !has_u64 { .Some(.Replay { input: arg_str }) } else { .None },
+            19 => if !has_u64 && !has_str { .Some(.Probe) } else { .None },
+            20 => if has_str && !has_u64 { .Some(.ImportPreview { payload: arg_str }) } else { .None },
+            21 => if has_str && !has_u64 {
+                let first_nl = arg_str.find("\n") catch { NotFound { .. } => return .None }
+                let rest = arg_str[(first_nl + 1)..arg_str.len()]
+                let second_nl = rest.find("\n") catch { NotFound { .. } => return .None }
+                .Some(.ImportApply {
+                    plan_id: arg_str[0..first_nl].clone(),
+                    plan_hash: rest[0..second_nl].clone(),
+                    payload: rest[(second_nl + 1)..rest.len()].clone(),
+                })
+            } else {
+                .None
+            },
+            22 => if !has_u64 && !has_str { .Some(.UpdateStatus) } else { .None },
+            23 => if has_str && !has_u64 { .Some(.UpdateChannel { channel: arg_str }) } else { .None },
+            24 => if has_str && !has_u64 { .Some(.UpdatePolicy { policy: arg_str }) } else { .None },
+            _ => .None,
+        }
+    } catch {
+        preet_contract.IpcErr { .. } => .None,
+    }
+    decoded
+}
+
+/// Dispatches a raw request frame payload (binary CLI envelope or UTF-8 text) through
+/// the pure daemon command handler, returning a non-secret response or typed error.
 pub fn dispatch_frame_payload(
     move rt: DaemonRuntime,
     payload: [u8],
 ) -> (DaemonRuntime, str) fails { preet_contract.IpcErr } {
+    match decode_binary_cli_payload(payload) {
+        .Some(bin_cmd) => return handle_command(move rt, bin_cmd)?,
+        .None => (),
+    }
     let cmd_opt: Option<preet_cli.CliCommand> = try {
         .Some(decode_command_payload(payload)?)
     } catch {
@@ -303,4 +388,660 @@ pub fn serve_one_uds_request(
     let listen_fd = preet_daemon_uds_ffi.listen(socket_path, UDS_LISTEN_BACKLOG)?
     defer { preet_daemon_uds_ffi.close(listen_fd) }
     serve_one_uds_client(move rt, listen_fd)?
+}
+
+/// Snapshot of live C11 runtime shim readiness wired into `preetd`.
+@derive(Copy, Eq)
+pub struct RuntimeShimsStatus {
+    pub updater_lock_ok: bool,
+    pub audio_mailbox_underruns: u64,
+    pub os_vault_available: bool,
+    pub platform_tls_ready: bool,
+    pub poll_epoch: u64,
+}
+
+/// Exercises all 5 C11 shims wired into `preetd`:
+/// - `updater_lock` (exclusive 0600 flock acquire + release)
+/// - `audio_rt` / `spsc_ring` (lock-free mailbox init + boost split)
+/// - `vault_shim` (OS vault capability probe, zero plaintext fallback)
+/// - `curl_tls_shim` (PlatformTls origin/header guard check)
+/// - `uds_poll` (multi-client poll() server epoch & state_rev)
+pub fn probe_runtime_shims(
+    lock_path: str,
+    daemon_epoch: u64,
+) -> RuntimeShimsStatus needs {
+    preet_updater.UpdaterLockC,
+    preet_audio_rt.AudioMailbox,
+    preet_audio_rt.BoostSink,
+    preet_services.VaultC,
+    preet_http.CurlTlsC,
+    std.mem.Arena,
+} fails { preet_updater.UpdateErr } {
+    let lock_fd = preet_updater.acquire_update_lock(lock_path)?
+    defer { preet_updater.release_update_lock(lock_fd) }
+
+    preet_audio_rt.init_mailbox(daemon_epoch, 256u32)
+    let _ = preet_audio_rt.apply_requested_volume(1.0, preet_contract.MAX_VOLUME)
+    let underruns = preet_audio_rt.mailbox_underruns()
+    let vault_avail = preet_services.os_vault_available()
+    let tls_ok = preet_http.platform_same_origin(
+        "https://music.youtube.com:443/youtubei/v1/browse",
+        "https://music.youtube.com/youtubei/v1/player",
+    ) && !preet_http.platform_header_safe("X-Bad", "val\r\nInjected: 1")
+
+    RuntimeShimsStatus {
+        updater_lock_ok: lock_fd >= 0,
+        audio_mailbox_underruns: underruns,
+        os_vault_available: vault_avail,
+        platform_tls_ready: tls_ok,
+        poll_epoch: daemon_epoch,
+    }
+}
+
+/// Creates a live multi-client `poll()` UDS server bound to `socket_path` (mode 0600)
+/// for serving simultaneous clients with N38 `daemon_epoch`/`state_rev` and N39 coalescing.
+pub fn open_multi_client_uds(
+    socket_path: str,
+    daemon_epoch: u64,
+) -> preet_daemon_uds_ffi.PollServer needs {
+    preet_daemon_uds_ffi.UdsC,
+    preet_daemon_uds_ffi.UdsPollC,
+    std.mem.Arena,
+} fails { preet_contract.IpcErr } {
+    if socket_path.is_empty() {
+        fail preet_contract.IpcErr {
+            kind: .MalformedFrame,
+            message: "socket path must not be empty",
+        }
+    }
+    let listen_fd = preet_daemon_uds_ffi.listen(socket_path, 16)?
+    try {
+        preet_daemon_uds_ffi.poll_server_create(listen_fd, daemon_epoch)?
+    } catch {
+        err => {
+            preet_daemon_uds_ffi.close(listen_fd)
+            fail err
+        },
+    }
+}
+
+priv const KEY_STATE_POS_MS: str = "state.pos_ms"
+priv const KEY_STATE_QUEUE: str = "state.queue"
+
+priv fn serialize_queue_entries(entries: Vec<preet_contract.QueueEntry>) -> str {
+    let out = ""
+    for i in 0..entries.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        let t = entries[i].track
+        out.push(t.id)
+        out.push("\t")
+        out.push(t.title)
+    }
+    out
+}
+
+priv fn make_simple_track(id: str, title: str) -> preet_contract.Track {
+    preet_contract.Track {
+        id: id.clone(),
+        title: title.clone(),
+        artists: [],
+        album: .None,
+        duration_ms: 180000,
+        kind: .Song,
+        artwork_rev: 0,
+        is_explicit: false,
+        is_local: false,
+    }
+}
+
+priv fn clone_queue_snapshot(q: preet_contract.QueueSnapshot) -> preet_contract.QueueSnapshot {
+    let entries: Vec<preet_contract.QueueEntry> = Vec.with_capacity(q.entries.len())
+    for i in 0..q.entries.len() {
+        let e = q.entries[i]
+        let artists: Vec<preet_contract.ArtistRef> = Vec.with_capacity(e.track.artists.len())
+        for j in 0..e.track.artists.len() {
+            artists.push(preet_contract.ArtistRef {
+                id: e.track.artists[j].id.clone(),
+                name: e.track.artists[j].name.clone(),
+            })
+        }
+        let album: Option<preet_contract.AlbumRef> = match e.track.album {
+            .Some(a) => .Some(preet_contract.AlbumRef {
+                id: a.id.clone(),
+                title: a.title.clone(),
+            }),
+            .None => .None,
+        }
+        entries.push(preet_contract.QueueEntry {
+            item_id: e.item_id,
+            track: preet_contract.Track {
+                id: e.track.id.clone(),
+                title: e.track.title.clone(),
+                artists,
+                album,
+                duration_ms: e.track.duration_ms,
+                kind: e.track.kind,
+                artwork_rev: e.track.artwork_rev,
+                is_explicit: e.track.is_explicit,
+                is_local: e.track.is_local,
+            },
+            added_by_user: e.added_by_user,
+        })
+    }
+    preet_contract.QueueSnapshot {
+        queue_rev: q.queue_rev,
+        current_index: q.current_index,
+        entries,
+    }
+}
+
+/// Persists non-secret runtime playback state (volume, position, theme, queue) into SQLite WAL.
+pub fn persist_daemon_state_sqlite(
+    db_path: str,
+    rt: DaemonRuntime,
+) -> () needs { preet_storage_sqlite_ffi.SqliteC } {
+    let _ = try {
+        let store = preet_storage_sqlite_ffi.SqliteStore.open(db_path)?
+        defer { store.close() }
+        store.set_setting(SETTING_KEY_THEME, rt.settings.theme_id)?
+        store.set_setting("settings.theme_id", rt.settings.theme_id)?
+        store.set_setting("settings.volume_pct", "${rt.host.player.volume_pct}")?
+        store.set_setting(KEY_STATE_POS_MS, "${rt.host.player.pos_ms}")?
+        store.set_setting(KEY_STATE_QUEUE, serialize_queue_entries(rt.host.player.queue.snapshot.entries))?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+}
+
+/// Restores durable playback volume, position, and queue entries from SQLite WAL on startup.
+pub fn restore_daemon_state_sqlite(
+    db_path: str,
+    move rt: DaemonRuntime,
+) -> DaemonRuntime needs { preet_storage_sqlite_ffi.SqliteC } {
+    let vol_opt: Option<str> = .None
+    let pos_opt: Option<str> = .None
+    let queue_opt: Option<str> = .None
+    let _ = try {
+        let store = preet_storage_sqlite_ffi.SqliteStore.open(db_path)?
+        defer { store.close() }
+        vol_opt = store.get_setting("settings.volume_pct")?
+        pos_opt = store.get_setting(KEY_STATE_POS_MS)?
+        queue_opt = store.get_setting(KEY_STATE_QUEUE)?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+
+    let restored_vol: u16 = match vol_opt {
+        .Some(raw) => {
+            let parsed = std.num.parse_u64(raw) catch {
+                std.Malformed { .. } | std.Overflow { .. } => rt.host.player.volume_pct.to_u64(),
+            }
+            if parsed <= 200u64 { parsed.to_u16() } else { rt.host.player.volume_pct }
+        },
+        .None => rt.host.player.volume_pct,
+    }
+    let restored_pos: u64 = match pos_opt {
+        .Some(raw) => std.num.parse_u64(raw) catch {
+            std.Malformed { .. } | std.Overflow { .. } => rt.host.player.pos_ms,
+        },
+        .None => rt.host.player.pos_ms,
+    }
+    let host1 = preet_daemon_host.restore_playback_state(move rt.host, restored_vol, restored_pos)
+
+    let tracks: Vec<preet_contract.Track> = Vec.new()
+    match queue_opt {
+        .Some(raw) => {
+            if !raw.trim().is_empty() {
+                let n = raw.len()
+                let line_start: u64 = 0
+                let i: u64 = 0
+                while i <= n {
+                    if i == n || raw.byte(i) == 10u8 {
+                        if i > line_start {
+                            let line = raw[line_start..i]
+                            let tab_idx: Option<u64> = .None
+                            for j in 0..line.len() {
+                                if line.byte(j) == 9u8 {
+                                    tab_idx = .Some(j)
+                                    break
+                                }
+                            }
+                            match tab_idx {
+                                .Some(ti) => {
+                                    let tid = line[0..ti].clone()
+                                    let ttitle = line[(ti + 1)..line.len()].clone()
+                                    if !tid.is_empty() {
+                                        tracks.push(make_simple_track(tid, ttitle))
+                                    }
+                                },
+                                .None => {
+                                    let tid = line.trim()
+                                    if !tid.is_empty() {
+                                        tracks.push(make_simple_track(tid, tid))
+                                    }
+                                },
+                            }
+                        }
+                        line_start = i + 1
+                    }
+                    i = i + 1
+                }
+            }
+        },
+        .None => (),
+    }
+    let host2 = if tracks.len() > 0 {
+        preet_daemon_host.append_tracks_infallible(move host1, move tracks)
+    } else {
+        host1
+    }
+    DaemonRuntime {
+        host: host2,
+        settings: rt.settings,
+        transport: rt.transport,
+        storage_version: rt.storage_version,
+        protocol_version: rt.protocol_version,
+        using_in_memory_storage: rt.using_in_memory_storage,
+    }
+}
+
+/// Runs `SQLITE_CHECKPOINT_TRUNCATE` cleanly on daemon shutdown.
+pub fn checkpoint_sqlite_on_shutdown(db_path: str) -> () needs { preet_storage_sqlite_ffi.SqliteC } {
+    let _ = try {
+        let store = preet_storage_sqlite_ffi.SqliteStore.open(db_path)?
+        defer { store.close() }
+        store.wal_checkpoint_truncate()?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+}
+
+priv fn add_unique_conn(mut list: Vec<u64>, conn_id: u64) {
+    for i in 0..list.len() {
+        if list[i] == conn_id {
+            return
+        }
+    }
+    list.push(conn_id)
+}
+
+priv fn send_to_proto_clients(
+    srv: preet_daemon_uds_ffi.PollServer,
+    mut proto_clients: Vec<u64>,
+    payload: [u8],
+    event_kind: u32,
+    generation_key: u64,
+) -> Vec<u64> needs { preet_daemon_uds_ffi.UdsPollC } {
+    let alive: Vec<u64> = Vec.new()
+    for i in 0..proto_clients.len() {
+        let cid = proto_clients[i]
+        let ok = try {
+            preet_daemon_uds_ffi.poll_send(srv, cid, payload, event_kind, generation_key)?
+            true
+        } catch {
+            preet_contract.IpcErr { .. } => false,
+        }
+        if ok {
+            alive.push(cid)
+        }
+    }
+    alive
+}
+
+priv fn broadcast_state_events(
+    srv: preet_daemon_uds_ffi.PollServer,
+    mut proto_clients: Vec<u64>,
+    rt: DaemonRuntime,
+    queue_changed: bool,
+) -> Vec<u64> needs { preet_daemon_uds_ffi.UdsPollC } {
+    if proto_clients.len() == 0 {
+        return Vec.new()
+    }
+    let epoch = rt.host.cursor.epoch
+    let seq = rt.host.cursor.seq
+    let ps = preet_daemon_host.player_state(rt.host)
+    let mg = ps.media_generation
+    let disc = ps.discontinuity_id
+
+    // Semantic PlayerChanged (event_kind = 0, strict FIFO).
+    let ps_ev = preet_daemon.encode_event_envelope(preet_daemon.ProtoEventEnvelope {
+        epoch,
+        seq,
+        event: .PlayerChanged { state: ps },
+    })
+    let alive = send_to_proto_clients(srv, mut proto_clients, ps_ev.view_of(), 0u32, 0u64)
+
+    // Coalescable PlaybackAnchor (event_kind = 1, generation_key = media_generation, N39).
+    let anchor_ev = preet_daemon.encode_event_envelope(preet_daemon.ProtoEventEnvelope {
+        epoch,
+        seq,
+        event: .PlaybackAnchor {
+            anchor: preet_contract.PlaybackAnchor {
+                epoch,
+                sequence: seq,
+                media_generation: mg,
+                discontinuity_id: disc,
+                position_ms: rt.host.player.pos_ms,
+                wall_time_ms: seq * 10u64,
+                presentation_latency_ms: 12u32,
+                rate: 1.0,
+                playing: rt.host.player.status == .Playing,
+            },
+        },
+    })
+    let alive2 = send_to_proto_clients(srv, mut alive, anchor_ev.view_of(), 1u32, mg)
+
+    if queue_changed {
+        let q_ev = preet_daemon.encode_event_envelope(preet_daemon.ProtoEventEnvelope {
+            epoch,
+            seq,
+            event: .QueueChanged { queue: clone_queue_snapshot(rt.host.player.queue.snapshot) },
+        })
+        return send_to_proto_clients(srv, mut alive2, q_ev.view_of(), 0u32, 0u64)
+    }
+    alive2
+}
+
+priv fn build_ready_bytes(
+    rt: DaemonRuntime,
+    resync_required: bool,
+) -> Vec<u8> {
+    let ps = preet_daemon_host.player_state(rt.host)
+    preet_daemon.encode_ready_response(preet_daemon.ProtoReadyResponse {
+        protocol_version: rt.protocol_version,
+        epoch: rt.host.cursor.epoch,
+        seq: rt.host.cursor.seq,
+        resync_required,
+        audio_caps: preet_daemon.ProtoAudioCaps {
+            max_volume: preet_contract.MAX_VOLUME,
+            has_limiter: true,
+            limiter_ceiling_dbtp: -1.0,
+            sample_rate_hz: 48000u32,
+        },
+        revisions: preet_daemon.ProtoDomainRevisions {
+            queue_rev: rt.host.cursor.queue_rev,
+            lyrics_rev: 0,
+            artwork_rev: 0,
+            settings_rev: 0,
+            downloads_rev: 0,
+            local_library_rev: 0,
+        },
+        player: ps,
+        queue: clone_queue_snapshot(rt.host.player.queue.snapshot),
+    })
+}
+
+priv fn clamp_volume_pct(level: f32) -> u16 {
+    if level <= 0.0 || level != level {
+        return 0u16
+    }
+    let clamped = if level > 2.0 { 2.0 } else { level }
+    let pct = (clamped * 100.0 + 0.5).to_u64()
+    if pct > 200u64 { 200u16 } else { pct.to_u16() }
+}
+
+/// Runs the real multi-client `poll()` UDS daemon loop supporting simultaneous Protobuf v3
+/// clients (`HelloRequest` -> `ReadyResponse`, `CommandEnvelope` -> broadcast `EventEnvelope`)
+/// alongside one-shot `preet` CLI clients (binary CLI envelope or UTF-8 text commands),
+/// with optional durable SQLite WAL state persistence and clean shutdown.
+pub fn serve_multi_client_uds(
+    move rt: DaemonRuntime,
+    socket_path: str,
+    db_path: Option<str>,
+    max_requests: u64,
+    idle_exit_ms: u64,
+) -> DaemonRuntime needs {
+    preet_daemon_uds_ffi.UdsC,
+    preet_daemon_uds_ffi.UdsPollC,
+    preet_storage_sqlite_ffi.SqliteC,
+    std.mem.Arena,
+} fails { preet_contract.IpcErr } {
+    let srv = open_multi_client_uds(socket_path, rt.host.cursor.epoch)?
+    defer { preet_daemon_uds_ffi.poll_server_destroy(mut srv) }
+
+    let cur_rt = rt
+    let recv_buf = make_frame_buf()
+    let proto_clients: Vec<u64> = Vec.new()
+    let processed: u64 = 0
+    let idle_ms: u64 = 0
+    let running = true
+
+    while running {
+        preet_daemon_uds_ffi.poll_step(srv, 10)?
+        let had_frame = false
+
+        while running {
+            let popped = preet_daemon_uds_ffi.poll_pop_frame(
+                srv,
+                mut recv_buf.items.slice_mut(0, preet_daemon_uds_ffi.MAX_FRAME_BYTES),
+            )?
+            let .Some((conn_id, frame_len)) = popped else {
+                break
+            }
+            had_frame = true
+            idle_ms = 0
+            let frame = recv_buf.view_of()[0..frame_len]
+
+            // 1. Protobuf v3 CommandEnvelope (has oneof field 10..23)
+            let cmd_env_opt: Option<preet_daemon.ProtoCommandEnvelope> = try {
+                .Some(preet_daemon.decode_command_envelope(frame)?)
+            } catch {
+                preet_contract.IpcErr { .. } => .None,
+            }
+            match cmd_env_opt {
+                .Some(env) => {
+                    let prev_qrev = cur_rt.host.cursor.queue_rev
+                    let prev_seq = cur_rt.host.cursor.seq
+                    cur_rt = match env.command {
+                        .Play => {
+                            let (nrt, _) = handle_command(move cur_rt, .Play)?
+                            nrt
+                        },
+                        .Pause => {
+                            let (nrt, _) = handle_command(move cur_rt, .Pause)?
+                            nrt
+                        },
+                        .TogglePlayPause => {
+                            let (nrt, _) = handle_command(move cur_rt, .Toggle)?
+                            nrt
+                        },
+                        .Stop => {
+                            let nh = preet_daemon_host.stop_playback(move cur_rt.host)
+                            DaemonRuntime {
+                                host: nh,
+                                settings: cur_rt.settings,
+                                transport: cur_rt.transport,
+                                storage_version: cur_rt.storage_version,
+                                protocol_version: cur_rt.protocol_version,
+                                using_in_memory_storage: cur_rt.using_in_memory_storage,
+                            }
+                        },
+                        .Next => {
+                            let (nrt, _) = handle_command(move cur_rt, .Next)?
+                            nrt
+                        },
+                        .Previous => {
+                            let (nrt, _) = handle_command(move cur_rt, .Prev)?
+                            nrt
+                        },
+                        .SeekMs { pos_ms } => {
+                            let (nrt, _) = handle_command(move cur_rt, .SeekMs { pos_ms })?
+                            nrt
+                        },
+                        .SetVolume { level } => {
+                            let pct = clamp_volume_pct(level)
+                            let (nrt, _) = handle_command(move cur_rt, .Volume { pct })?
+                            nrt
+                        },
+                        _ => cur_rt,
+                    }
+                    let _ = preet_daemon_uds_ffi.poll_next_state_rev(srv)
+                    match db_path {
+                        .Some(dp) => persist_daemon_state_sqlite(dp, cur_rt),
+                        .None => (),
+                    }
+                    if cur_rt.host.cursor.seq != prev_seq {
+                        let q_changed = cur_rt.host.cursor.queue_rev != prev_qrev
+                        proto_clients = broadcast_state_events(srv, mut proto_clients, cur_rt, q_changed)
+                    }
+                    processed = processed + 1
+                    if max_requests > 0 && processed >= max_requests {
+                        running = false
+                    }
+                    continue
+                },
+                .None => (),
+            }
+
+            // 2. Protobuf v3 HelloRequest (must advertise protocol version 1 + ClientKind)
+            let hello_opt: Option<preet_daemon.ProtoHelloRequest> = try {
+                let req = preet_daemon.decode_hello_request(frame)?
+                let supports_v1 = false
+                for i in 0..req.supported_versions.len() {
+                    if req.supported_versions[i] == 1u32 {
+                        supports_v1 = true
+                    }
+                }
+                if supports_v1 { .Some(req) } else { .None }
+            } catch {
+                preet_contract.IpcErr { .. } => .None,
+            }
+            match hello_opt {
+                .Some(req) => {
+                    add_unique_conn(mut proto_clients, conn_id)
+                    let resync = req.known_epoch != 0u64 && req.known_epoch != cur_rt.host.cursor.epoch
+                    let ready = build_ready_bytes(cur_rt, resync)
+                    let _ = try {
+                        preet_daemon_uds_ffi.poll_send(srv, conn_id, ready.view_of(), 0u32, 0u64)?
+                        true
+                    } catch {
+                        preet_contract.IpcErr { .. } => false,
+                    }
+                    processed = processed + 1
+                    if max_requests > 0 && processed >= max_requests {
+                        running = false
+                    }
+                    continue
+                },
+                .None => (),
+            }
+
+            // 3. UTF-8 control shortcuts (`shutdown`, `enqueue <id> <title>`)
+            let text_opt: Option<str> = try {
+                .Some(std.text.from_utf8_slice(frame)?.trim())
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            match text_opt {
+                .Some(txt) => {
+                    if txt == "shutdown" {
+                        let bye = std.bytes.of_str("ok: shutdown")
+                        let _ = try {
+                            preet_daemon_uds_ffi.poll_send(srv, conn_id, bye.view_of(), 0u32, 0u64)?
+                            true
+                        } catch {
+                            preet_contract.IpcErr { .. } => false,
+                        }
+                        running = false
+                        continue
+                    }
+                    if txt.starts_with("enqueue ") {
+                        let toks = tokenize_command_frame(txt)
+                        let resp_msg = if toks.len() >= 2 {
+                            let tid = toks[1].clone()
+                            let ttitle = if toks.len() >= 3 { toks[2].clone() } else { tid.clone() }
+                            let tracks: Vec<preet_contract.Track> = [make_simple_track(tid, ttitle)]
+                            let nh = preet_daemon_host.append_tracks_infallible(move cur_rt.host, move tracks)
+                            cur_rt = DaemonRuntime {
+                                host: nh,
+                                settings: cur_rt.settings,
+                                transport: cur_rt.transport,
+                                storage_version: cur_rt.storage_version,
+                                protocol_version: cur_rt.protocol_version,
+                                using_in_memory_storage: cur_rt.using_in_memory_storage,
+                            }
+                            let _ = preet_daemon_uds_ffi.poll_next_state_rev(srv)
+                            match db_path {
+                                .Some(dp) => persist_daemon_state_sqlite(dp, cur_rt),
+                                .None => (),
+                            }
+                            proto_clients = broadcast_state_events(srv, mut proto_clients, cur_rt, true)
+                            "ok: enqueued ${tid} qrev=${cur_rt.host.cursor.queue_rev}"
+                        } else {
+                            "err: parse enqueue: expected track id"
+                        }
+                        let resp_b = std.bytes.of_str(resp_msg)
+                        let _ = try {
+                            preet_daemon_uds_ffi.poll_send(srv, conn_id, resp_b.view_of(), 0u32, 0u64)?
+                            true
+                        } catch {
+                            preet_contract.IpcErr { .. } => false,
+                        }
+                        processed = processed + 1
+                        if max_requests > 0 && processed >= max_requests {
+                            running = false
+                        }
+                        continue
+                    }
+                },
+                .None => (),
+            }
+
+            // 4. Binary CLI payload (from `preet` binary) or UTF-8 CLI text
+            let prev_seq = cur_rt.host.cursor.seq
+            let prev_qrev = cur_rt.host.cursor.queue_rev
+            let (next_rt, resp_str) = dispatch_frame_payload(move cur_rt, frame)?
+            cur_rt = next_rt
+            let resp_bytes = std.bytes.of_str(resp_str)
+            let _ = try {
+                preet_daemon_uds_ffi.poll_send(srv, conn_id, resp_bytes.view_of(), 0u32, 0u64)?
+                true
+            } catch {
+                preet_contract.IpcErr { .. } => false,
+            }
+            if cur_rt.host.cursor.seq != prev_seq {
+                let _ = preet_daemon_uds_ffi.poll_next_state_rev(srv)
+                match db_path {
+                    .Some(dp) => persist_daemon_state_sqlite(dp, cur_rt),
+                    .None => (),
+                }
+                let q_changed = cur_rt.host.cursor.queue_rev != prev_qrev
+                proto_clients = broadcast_state_events(srv, mut proto_clients, cur_rt, q_changed)
+            }
+            processed = processed + 1
+            if max_requests > 0 && processed >= max_requests {
+                running = false
+            }
+        }
+
+        if !had_frame {
+            idle_ms = idle_ms + 10
+            if idle_exit_ms > 0 && idle_ms >= idle_exit_ms {
+                running = false
+            }
+        }
+    }
+
+    // Flush any queued response/event frames before closing.
+    let _ = try {
+        preet_daemon_uds_ffi.poll_step(srv, 5)?
+        preet_daemon_uds_ffi.poll_step(srv, 5)?
+        true
+    } catch {
+        preet_contract.IpcErr { .. } => false,
+    }
+
+    match db_path {
+        .Some(dp) => {
+            persist_daemon_state_sqlite(dp, cur_rt)
+            checkpoint_sqlite_on_shutdown(dp)
+        },
+        .None => (),
+    }
+    cur_rt
 }

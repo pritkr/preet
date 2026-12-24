@@ -717,3 +717,51 @@ test "N38 epoch ordering resets seq and detects daemon restart" {
     assert e3.seq == e1.seq
     assert e3.epoch != e1.epoch
 }
+
+test "regression: needs_resync triggers strictly on cross-epoch reconnect and resets acked seq" {
+    assert !needs_resync(.None, 1)
+    assert !needs_resync(.Some(1), 1)
+    assert needs_resync(.Some(1), 2)
+    assert needs_resync(.Some(2), 1)
+
+    let s = DaemonSession.new()
+    let fresh = handshake(mut s, hello(preet_contract.ClientKind.BloodUi, false))?
+    assert !fresh.needs_resync
+
+    // Same-epoch reconnect preserves last_sequence and requires no resync.
+    let same_epoch_req = preet_contract.HelloRequest {
+        supported_versions: [PROTOCOL_VERSION],
+        client_kind: preet_contract.ClientKind.Tui,
+        known_epoch: .Some(s.epoch),
+        last_sequence: .Some(42),
+        subscribe_audio_levels: false,
+    }
+    let same_epoch = handshake(mut s, same_epoch_req)?
+    assert !same_epoch.needs_resync
+    if client_state(s, same_epoch.client_id) is .Some(cs) {
+        assert !cs.needs_resync
+        assert cs.last_acknowledged_seq == 42
+    } else {
+        assert false
+    }
+
+    // After epoch rotation, reconnecting with old epoch forces resync and clears acked seq.
+    let old_epoch = s.epoch
+    let _ = rotate_epoch(mut s)
+    let cross_epoch_req = preet_contract.HelloRequest {
+        supported_versions: [PROTOCOL_VERSION],
+        client_kind: preet_contract.ClientKind.NshDesktop,
+        known_epoch: .Some(old_epoch),
+        last_sequence: .Some(99),
+        subscribe_audio_levels: false,
+    }
+    let cross_epoch = handshake(mut s, cross_epoch_req)?
+    assert cross_epoch.needs_resync
+    if client_state(s, cross_epoch.client_id) is .Some(cs2) {
+        assert cs2.needs_resync
+        assert cs2.last_acknowledged_seq == 0
+    } else {
+        assert false
+    }
+}
+

@@ -165,11 +165,42 @@ static void test_arg_guards_and_fail_closed(void) {
     );
 }
 
+static void test_win_target_format(void) {
+    char buf[256];
+    char tiny[12];
+
+    check_eq_int(
+        preet_vault_format_win_target("auth.google.cookie", buf, sizeof(buf)),
+        PREET_VAULT_OK,
+        "win target formats valid key"
+    );
+    check_true(
+        strcmp(buf, "dev.preet.music.vault/auth.google.cookie") == 0,
+        "win target matches dev.preet.music.vault/<key>"
+    );
+    check_eq_int(
+        preet_vault_format_win_target("auth.google.cookie", tiny, sizeof(tiny)),
+        PREET_VAULT_ERR_BUFFER_TOO_SMALL,
+        "win target rejects small buffer"
+    );
+    check_eq_int(
+        preet_vault_format_win_target("../bad", buf, sizeof(buf)),
+        PREET_VAULT_ERR_INVALID_ARG,
+        "win target rejects traversal key"
+    );
+    check_eq_int(
+        preet_vault_format_win_target("auth.google.cookie", NULL, sizeof(buf)),
+        PREET_VAULT_ERR_INVALID_ARG,
+        "win target rejects null out"
+    );
+}
+
 int main(void) {
     test_service_name_and_limits();
     test_validate_key();
     test_zeroize();
     test_arg_guards_and_fail_closed();
+    test_win_target_format();
 
     if (g_failures != 0) {
         fprintf(stderr, "vault_shim_test: %d failure(s)\n", g_failures);

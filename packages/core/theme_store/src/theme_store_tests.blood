@@ -833,3 +833,109 @@ test "out-of-bounds overrides are rejected by apply_overrides and save_overrides
     }
 }
 
+test "audit: unknown ID, override clear/reset, duplicate presets, and Paper glass invariant" {
+    provide { ThemeRegistry.InMemory } {
+        // Unknown theme IDs fail typed across set_active, uninstall, and save_overrides; load_overrides is None.
+        assert ThemeRegistry.load_overrides("nonexistent-theme").is_none()
+
+        let set_unknown = try {
+            ThemeRegistry.set_active("nonexistent-theme")?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "id",
+        }
+        assert set_unknown
+        assert ThemeRegistry.active_id() == "studio"
+
+        let uninstall_unknown = try {
+            ThemeRegistry.uninstall("nonexistent-theme")?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "id",
+        }
+        assert uninstall_unknown
+
+        let save_unknown = try {
+            ThemeRegistry.save_overrides("nonexistent-theme", empty_overrides())?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "id",
+        }
+        assert save_unknown
+
+        // Saving custom overrides then resetting with empty_overrides restores base theme values.
+        let paper_base = builtin_manifests()[1].spec
+        assert !paper_base.glass.enabled
+
+        let custom_ov = ThemeOverrides {
+            mix: .Some(0.45),
+            palette_id: .Some(.Cobalt),
+            ..empty_overrides()
+        }
+        ThemeRegistry.save_overrides("paper", custom_ov)?
+        let merged_custom = apply_overrides(paper_base, custom_ov)?
+        assert !merged_custom.glass.enabled
+        assert merged_custom.immersive.mix == 0.45
+
+        ThemeRegistry.save_overrides("paper", empty_overrides())?
+        let reset_loaded = ThemeRegistry.load_overrides("paper")
+        assert reset_loaded is .Some(ov) && ov.mix.is_none() && ov.palette_id.is_none()
+        let merged_reset = apply_overrides(paper_base, empty_overrides())?
+        assert !merged_reset.glass.enabled
+        assert merged_reset.immersive.mix == paper_base.immersive.mix
+        assert merged_reset.glass.tint == 0.96
+
+        // Duplicate preset installs: reinstalling an installed theme updates in place without duplicating entries;
+        // attempting to overwrite a built-in preset is rejected.
+        let preset_v1 = ThemeManifest {
+            id: "sunset-dub",
+            name: "Sunset Dub",
+            author: "tester",
+            version: "1.0.0",
+            description: "First version",
+            downloads: 10,
+            source: .Community,
+            has_dark: true,
+            has_light: false,
+            palette_id: .Terracotta,
+            spec: preet_theme.ThemeSpec {
+                id: "sunset-dub",
+                is_default: false,
+                appearance: .Dark,
+                browse: preet_theme.SurfaceSpec { bg_mode: .Solid },
+                immersive: preet_theme.SurfaceSpec { bg_mode: .AccentGradient, mix: 0.40 },
+                glass: preet_theme.GlassSpec { enabled: true, strength: 0.70, tint: 0.80 },
+            },
+        }
+        let preset_v2 = ThemeManifest {
+            version: "2.0.0",
+            description: "Updated version",
+            ..clone_manifest(preset_v1)
+        }
+        let count_before = ThemeRegistry.list_all().len()
+        ThemeRegistry.install(preset_v1)?
+        assert ThemeRegistry.list_all().len() == count_before + 1u64
+        ThemeRegistry.install(preset_v2)?
+        // No duplicate created; entry updated in place.
+        assert ThemeRegistry.list_all().len() == count_before + 1u64
+        let installed = filter_by_source(ThemeRegistry.list_all(), .Installed)
+        assert installed.len() == 1u64
+        assert installed[0].version == "2.0.0"
+
+        // Overwriting built-in "paper" must fail with ParseErr.
+        let builtin_dup = ThemeManifest {
+            id: "paper",
+            spec: clone_spec(paper_base),
+            ..clone_manifest(preset_v1)
+        }
+        let builtin_overwrite_rejected = try {
+            ThemeRegistry.install(builtin_dup)?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "id",
+        }
+        assert builtin_overwrite_rejected
+    }
+}
+
+

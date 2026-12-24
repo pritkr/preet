@@ -35,6 +35,8 @@ pub extern service SqliteC {
         out_cap: std.ffi.CSize,
         mut out_len: std.ffi.CSize,
     ) -> i32 = "preet_db_get_theme_override";
+    fn wal_checkpoint_truncate(db: std.ffi.MutPtr<u8>) -> i32 = "preet_db_wal_checkpoint_truncate";
+    fn backup_to(db: std.ffi.MutPtr<u8>, dest_path: std.ffi.CStr) -> i32 = "preet_db_backup_to";
 }
 
 /// Owned handle to a SQLite database backed by `sqlite_shim.c`.
@@ -273,3 +275,64 @@ pub fn SqliteStore.get_theme_override(
         }
     }
 }
+
+/// Runs `sqlite3_wal_checkpoint_v2(..., SQLITE_CHECKPOINT_TRUNCATE)` to flush and truncate WAL.
+pub fn SqliteStore.wal_checkpoint_truncate(
+    store: SqliteStore,
+) -> () needs { SqliteC } fails { preet_contract.ParseErr } {
+    if store.handle.is_null() {
+        fail preet_contract.ParseErr { field: "db", message: "sqlite store is closed" }
+    }
+    let status = SqliteC.wal_checkpoint_truncate(store.handle)
+    if status != STATUS_OK {
+        fail status_to_err("wal_checkpoint", status)
+    }
+}
+
+/// Creates a consistent online snapshot of this WAL database at `dest_path` using `sqlite3_backup`.
+pub fn SqliteStore.backup_to(
+    store: SqliteStore,
+    dest_path: str,
+) -> () needs { SqliteC } fails { preet_contract.ParseErr } {
+    if store.handle.is_null() {
+        fail preet_contract.ParseErr { field: "db", message: "sqlite store is closed" }
+    }
+    if dest_path.is_empty() {
+        fail preet_contract.ParseErr { field: "backup_path", message: "backup path must not be empty" }
+    }
+    provide { std.mem.Arena } {
+        let c_dest = to_cstr("backup_path", dest_path)?
+        let status = SqliteC.backup_to(store.handle, c_dest)
+        if status != STATUS_OK {
+            fail status_to_err("backup_path", status)
+        }
+    }
+}
+
+/// Pure-Blood key-value service isolating `SqliteC` FFI inside `preet_storage_sqlite_ffi`.
+pub service SqliteKv {
+    fn get(db_path: str, key: str) -> Option<str> fails { preet_contract.ParseErr }
+    fn set(db_path: str, key: str, value: str) -> () fails { preet_contract.ParseErr }
+    fn delete(db_path: str, key: str) -> bool fails { preet_contract.ParseErr }
+}
+
+pub layer SqliteKv.Live: SqliteKv needs { SqliteC } {
+    fn get(db_path: str, key: str) -> Option<str> fails { preet_contract.ParseErr } {
+        let store = SqliteStore.open(db_path)?
+        defer { store.close() }
+        store.get_setting(key)?
+    }
+
+    fn set(db_path: str, key: str, value: str) -> () fails { preet_contract.ParseErr } {
+        let store = SqliteStore.open(db_path)?
+        defer { store.close() }
+        store.set_setting(key, value)?
+    }
+
+    fn delete(db_path: str, key: str) -> bool fails { preet_contract.ParseErr } {
+        let store = SqliteStore.open(db_path)?
+        defer { store.close() }
+        store.delete_setting(key)?
+    }
+}
+

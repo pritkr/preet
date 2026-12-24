@@ -108,3 +108,57 @@ test "apply_migrations executes under MigrationRunner.DryRun" {
     }
     assert(v1 == schema_version())
 }
+
+test "audit: monotonic migration ordering, expand-only DDL, and zero secret columns in playback_snapshot" {
+    let all = all_migrations()
+    validate_monotonic_versions(all.view_of()) catch {
+        SchemaErr { .. } => assert(false),
+    }
+
+    // Decreasing order must be rejected.
+    let descending: Vec<MigrationStep> = [
+        MigrationStep { version: 2, name: "v2", sql_statements: ["CREATE TABLE t2 (id INTEGER);"] },
+        MigrationStep { version: 1, name: "v1", sql_statements: ["CREATE TABLE t1 (id INTEGER);"] },
+    ]
+    let desc_rejected = try {
+        validate_monotonic_versions(descending.view_of())?
+        false
+    } catch {
+        SchemaErr { kind, .. } => kind == .NonMonotonicVersion,
+    }
+    assert(desc_rejected)
+
+    // Version 0 and empty DDL must be rejected.
+    let zero_ver: Vec<MigrationStep> = [
+        MigrationStep { version: 0, name: "v0", sql_statements: ["SELECT 1;"] },
+    ]
+    let zero_rejected = try {
+        validate_monotonic_versions(zero_ver.view_of())?
+        false
+    } catch {
+        SchemaErr { kind, .. } => kind == .NonMonotonicVersion,
+    }
+    assert(zero_rejected)
+
+    // Every v1 statement must be expand-only (no DROP TABLE / DROP COLUMN / RENAME COLUMN).
+    let stmts = v1_statements()
+    for sql in stmts {
+        assert(is_expand_only_ddl(sql))
+        assert(!contains_forbidden_secret_column(sql))
+    }
+    assert(!is_expand_only_ddl("DROP TABLE tracks;"))
+    assert(!is_expand_only_ddl("ALTER TABLE tracks DROP COLUMN album;"))
+    assert(!is_expand_only_ddl("ALTER TABLE tracks RENAME COLUMN album TO old_album;"))
+
+    // playback_snapshot table exists for WAL handoff and has zero secret columns.
+    assert(DDL_PLAYBACK_SNAPSHOT.contains("CREATE TABLE IF NOT EXISTS playback_snapshot"))
+    assert(DDL_PLAYBACK_SNAPSHOT.contains("track_id"))
+    assert(DDL_PLAYBACK_SNAPSHOT.contains("position_ms"))
+    assert(DDL_PLAYBACK_SNAPSHOT.contains("queue_rev"))
+    assert(DDL_PLAYBACK_SNAPSHOT.contains("was_playing"))
+    assert(DDL_PLAYBACK_SNAPSHOT.contains("volume_pct"))
+    assert(DDL_PLAYBACK_SNAPSHOT.contains("lyrics_rev"))
+    assert(DDL_PLAYBACK_SNAPSHOT.contains("theme_id"))
+    assert(!contains_forbidden_secret_column(DDL_PLAYBACK_SNAPSHOT))
+}
+

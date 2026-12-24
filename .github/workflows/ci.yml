@@ -1,0 +1,141 @@
+name: Preet CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.22"
+  BLOOD_BIN_SHA256: "00ef5d447d5caaf6ee633e00cf645aeb4904c7fd9f0e381145721d99067bfc88"
+  BLOOD_TEST_CC: "libllvm"
+
+jobs:
+  verify:
+    name: Blood 0.0.22 + NSH + Bun Guards + C11 Shims + E2E
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld gcc libsqlite3-dev libcurl4-openssl-dev openssl ca-certificates curl tar
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Blood v0.0.22 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin" /tmp/blood-dist
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-v${BLOOD_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            -o /tmp/blood-dist/blood.tar.gz
+          tar -xzf /tmp/blood-dist/blood.tar.gz -C /tmp/blood-dist
+          BLOOD_BIN="$(find /tmp/blood-dist -type f -name blood -perm -u+x | head -n 1)"
+          test -n "$BLOOD_BIN"
+          echo "${BLOOD_BIN_SHA256}  ${BLOOD_BIN}" | sha256sum -c -
+          install -m 0755 "$BLOOD_BIN" "$HOME/.local/bin/blood"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/blood" --version
+
+      - name: Blood workspace check, lint, and tests
+        run: |
+          blood check
+          blood lint
+          blood test --all-reaching
+
+      - name: NSH Rust bridge tests
+        run: cargo test --manifest-path clients/nsh_bridge/Cargo.toml
+
+      - name: Bun test suite and 7 standalone guards
+        run: |
+          bun test tools/
+          bun run tools/check_no_excluded.ts
+          bun run tools/proto_check.ts
+          bun run tools/cli_contract_check.ts
+          bun run tools/check_anon_features.ts
+          bun run tools/check_audio_rt.ts
+          bun run tools/check_no_raw_hex.ts
+          bun run tools/check_secrets_guard.ts
+
+      - name: C11 shim test suite (-O2 -Wall -Wextra -Werror -std=c11)
+        run: |
+          set -euo pipefail
+          CFLAGS="-O2 -Wall -Wextra -Werror -std=c11"
+          OUT="/tmp/preet-ci-c11"
+          mkdir -p "$OUT"
+          trap 'rm -rf "$OUT"' EXIT
+
+          gcc $CFLAGS packages/audio_rt/boost_limiter.c packages/audio_rt/test_boost_limiter.c -lm -o "$OUT/test_boost_limiter"
+          "$OUT/test_boost_limiter"
+
+          gcc $CFLAGS packages/audio_rt/boost_limiter.c packages/audio_rt/miniaudio_out.c packages/audio_rt/test_audio_rt.c -lm -o "$OUT/test_audio_rt"
+          "$OUT/test_audio_rt"
+
+          gcc $CFLAGS packages/daemon/uds_shim.c packages/daemon/tests/uds_shim_test.c -o "$OUT/uds_shim_test"
+          "$OUT/uds_shim_test"
+
+          gcc $CFLAGS packages/daemon/uds_shim.c packages/daemon/uds_poll.c packages/daemon/tests/uds_poll_test.c -o "$OUT/uds_poll_test"
+          "$OUT/uds_poll_test"
+
+          gcc $CFLAGS packages/daemon/win_pipe_shim.c packages/daemon/tests/win_pipe_shim_test.c -o "$OUT/win_pipe_shim_test"
+          "$OUT/win_pipe_shim_test"
+
+          gcc $CFLAGS packages/services/vault_shim.c packages/services/tests/vault_shim_test.c -o "$OUT/vault_shim_test"
+          "$OUT/vault_shim_test"
+
+          gcc $CFLAGS packages/services/updater/updater_lock.c packages/services/updater/tests/updater_lock_test.c -o "$OUT/updater_lock_test"
+          "$OUT/updater_lock_test"
+
+          gcc $CFLAGS packages/services/updater/ed25519_verify.c packages/services/updater/tests/ed25519_verify_test.c -o "$OUT/ed25519_verify_test"
+          "$OUT/ed25519_verify_test"
+
+          gcc $CFLAGS packages/core/player/mpv_adapter.c packages/core/player/tests/mpv_adapter_test.c -o "$OUT/mpv_adapter_test"
+          "$OUT/mpv_adapter_test"
+
+          gcc $CFLAGS packages/solver_ffi/quickjs_shim.c packages/solver_ffi/test_quickjs_shim.c -o "$OUT/test_quickjs_shim"
+          "$OUT/test_quickjs_shim"
+
+          gcc $CFLAGS -Ipackages/runtime packages/runtime/preet_host_registry.c packages/runtime/tests/preet_host_registry_test.c -o "$OUT/preet_host_registry_test"
+          "$OUT/preet_host_registry_test"
+
+          gcc $CFLAGS packages/services/http/curl_tls_shim.c packages/services/http/tests/curl_tls_shim_test.c -o "$OUT/curl_tls_shim_test"
+          "$OUT/curl_tls_shim_test"
+
+          gcc $CFLAGS -DPREET_HTTP_USE_LIBCURL packages/services/http/curl_tls_shim.c packages/services/http/tests/curl_tls_loopback_test.c -lcurl -o "$OUT/curl_tls_loopback_test"
+          "$OUT/curl_tls_loopback_test"
+
+          gcc $CFLAGS -DPREET_USE_SQLITE3 packages/core/storage_live/sqlite_shim.c packages/core/storage_live/tests/sqlite_shim_test.c -lsqlite3 -o "$OUT/sqlite_shim_test"
+          "$OUT/sqlite_shim_test"
+
+          gcc $CFLAGS -DPREET_USE_SQLITE3 packages/core/storage_live/sqlite_shim.c packages/core/storage_live/tests/wal_stress_test.c -lsqlite3 -lpthread -o "$OUT/wal_stress_test"
+          "$OUT/wal_stress_test"
+
+          gcc $CFLAGS -DPREET_USE_SQLITE3 packages/core/storage_live/sqlite_shim.c packages/core/storage_live/tests/backup_migration_test.c -lsqlite3 -o "$OUT/backup_migration_test"
+          "$OUT/backup_migration_test"
+
+      - name: Mirrored C shims byte-identical check
+        run: |
+          cmp packages/daemon/uds_shim.h packages/daemon_uds_ffi/uds_shim.h
+          cmp packages/daemon/uds_shim.c packages/daemon_uds_ffi/uds_shim.c
+          cmp packages/daemon/uds_poll.h packages/daemon_uds_ffi/uds_poll.h
+          cmp packages/daemon/uds_poll.c packages/daemon_uds_ffi/uds_poll.c
+          cmp packages/core/storage_live/sqlite_shim.h packages/core/storage_sqlite_ffi/sqlite_shim.h
+          cmp packages/core/storage_live/sqlite_shim.c packages/core/storage_sqlite_ffi/sqlite_shim.c
+
+      - name: Live E2E daemon smoke, golden scene static check, canary dry-run, and release package self-test
+        run: |
+          bun run tools/e2e_daemon_smoke.ts
+          bun run tools/golden_scene_check.ts
+          bun run tools/canary_check.ts
+          bun run tools/release_package.ts --self-test

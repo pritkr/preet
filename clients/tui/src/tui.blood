@@ -375,6 +375,381 @@ pub fn route_key(chords: ChordState, key: str, now_ms: u64) -> (ChordState, Opti
     (idle, .None)
 }
 
+/// Active modal/dialog layer (N36: second highest priority after Global F1/F12).
+@derive(Copy, Eq)
+pub enum TuiModal {
+    None,
+    Help,
+    Logs,
+    Confirm,
+}
+
+/// Active search input state (N36: owns printable keys, IME composition, Enter, Escape).
+pub struct SearchInputState {
+    pub active: bool,
+    pub ime_composing: bool,
+    pub query: str,
+}
+
+pub fn SearchInputState.inactive() -> SearchInputState {
+    SearchInputState {
+        active: false,
+        ime_composing: false,
+        query: "",
+    }
+}
+
+pub fn SearchInputState.open() -> SearchInputState {
+    SearchInputState {
+        active: true,
+        ime_composing: false,
+        query: "",
+    }
+}
+
+/// Unified N36 router state combining pane state, chords, modal, and search input.
+pub struct TuiRouterState {
+    pub tui: TuiState,
+    pub chords: ChordState,
+    pub modal: TuiModal,
+    pub search: SearchInputState,
+}
+
+pub fn TuiRouterState.new(queue_len: u64) -> TuiRouterState {
+    TuiRouterState {
+        tui: TuiState.new(queue_len),
+        chords: ChordState.new(),
+        modal: .None,
+        search: SearchInputState.inactive(),
+    }
+}
+
+/// Which N36 router layer consumed the key event.
+@derive(Copy, Eq)
+pub enum KeyLayer {
+    Global,
+    Modal,
+    SearchInput,
+    ChordBuffer,
+    ActivePane,
+}
+
+/// Output of the unified N36 key router.
+pub struct RouteOutcome {
+    pub state: TuiRouterState,
+    pub layer: KeyLayer,
+    pub action: Option<TuiAction>,
+    pub submitted_query: Option<str>,
+    pub modal_confirmed: bool,
+}
+
+priv fn pop_last_utf8_char(s: str) -> str {
+    let n = s.len()
+    if n == 0 {
+        return ""
+    }
+    let i: u64 = n - 1
+    // Walk back past UTF-8 continuation bytes (10xxxxxx = 0x80..0xBF).
+    while i > 0 && (s.byte(i) & 0xC0u8) == 0x80u8 {
+        i = i - 1
+    }
+    s[0..i].clone()
+}
+
+priv fn is_printable_input_key(key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    if key == "Space" {
+        return true
+    }
+    // Single-codepoint UTF-8 printable text (ASCII >= 0x20 or multi-byte UTF-8 such as Devanagari).
+    let b0 = key.byte(0)
+    if b0 < 0x20u8 || b0 == 0x7Fu8 {
+        return false
+    }
+    if b0 < 0x80u8 {
+        return key.len() == 1
+    }
+    let seq: u64 =
+        if b0 >= 240u8 { 4 }
+        else if b0 >= 224u8 { 3 }
+        else if b0 >= 192u8 { 2 }
+        else { 0 }
+    seq > 0 && key.len() == seq
+}
+
+/// Unified N36 key router with strict priority:
+///   Global (unconditional only: F1, F12)
+///   > Modal/Dialog
+///   > SearchInput (owns printable keys, IME composition, Enter, Escape)
+///   > ChordBuffer (900 ms)
+///   > ActivePane
+pub fn route_key_layered(
+    move st: TuiRouterState,
+    key: str,
+    now_ms: u64,
+) -> RouteOutcome {
+    // 1. Global (unconditional only: F1, F12). Never hijacks printable keys.
+    if key == "F1" {
+        let next_modal: TuiModal = if st.modal == .Help { .None } else { .Help }
+        return RouteOutcome {
+            state: TuiRouterState {
+                tui: st.tui,
+                chords: ChordState.new(),
+                modal: next_modal,
+                search: st.search,
+            },
+            layer: .Global,
+            action: .Some(.ShowHelp),
+            submitted_query: .None,
+            modal_confirmed: false,
+        }
+    }
+    if key == "F12" {
+        let next_modal: TuiModal = if st.modal == .Logs { .None } else { .Logs }
+        return RouteOutcome {
+            state: TuiRouterState {
+                tui: st.tui,
+                chords: ChordState.new(),
+                modal: next_modal,
+                search: st.search,
+            },
+            layer: .Global,
+            action: .Some(.ShowLogs),
+            submitted_query: .None,
+            modal_confirmed: false,
+        }
+    }
+
+    // 2. Modal/Dialog layer: owns Escape, Enter, and swallows all other non-global keys.
+    if st.modal != .None {
+        let confirmed = st.modal == .Confirm && key == "Enter"
+        let next_modal: TuiModal = if key == "Escape" || confirmed { .None } else { st.modal }
+        return RouteOutcome {
+            state: TuiRouterState {
+                tui: st.tui,
+                chords: ChordState.new(),
+                modal: next_modal,
+                search: st.search,
+            },
+            layer: .Modal,
+            action: .None,
+            submitted_query: .None,
+            modal_confirmed: confirmed,
+        }
+    }
+
+    // 3. SearchInput layer: owns printable keys, IME composition, Enter, Escape, Backspace.
+    if st.search.active {
+        if key == "ImeStart" {
+            return RouteOutcome {
+                state: TuiRouterState {
+                    tui: st.tui,
+                    chords: ChordState.new(),
+                    modal: .None,
+                    search: SearchInputState {
+                        active: true,
+                        ime_composing: true,
+                        query: st.search.query,
+                    },
+                },
+                layer: .SearchInput,
+                action: .None,
+                submitted_query: .None,
+                modal_confirmed: false,
+            }
+        }
+        if key == "ImeCommit" {
+            return RouteOutcome {
+                state: TuiRouterState {
+                    tui: st.tui,
+                    chords: ChordState.new(),
+                    modal: .None,
+                    search: SearchInputState {
+                        active: true,
+                        ime_composing: false,
+                        query: st.search.query,
+                    },
+                },
+                layer: .SearchInput,
+                action: .None,
+                submitted_query: .None,
+                modal_confirmed: false,
+            }
+        }
+        if key == "Escape" {
+            // While IME is composing, Escape cancels composition before closing search.
+            let next_search = if st.search.ime_composing {
+                SearchInputState {
+                    active: true,
+                    ime_composing: false,
+                    query: st.search.query,
+                }
+            } else {
+                SearchInputState.inactive()
+            }
+            return RouteOutcome {
+                state: TuiRouterState {
+                    tui: st.tui,
+                    chords: ChordState.new(),
+                    modal: .None,
+                    search: next_search,
+                },
+                layer: .SearchInput,
+                action: .None,
+                submitted_query: .None,
+                modal_confirmed: false,
+            }
+        }
+        if key == "Enter" {
+            if st.search.ime_composing {
+                return RouteOutcome {
+                    state: TuiRouterState {
+                        tui: st.tui,
+                        chords: ChordState.new(),
+                        modal: .None,
+                        search: SearchInputState {
+                            active: true,
+                            ime_composing: false,
+                            query: st.search.query,
+                        },
+                    },
+                    layer: .SearchInput,
+                    action: .None,
+                    submitted_query: .None,
+                    modal_confirmed: false,
+                }
+            }
+            let submitted = st.search.query.clone()
+            return RouteOutcome {
+                state: TuiRouterState {
+                    tui: st.tui,
+                    chords: ChordState.new(),
+                    modal: .None,
+                    search: SearchInputState {
+                        active: false,
+                        ime_composing: false,
+                        query: st.search.query,
+                    },
+                },
+                layer: .SearchInput,
+                action: .None,
+                submitted_query: .Some(submitted),
+                modal_confirmed: false,
+            }
+        }
+        if key == "Backspace" {
+            return RouteOutcome {
+                state: TuiRouterState {
+                    tui: st.tui,
+                    chords: ChordState.new(),
+                    modal: .None,
+                    search: SearchInputState {
+                        active: true,
+                        ime_composing: st.search.ime_composing,
+                        query: pop_last_utf8_char(st.search.query),
+                    },
+                },
+                layer: .SearchInput,
+                action: .None,
+                submitted_query: .None,
+                modal_confirmed: false,
+            }
+        }
+        if is_printable_input_key(key) {
+            let next_query = st.search.query.clone()
+            if key == "Space" {
+                next_query.push(" ")
+            } else {
+                next_query.push(key)
+            }
+            return RouteOutcome {
+                state: TuiRouterState {
+                    tui: st.tui,
+                    chords: ChordState.new(),
+                    modal: .None,
+                    search: SearchInputState {
+                        active: true,
+                        ime_composing: st.search.ime_composing,
+                        query: next_query,
+                    },
+                },
+                layer: .SearchInput,
+                action: .None,
+                submitted_query: .None,
+                modal_confirmed: false,
+            }
+        }
+        // Any other key inside SearchInput is owned (does not leak to ChordBuffer or ActivePane).
+        return RouteOutcome {
+            state: TuiRouterState {
+                tui: st.tui,
+                chords: ChordState.new(),
+                modal: .None,
+                search: st.search,
+            },
+            layer: .SearchInput,
+            action: .None,
+            submitted_query: .None,
+            modal_confirmed: false,
+        }
+    }
+
+    // Open search with '/' when no chord is pending.
+    if st.chords.pending == .Idle && key == "/" {
+        return RouteOutcome {
+            state: TuiRouterState {
+                tui: TuiState {
+                    pane: .Search,
+                    selected: st.tui.selected,
+                    queue_len: st.tui.queue_len,
+                    paused: st.tui.paused,
+                },
+                chords: ChordState.new(),
+                modal: .None,
+                search: SearchInputState.open(),
+            },
+            layer: .SearchInput,
+            action: .None,
+            submitted_query: .None,
+            modal_confirmed: false,
+        }
+    }
+
+    // 4. ChordBuffer (900 ms).
+    let (next_chords, chord_act) = route_key(st.chords, key, now_ms)
+    if next_chords.pending != .Idle || chord_act.is_some() {
+        return RouteOutcome {
+            state: TuiRouterState {
+                tui: st.tui,
+                chords: next_chords,
+                modal: .None,
+                search: st.search,
+            },
+            layer: .ChordBuffer,
+            action: chord_act,
+            submitted_query: .None,
+            modal_confirmed: false,
+        }
+    }
+
+    // 5. ActivePane.
+    let (next_tui, pane_act) = handle_key(st.tui, key)
+    RouteOutcome {
+        state: TuiRouterState {
+            tui: next_tui,
+            chords: ChordState.new(),
+            modal: .None,
+            search: st.search,
+        },
+        layer: .ActivePane,
+        action: pane_act,
+        submitted_query: .None,
+        modal_confirmed: false,
+    }
+}
+
 pub struct HelpEntry {
     pub keys: str,
     pub label: str,
@@ -746,3 +1121,264 @@ pub fn render_frame_sized(state: TuiState, words: [str], cursor: preet_contract.
     }
     TuiSink.render(frame)
 }
+
+/// Locked TUI artwork cadence bounds: <=4 Hz while playing, 0 Hz while paused.
+pub const ARTWORK_MAX_PLAYING_HZ: u32 = 4
+pub const ARTWORK_PAUSED_HZ: u32 = 0
+pub const ARTWORK_MIN_INTERVAL_MS: u64 = 250
+
+/// Enforces the locked artwork update cadence (0 Hz paused, <=4 Hz playing).
+/// Backwards timestamps never underflow or trigger spurious redraws.
+pub fn should_render_artwork_tick(
+    paused: bool,
+    has_previous: bool,
+    last_render_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if paused {
+        return false
+    }
+    if !has_previous {
+        return true
+    }
+    if now_ms < last_render_ms {
+        return false
+    }
+    now_ms - last_render_ms >= ARTWORK_MIN_INTERVAL_MS
+}
+
+priv fn push_u8_dec(mut out: std.bytes.Bytes, val: u8) {
+    let v = val
+    if v >= 100u8 {
+        out.push_byte(48u8 + (v / 100u8))
+        out.push_byte(48u8 + ((v / 10u8) % 10u8))
+        out.push_byte(48u8 + (v % 10u8))
+    } else if v >= 10u8 {
+        out.push_byte(48u8 + (v / 10u8))
+        out.push_byte(48u8 + (v % 10u8))
+    } else {
+        out.push_byte(48u8 + v)
+    }
+}
+
+priv fn push_sgr_truecolor(mut out: std.bytes.Bytes, fg: preet_contract.Rgb, bg: preet_contract.Rgb) {
+    out.push_byte(27u8)
+    out.push_str("[38;2;")
+    push_u8_dec(mut out, fg.r)
+    out.push_byte(59u8)
+    push_u8_dec(mut out, fg.g)
+    out.push_byte(59u8)
+    push_u8_dec(mut out, fg.b)
+    out.push_str(";48;2;")
+    push_u8_dec(mut out, bg.r)
+    out.push_byte(59u8)
+    push_u8_dec(mut out, bg.g)
+    out.push_byte(59u8)
+    push_u8_dec(mut out, bg.b)
+    out.push_byte(109u8)
+}
+
+priv fn push_sgr_reset(mut out: std.bytes.Bytes) {
+    out.push_byte(27u8)
+    out.push_str("[0m")
+}
+
+/// Renders one terminal row of half-block (`▀`) truecolor artwork from two pixel rows.
+/// Clamps to `min(top_rgb.len(), bot_rgb.len(), max_cols)` without trapping.
+pub fn render_half_block_row(
+    top_rgb: [preet_contract.Rgb],
+    bot_rgb: [preet_contract.Rgb],
+    max_cols: u64,
+) -> str {
+    let cols = top_rgb.len()
+    let cols2 = if bot_rgb.len() < cols { bot_rgb.len() } else { cols }
+    let limit = if max_cols < cols2 { max_cols } else { cols2 }
+    if limit == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(limit * 44 + 8)
+    for i in 0..limit {
+        push_sgr_truecolor(mut out, top_rgb[i], bot_rgb[i])
+        out.push_str("▀")
+    }
+    push_sgr_reset(mut out)
+    out.to_str() catch { std.Malformed { .. } => "[render-error]" }
+}
+
+priv fn pane_label(pane: TuiPane) -> str {
+    match pane {
+        .Search => "Search",
+        .Library => "Library",
+        .Queue => "Queue",
+        .Lyrics => "Lyrics",
+        .NowPlaying => "Now Playing",
+    }
+}
+
+/// Renders a live terminal ANSI frame using semantic palette roles only (zero raw hex).
+pub fn format_ansi_frame(
+    frame: TuiFrame,
+    palette: preet_contract.SchemePalette,
+    width: u64,
+) -> str {
+    if width == 0 {
+        return ""
+    }
+    let bg = resolve_surface(palette, frame.surface)
+    let fg = resolve_ink(palette, frame.ink)
+    let status = if frame.paused { "Paused" } else { "Playing" }
+    let header = fit_text(
+        "Preet | ${pane_label(frame.pane)} | ${status} | ${frame.selected}/${frame.queue_len}",
+        width,
+    )
+    let lyric = fit_text(frame.lyric_line, width)
+
+    let out = std.bytes.Bytes.with_capacity(header.len() + lyric.len() + 96)
+    push_sgr_truecolor(mut out, fg, bg)
+    out.push_str(header)
+    push_sgr_reset(mut out)
+    if !lyric.is_empty() {
+        out.push_byte(10u8)
+        push_sgr_truecolor(mut out, fg, bg)
+        out.push_str(lyric)
+        push_sgr_reset(mut out)
+    }
+    out.to_str() catch { std.Malformed { .. } => "[render-error]" }
+}
+
+/// Terminal viewport geometry bounds enforcing 80x24 narrow and 120x38 standard layouts.
+@derive(Copy, Eq)
+pub struct TuiViewport {
+    pub width: u64,
+    pub height: u64,
+    pub is_narrow: bool,
+    pub sidebar_visible: bool,
+    pub sidebar_width: u64,
+    pub main_width: u64,
+    pub content_rows: u64,
+}
+
+pub fn tui_viewport_layout(width: u64, height: u64) -> TuiViewport {
+    let is_narrow = width < 100
+    let sidebar_visible = !is_narrow && width >= 100
+    let sidebar_width: u64 = if sidebar_visible { 26 } else { 0 }
+    let main_width: u64 = if width > sidebar_width { width - sidebar_width } else { width }
+    let content_rows: u64 = if height > 2 { height - 2 } else { height }
+    TuiViewport {
+        width,
+        height,
+        is_narrow,
+        sidebar_visible,
+        sidebar_width,
+        main_width,
+        content_rows,
+    }
+}
+
+/// Complete live TUI session combining N36 layered router, viewport layout, artwork cadence, and redacted logs.
+pub struct TuiSession {
+    pub router: TuiRouterState,
+    pub viewport: TuiViewport,
+    pub last_artwork_ms: u64,
+    pub has_artwork_rendered: bool,
+    pub log_lines: Vec<str>,
+}
+
+pub fn TuiSession.new(queue_len: u64, width: u64, height: u64) -> TuiSession {
+    TuiSession {
+        router: TuiRouterState.new(queue_len),
+        viewport: tui_viewport_layout(width, height),
+        last_artwork_ms: 0,
+        has_artwork_rendered: false,
+        log_lines: Vec.new(),
+    }
+}
+
+pub fn tui_session_push_log(move sess: TuiSession, raw_line: str) -> TuiSession {
+    let logs = sess.log_lines
+    logs.push(redact_log_line(raw_line))
+    TuiSession {
+        router: sess.router,
+        viewport: sess.viewport,
+        last_artwork_ms: sess.last_artwork_ms,
+        has_artwork_rendered: sess.has_artwork_rendered,
+        log_lines: logs,
+    }
+}
+
+pub fn tui_session_step(move sess: TuiSession, key: str, now_ms: u64) -> (TuiSession, Option<TuiAction>, KeyLayer) {
+    let outcome = route_key_layered(move sess.router, key, now_ms)
+    let next_sess = TuiSession {
+        router: outcome.state,
+        viewport: sess.viewport,
+        last_artwork_ms: sess.last_artwork_ms,
+        has_artwork_rendered: sess.has_artwork_rendered,
+        log_lines: sess.log_lines,
+    }
+    (next_sess, outcome.action, outcome.layer)
+}
+
+pub struct TuiRenderedTick {
+    pub session: TuiSession,
+    pub ansi_output: str,
+    pub artwork_updated: bool,
+}
+
+/// Renders one live TUI loop tick honoring modal overlays (F1/F12), viewport bounds, and <=4Hz/0Hz artwork cadence.
+pub fn tui_session_render_frame(
+    move sess: TuiSession,
+    palette: preet_contract.SchemePalette,
+    words: [str],
+    cursor: preet_contract.LyricCursor,
+    now_ms: u64,
+) -> TuiRenderedTick {
+    let w = sess.viewport.width
+    let h = sess.viewport.height
+    if sess.router.modal == .Help {
+        return TuiRenderedTick {
+            session: sess,
+            ansi_output: render_help(w, h),
+            artwork_updated: false,
+        }
+    }
+    if sess.router.modal == .Logs {
+        let rendered_logs = render_log_view(sess.log_lines.view_of(), w, h)
+        return TuiRenderedTick {
+            session: sess,
+            ansi_output: rendered_logs,
+            artwork_updated: false,
+        }
+    }
+    let art_due = should_render_artwork_tick(
+        sess.router.tui.paused,
+        sess.has_artwork_rendered,
+        sess.last_artwork_ms,
+        now_ms,
+    )
+    let next_art_ms = if art_due { now_ms } else { sess.last_artwork_ms }
+    let next_has_art = sess.has_artwork_rendered || art_due
+    let frame = TuiFrame {
+        pane: sess.router.tui.pane,
+        surface: pane_surface(sess.router.tui.pane, true),
+        ink: .Active,
+        selected: clamp_selection(sess.router.tui.selected, sess.router.tui.queue_len),
+        queue_len: sess.router.tui.queue_len,
+        paused: sess.router.tui.paused,
+        lyric_line: render_lyric_line_words(words, cursor.active_word),
+    }
+    let ansi = format_ansi_frame(frame, palette, sess.viewport.main_width)
+    let next_sess = TuiSession {
+        router: sess.router,
+        viewport: sess.viewport,
+        last_artwork_ms: next_art_ms,
+        has_artwork_rendered: next_has_art,
+        log_lines: sess.log_lines,
+    }
+    TuiRenderedTick {
+        session: next_sess,
+        ansi_output: ansi,
+        artwork_updated: art_due,
+    }
+}
+
+

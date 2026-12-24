@@ -5,4 +5,5 @@ Package {
         Dep { name: "preet_contract", source: .Path { path: "../../contract" } }
     ]
     caps: []
+    test_caps: [.Fs, .Env]
 }

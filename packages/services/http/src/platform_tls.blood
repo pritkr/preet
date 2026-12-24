@@ -1,0 +1,184 @@
+namespace preet_http;
+
+// Live Blood PlatformTls adapter backed by `packages/services/http/curl_tls_shim.c`.
+// Enforces HTTPS-only, header injection checks, fail-closed redirect validation,
+// error-URL sanitization, and strict TLS verification.
+
+pub const CURL_HTTP_OK: i32 = 0
+pub const CURL_HTTP_ERR_INVALID_ARG: i32 = 1
+pub const CURL_HTTP_ERR_SCHEME_DOWNGRADE: i32 = 2
+pub const CURL_HTTP_ERR_NON_HTTPS: i32 = 3
+pub const CURL_HTTP_ERR_REDIRECT_LIMIT: i32 = 4
+pub const CURL_HTTP_ERR_TLS_REJECTED: i32 = 5
+pub const CURL_HTTP_ERR_UNAVAILABLE: i32 = 6
+pub const CURL_HTTP_ERR_HEADER_INJECTION: i32 = 7
+pub const CURL_HTTP_ERR_BODY_TOO_LARGE: i32 = 8
+
+pub const PLATFORM_TLS_MAX_BODY_BYTES: u64 = 1_048_576
+pub const PLATFORM_TLS_MAX_REDIRECTS: u32 = 5
+
+pub extern service CurlTlsC {
+    fn preet_http_same_origin(url_a: std.ffi.CStr, url_b: std.ffi.CStr) -> bool = "preet_http_same_origin";
+    fn preet_http_validate_redirect(
+        from_url: std.ffi.CStr,
+        to_url: std.ffi.CStr,
+        hop: u32,
+        max_hops: u32,
+        mut strip_credentials: bool,
+    ) -> i32 = "preet_http_validate_redirect";
+    fn preet_http_header_safe(name: std.ffi.CStr, value: std.ffi.CStr) -> bool = "preet_http_header_safe";
+    fn preet_http_is_credential_header(name: std.ffi.CStr) -> bool = "preet_http_is_credential_header";
+    fn preet_http_sanitize_error_url(url: std.ffi.CStr, mut out: [u8]) -> i32 = "preet_http_sanitize_error_url";
+    fn preet_http_execute_simple(
+        method: std.ffi.CStr,
+        url: std.ffi.CStr,
+        max_redirects: u32,
+        timeout_ms: u32,
+        mut out_status_code: i64,
+        mut out_body: [u8],
+        mut out_body_len: u64,
+    ) -> i32 = "preet_http_execute_simple";
+}
+
+priv fn http_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { preet_contract.NetErr } {
+    try {
+        std.ffi.CStr.from_str(s)?
+    } catch {
+        std.Malformed { .. } => fail preet_contract.NetErr {
+            kind: .TlsRejected,
+            status: 0,
+            message: "http input contains embedded nul",
+        },
+    }
+}
+
+priv fn method_str(m: HttpMethod) -> str {
+    match m {
+        .Get => "GET",
+        .Post => "POST",
+        .Head => "HEAD",
+        .Put => "PUT",
+        .Delete => "DELETE",
+    }
+}
+
+pub fn curl_status_to_net_err(rc: i32) -> preet_contract.NetErr {
+    match rc {
+        2 => preet_contract.NetErr {
+            kind: .TlsRejected,
+            status: 0,
+            message: "https to http scheme downgrade rejected",
+        },
+        3 => preet_contract.NetErr {
+            kind: .TlsRejected,
+            status: 0,
+            message: "non-https scheme rejected by PlatformTls",
+        },
+        4 => preet_contract.NetErr {
+            kind: .HttpStatus,
+            status: 0,
+            message: "redirect limit exceeded",
+        },
+        5 => preet_contract.NetErr {
+            kind: .TlsRejected,
+            status: 0,
+            message: "TLS certificate or handshake rejected by PlatformTls",
+        },
+        6 => preet_contract.NetErr {
+            kind: .ConnectFailed,
+            status: 0,
+            message: "PlatformTls transport unavailable (fail-closed)",
+        },
+        7 => preet_contract.NetErr {
+            kind: .TlsRejected,
+            status: 0,
+            message: "unsafe HTTP header rejected (injection guard)",
+        },
+        8 => preet_contract.NetErr {
+            kind: .HttpStatus,
+            status: 0,
+            message: "response body exceeded PlatformTls buffer cap",
+        },
+        _ => preet_contract.NetErr {
+            kind: .TlsRejected,
+            status: 0,
+            message: "invalid PlatformTls request argument",
+        },
+    }
+}
+
+/// Validates a redirect hop via `curl_tls_shim.c` and returns whether credentials must be stripped.
+pub fn platform_validate_redirect(
+    from_url: str,
+    to_url: str,
+    hop: u32,
+    max_hops: u32,
+) -> bool needs { CurlTlsC, std.mem.Arena } fails { preet_contract.NetErr } {
+    let c_from = http_cstr(from_url)?
+    let c_to = http_cstr(to_url)?
+    let strip = true
+    let rc = CurlTlsC.preet_http_validate_redirect(c_from, c_to, hop, max_hops, mut strip)
+    if rc != CURL_HTTP_OK {
+        fail curl_status_to_net_err(rc)
+    }
+    strip
+}
+
+/// Checks whether two URLs share the exact same origin via `curl_tls_shim.c`.
+pub fn platform_same_origin(url_a: str, url_b: str) -> bool needs { CurlTlsC, std.mem.Arena } {
+    let ca = try { std.ffi.CStr.from_str(url_a)? } catch { std.Malformed { .. } => return false }
+    let cb = try { std.ffi.CStr.from_str(url_b)? } catch { std.Malformed { .. } => return false }
+    CurlTlsC.preet_http_same_origin(ca, cb)
+}
+
+/// Validates an HTTP header pair against CRLF/control-char injection via `curl_tls_shim.c`.
+pub fn platform_header_safe(name: str, value: str) -> bool needs { CurlTlsC, std.mem.Arena } {
+    let cn = try { std.ffi.CStr.from_str(name)? } catch { std.Malformed { .. } => return false }
+    let cv = try { std.ffi.CStr.from_str(value)? } catch { std.Malformed { .. } => return false }
+    CurlTlsC.preet_http_header_safe(cn, cv)
+}
+
+/// Live PlatformTls Http layer backed by `curl_tls_shim.c`.
+/// Validates every header and URL in C11 before executing with fail-closed TLS verification.
+pub layer Http.PlatformTls: Http needs { CurlTlsC, std.mem.Arena } {
+    fn send(req: HttpRequest, _policy: TlsPolicy) -> HttpResponse fails { preet_contract.NetErr } {
+        for h in req.headers {
+            if !platform_header_safe(h.name, h.value) {
+                fail curl_status_to_net_err(CURL_HTTP_ERR_HEADER_INJECTION)
+            }
+        }
+        let c_method = http_cstr(method_str(req.method))?
+        let c_url = http_cstr(req.url)?
+        let body_buf: Vec<u8> = Vec.with_capacity(65536)
+        for _ in 0..65536 {
+            body_buf.push(0u8)
+        }
+        let status_code: i64 = 0
+        let body_len: u64 = 0
+        let rc = CurlTlsC.preet_http_execute_simple(
+            c_method,
+            c_url,
+            PLATFORM_TLS_MAX_REDIRECTS,
+            req.timeout_ms,
+            mut status_code,
+            mut body_buf.items.slice_mut(0, 65536),
+            mut body_len,
+        )
+        if rc != CURL_HTTP_OK {
+            fail curl_status_to_net_err(rc)
+        }
+        let out_body: Vec<u8> = Vec.with_capacity(body_len)
+        for i in 0..body_len {
+            out_body.push(body_buf[i])
+        }
+        HttpResponse {
+            status: status_code.to_u16(),
+            headers: [],
+            body: out_body,
+            final_url: redact_secrets(req.url),
+            backend_used: preet_contract.TlsBackend.PlatformTls,
+            tls_version_major: 1,
+            tls_version_minor: 3,
+        }
+    }
+}

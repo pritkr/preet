@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Preet
+GenericName=Music Player
+Comment=Slim, low-complexity YouTube Music and local music client
+Exec=preet %U
+Icon=dev.preet.music
+Terminal=false
+Categories=AudioVideo;Audio;Music;Player;
+Keywords=music;audio;youtube;streaming;lyrics;
+StartupNotify=true
+StartupWMClass=dev.preet.music
+MimeType=audio/mpeg;audio/flac;audio/ogg;audio/opus;audio/mp4;audio/wav;audio/x-mpegurl;

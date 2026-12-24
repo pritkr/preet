@@ -41,6 +41,11 @@ pub const CMD_CODE_THEME_PALETTE: u64 = 16
 pub const CMD_CODE_SHOW_SOURCE: u64 = 17
 pub const CMD_CODE_REPLAY: u64 = 18
 pub const CMD_CODE_PROBE: u64 = 19
+pub const CMD_CODE_IMPORT_PREVIEW: u64 = 20
+pub const CMD_CODE_IMPORT_APPLY: u64 = 21
+pub const CMD_CODE_UPDATE_STATUS: u64 = 22
+pub const CMD_CODE_UPDATE_CHANNEL: u64 = 23
+pub const CMD_CODE_UPDATE_POLICY: u64 = 24
 
 pub struct CliOutcome {
     pub exit_code: u8,
@@ -84,6 +89,23 @@ pub fn encode_cli_command_payload(cmd: preet_cli.CliCommand) -> Vec<u8> {
             preet_daemon.push_str_field(mut w, TAG_CMD_ARG_STR, input)
         },
         preet_cli.CliCommand.Probe => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_PROBE),
+        preet_cli.CliCommand.ImportPreview { payload } => {
+            preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_IMPORT_PREVIEW)
+            preet_daemon.push_str_field(mut w, TAG_CMD_ARG_STR, payload)
+        },
+        preet_cli.CliCommand.ImportApply { plan_id, plan_hash, payload } => {
+            preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_IMPORT_APPLY)
+            preet_daemon.push_str_field(mut w, TAG_CMD_ARG_STR, "${plan_id}\n${plan_hash}\n${payload}")
+        },
+        preet_cli.CliCommand.UpdateStatus => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_UPDATE_STATUS),
+        preet_cli.CliCommand.UpdateChannel { channel } => {
+            preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_UPDATE_CHANNEL)
+            preet_daemon.push_str_field(mut w, TAG_CMD_ARG_STR, channel)
+        },
+        preet_cli.CliCommand.UpdatePolicy { policy } => {
+            preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_UPDATE_POLICY)
+            preet_daemon.push_str_field(mut w, TAG_CMD_ARG_STR, policy)
+        },
         preet_cli.CliCommand.Version => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_VERSION),
         preet_cli.CliCommand.Help => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_HELP),
     }
@@ -206,28 +228,14 @@ pub fn loopback_transport_config() -> preet_daemon.TransportConfig {
     preet_daemon.unix_transport_config(DEFAULT_LOOPBACK_DIR)
 }
 
-// Rejects any raw output containing obvious credential/token markers.
+// Rejects any raw output containing obvious credential/token markers (case-insensitive).
 // Never echoes secrets back on stdout or stderr.
 pub fn contains_secret_marker(text: str) -> bool {
-    text.contains("SAPISID")
-        || text.contains("APISID")
-        || text.contains("HSID")
-        || text.contains("SSID")
-        || text.contains("LOGIN_INFO")
-        || text.contains("po_token")
-        || text.contains("signature=")
-        || text.contains("Authorization:")
-        || text.contains("Cookie:")
+    preet_cli.contains_secret_marker(text)
 }
 
 pub fn format_parse_error(err: preet_contract.ParseErr) -> str {
-    if contains_secret_marker(err.message) || contains_secret_marker(err.field) {
-        return "error: invalid argument [redacted]"
-    }
-    if err.field == "command" && err.message.contains("=") {
-        return "error: unknown command [redacted]"
-    }
-    "error [${err.field}]: ${err.message}"
+    preet_cli.format_parse_error(err)
 }
 
 pub fn sanitize_output(text: str) -> str {
@@ -309,39 +317,71 @@ pub layer DaemonClient.Loopback: preet_cli.DaemonClient {
             preet_cli.CliCommand.ShowSource => "source: none",
             preet_cli.CliCommand.Replay { input } => "replay: ok: replay ${input.len()} bytes",
             preet_cli.CliCommand.Probe => "probe: ok",
+            preet_cli.CliCommand.ImportPreview { payload } => preet_cli.format_import_preview(payload)?,
+            preet_cli.CliCommand.ImportApply { plan_id, plan_hash, payload } => preet_cli.format_import_apply(plan_id, plan_hash, payload, [])?,
+            preet_cli.CliCommand.UpdateStatus => "update: channel=stable policy=auto phase=idle",
+            preet_cli.CliCommand.UpdateChannel { channel } => "ok: update channel ${channel}",
+            preet_cli.CliCommand.UpdatePolicy { policy } => "ok: update policy ${policy}",
             preet_cli.CliCommand.Version => "preet ${preet_cli.CLI_VERSION}",
             preet_cli.CliCommand.Help => preet_cli.format_help(),
         }
     }
 }
 
+// Strips any top-level `--json` flag from argv and returns (json_mode, remaining_args).
+pub fn extract_json_flag(args: [str]) -> (bool, Vec<str>) {
+    let json_mode = false
+    let filtered: Vec<str> = Vec.new()
+    for i in 0..args.len() {
+        if args[i] == "--json" {
+            json_mode = true
+        } else {
+            filtered.push(args[i].clone())
+        }
+    }
+    (json_mode, filtered)
+}
+
+priv fn format_outcome(json_mode: bool, exit_code: u8, ok_msg: str, err_msg: str) -> CliOutcome {
+    if json_mode {
+        let ok = exit_code == EXIT_OK
+        let payload_msg = if ok { ok_msg } else { err_msg }
+        CliOutcome {
+            exit_code,
+            stdout: preet_cli.format_json_response(ok, exit_code, payload_msg),
+            stderr: "",
+        }
+    } else if exit_code == EXIT_OK {
+        CliOutcome {
+            exit_code,
+            stdout: sanitize_output(ok_msg),
+            stderr: "",
+        }
+    } else {
+        CliOutcome {
+            exit_code,
+            stdout: "",
+            stderr: err_msg.clone(),
+        }
+    }
+}
+
 pub fn run_cli_args(args: [str]) -> CliOutcome needs { preet_cli.DaemonClient } {
+    let (json_mode, clean_args) = extract_json_flag(args)
     let cmd = try {
-        preet_cli.parse_args(args)?
+        preet_cli.parse_args(clean_args.view_of())?
     } catch {
         err => {
-            return CliOutcome {
-                exit_code: EXIT_USAGE,
-                stdout: "",
-                stderr: format_parse_error(err),
-            }
+            return format_outcome(json_mode, EXIT_USAGE, "", format_parse_error(err))
         },
     }
     try {
         let output = preet_cli.dispatch(cmd)?
-        CliOutcome {
-            exit_code: EXIT_OK,
-            stdout: sanitize_output(output),
-            stderr: "",
-        }
+        format_outcome(json_mode, EXIT_OK, sanitize_output(output), "")
     } catch {
         err => {
             let code = preet_cli.exit_code_for_error(err)
-            CliOutcome {
-                exit_code: code,
-                stdout: "",
-                stderr: format_parse_error(err),
-            }
+            format_outcome(json_mode, code, "", format_parse_error(err))
         },
     }
 }
@@ -350,31 +390,22 @@ pub fn run_cli_args(args: [str]) -> CliOutcome needs { preet_cli.DaemonClient } 
 pub fn run_cli_args_live(args: [str], sock_path: str) -> CliOutcome
     needs { preet_daemon_uds_ffi.UdsC, std.mem.Arena }
 {
+    let (json_mode, clean_args) = extract_json_flag(args)
     let cmd = try {
-        preet_cli.parse_args(args)?
+        preet_cli.parse_args(clean_args.view_of())?
     } catch {
         err => {
-            return CliOutcome {
-                exit_code: EXIT_USAGE,
-                stdout: "",
-                stderr: format_parse_error(err),
-            }
+            return format_outcome(json_mode, EXIT_USAGE, "", format_parse_error(err))
         },
     }
     try {
         let payload = encode_cli_command_payload(cmd)
         let resp = uds_exchange(sock_path, payload.view_of())?
         let output = decode_uds_response(resp.view_of())?
-        CliOutcome {
-            exit_code: EXIT_OK,
-            stdout: sanitize_output(output),
-            stderr: "",
-        }
+        format_outcome(json_mode, EXIT_OK, sanitize_output(output), "")
     } catch {
-        preet_contract.IpcErr { message, .. } => CliOutcome {
-            exit_code: EXIT_IPC_ERROR,
-            stdout: "",
-            stderr: "error [ipc]: ${sanitize_output(message)}",
+        preet_contract.IpcErr { message, .. } => {
+            format_outcome(json_mode, EXIT_IPC_ERROR, "", "error [ipc]: ${sanitize_output(message)}")
         },
     }
 }

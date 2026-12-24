@@ -750,3 +750,106 @@ test "offline N32 resume requires exact validator and range match" {
         complete_range,
     ) is .RestartFromZero)
 }
+
+test "N33 immutable import plan verifies hash and dedupes on (source_kind, external_id)" {
+    let opml = """
+    <opml version="2.0">
+      <body>
+        <outline text="Raga" title="Raga" xmlUrl="https://www.youtube.com/feeds/videos.xml?channel_id=UC_raga" />
+        <outline text="Raga alias" xmlUrl="https://www.youtube.com/channel/UC_raga" />
+        <outline text="गीत" title="गीत" xmlUrl="https://www.youtube.com/channel/UC_geet" />
+      </body>
+    </opml>
+    """
+    let plan1 = build_import_plan(opml, .Opml) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    let plan2 = build_import_plan(opml, .Opml) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(plan1.import_plan_id == plan2.import_plan_id)
+    assert(plan1.plan_hash == plan2.plan_hash)
+    assert(plan1.plan_hash.len() == 32)
+    assert(plan1.entries.len() == 2)
+    assert(plan1.duplicate_count == 1)
+
+    // Existing key for UC_raga under opml skips UC_raga while keeping UC_geet.
+    let existing: [str] = [canonical_import_key(.Opml, "https://www.youtube.com/channel/UC_raga")]
+    let committed = commit_import_plan(
+        plan1.clone(),
+        plan1.import_plan_id,
+        plan1.plan_hash,
+        existing,
+    ) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(committed.import_plan_id == plan1.import_plan_id)
+    assert(committed.skipped_existing == 1)
+    assert(committed.inserted.len() == 1)
+    assert(committed.inserted[0].title == "गीत")
+
+    // Different source_kind (NewPipe vs Opml) has distinct (source_kind, external_id) key.
+    let np_json = "{\"subscriptions\":[{\"url\":\"https://www.youtube.com/channel/UC_raga\",\"name\":\"Raga NP\"}]}"
+    let np_plan = build_import_plan(np_json, .NewPipe) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    let np_commit = commit_import_plan(
+        np_plan.clone(),
+        np_plan.import_plan_id,
+        np_plan.plan_hash,
+        existing,
+    ) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(np_commit.inserted.len() == 1)
+    assert(np_commit.skipped_existing == 0)
+
+    // Mismatched plan_id or plan_hash fails closed.
+    let bad_id = try {
+        let _ = commit_import_plan(plan1.clone(), "plan-wrong", plan1.plan_hash, [])?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "import_plan_id",
+    }
+    assert(bad_id)
+
+    let bad_hash = try {
+        let _ = commit_import_plan(plan1.clone(), plan1.import_plan_id, "0000", [])?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "plan_hash",
+    }
+    assert(bad_hash)
+
+    // Post-preview mutation of entries is detected and rejected by recomputed plan_hash.
+    let tampered = ImportPlan {
+        import_plan_id: plan1.import_plan_id.clone(),
+        plan_hash: plan1.plan_hash.clone(),
+        format: plan1.format,
+        entries: [ImportEntry { title: "Tampered", feed_url: "https://example.com/evil" }],
+        duplicate_count: 0,
+    }
+    let tampered_rejected = try {
+        let _ = commit_import_plan(tampered, plan1.import_plan_id, plan1.plan_hash, [])?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "plan_hash",
+    }
+    assert(tampered_rejected)
+}
+

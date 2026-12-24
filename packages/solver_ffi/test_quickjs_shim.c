@@ -1,5 +1,9 @@
 #include "quickjs_shim.h"
 
+#if defined(PREET_USE_QUICKJS) && !defined(PREET_HAS_QUICKJS)
+#define PREET_HAS_QUICKJS 1
+#endif
+
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -405,6 +409,68 @@ static void test_quickjs_oversized_bundle_len(void) {
 
     preet_qjs_destroy(vm);
 }
+
+static void test_quickjs_real_n_and_sig_fixtures_and_budgets(void) {
+    preet_qjs_config cfg = preet_qjs_config_default();
+    preet_qjs_vm *vm = NULL;
+    assert(preet_qjs_create(&cfg, &vm) == PREET_QJS_OK);
+
+    /* Phase 1: Cold preprocess budget (128 MiB desktop / 96 MiB Android, 3000 ms). */
+    assert(preet_qjs_set_phase(vm, 1) == PREET_QJS_OK);
+    assert(preet_qjs_get_heap_limit(vm) == PREET_QJS_HEAP_PREPROCESS_BYTES);
+    assert(preet_qjs_get_watchdog_ms(vm) == PREET_QJS_PREPROCESS_WATCHDOG_MS);
+
+    /* Phase 2: Steady solve budget (32 MiB, 250 ms). */
+    assert(preet_qjs_set_phase(vm, 0) == PREET_QJS_OK);
+    assert(preet_qjs_get_heap_limit(vm) == PREET_QJS_STEADY_HEAP_BYTES);
+    assert(preet_qjs_get_watchdog_ms(vm) == PREET_QJS_STEADY_WATCHDOG_MS);
+
+    /* Real JS n-transform + sig-cipher fixture executed in QuickJS-NG. */
+    const char *bundle =
+        "function solveN(s) { return s.split('').reverse().join('') + '_n2'; }\n"
+        "function solveSig(s) { var a = s.split(''); var t = a[0]; a[0] = a[a.length-1]; a[a.length-1] = t; return a.slice(1).join(''); }\n"
+        "function jsc(reqStr) {\n"
+        "  var r = JSON.parse(reqStr);\n"
+        "  var out = { n: solveN(r.n), sig: solveSig(r.sig) };\n"
+        "  return JSON.stringify(out);\n"
+        "}\n";
+    const char *req = "{\"n\":\"abc123\",\"sig\":\"XsigBodyY\"}";
+    char out[256];
+    size_t out_len = 0;
+
+    preet_qjs_status st = preet_qjs_eval_jsc(
+        vm, bundle, strlen(bundle), req, strlen(req), out, sizeof(out), &out_len, 10000u
+    );
+    assert(st == PREET_QJS_OK);
+    assert(out_len > 0);
+    assert(strcmp(out, "{\"n\":\"321cba_n2\",\"sig\":\"sigBodyX\"}") == 0);
+    assert(preet_qjs_is_active(vm) == 1);
+
+    /* 20 s idle teardown destroys runtime cleanly. */
+    assert(preet_qjs_idle_tick(vm, 29999u) == 0);
+    assert(preet_qjs_is_active(vm) == 1);
+    assert(preet_qjs_idle_tick(vm, 30000u) == 1);
+    assert(preet_qjs_is_active(vm) == 0);
+
+    /* Infinite loop must be aborted by 250 ms watchdog and tear down runtime. */
+    const char *loop_bundle = "function jsc(x) { while (true) {} return x; }";
+    st = preet_qjs_eval_jsc(
+        vm, loop_bundle, strlen(loop_bundle), req, strlen(req), out, sizeof(out), &out_len, 40000u
+    );
+    assert(st == PREET_QJS_ERR_TIMED_OUT);
+    assert(preet_qjs_is_active(vm) == 0);
+
+    /* OOM allocation (>32 MiB steady heap) must fail closed with HEAP_EXCEEDED and tear down. */
+    const char *oom_bundle = "function jsc(x) { var b = new Uint8Array(64 * 1024 * 1024); return '' + b.length; }";
+    st = preet_qjs_eval_jsc(
+        vm, oom_bundle, strlen(oom_bundle), req, strlen(req), out, sizeof(out), &out_len, 50000u
+    );
+    assert(st == PREET_QJS_ERR_HEAP_EXCEEDED);
+    assert(preet_qjs_is_active(vm) == 0);
+
+    preet_qjs_destroy(vm);
+    puts("  [PASS] QuickJS-NG real n+sig fixtures, 2-phase budgets, 250ms watchdog, 32MiB OOM, 20s idle teardown");
+}
 #endif
 
 int main(void) {
@@ -419,6 +485,7 @@ int main(void) {
     test_stub_vectors_and_oversized_inputs();
 #else
     test_quickjs_oversized_bundle_len();
+    test_quickjs_real_n_and_sig_fixtures_and_budgets();
 #endif
     puts("PASS: test_quickjs_shim");
     return 0;

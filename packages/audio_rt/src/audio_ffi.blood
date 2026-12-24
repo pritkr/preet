@@ -9,6 +9,7 @@ pub extern service AudioMailbox {
     fn set_boost(boost: f32) = "preet_audio_mailbox_set_boost";
     fn set_muted_clamp(muted: bool) = "preet_audio_mailbox_set_muted_clamp";
     fn underruns() -> u64 = "preet_audio_mailbox_underruns";
+    fn last_gr_db() -> f32 = "preet_audio_mailbox_last_gr_db";
     fn apply_device_switch(
         requested_boost: f32,
         device_supports_boost: bool,
@@ -32,6 +33,11 @@ pub fn mailbox_underruns() -> u64 needs { AudioMailbox } {
     AudioMailbox.underruns()
 }
 
+/// Returns the most recent limiter gain-reduction telemetry in dB (<= 0.0).
+pub fn mailbox_last_gr_db() -> f32 needs { AudioMailbox } {
+    AudioMailbox.last_gr_db()
+}
+
 /// Device boost capability and user opt-in policy for clamp-before-unmute switching.
 @derive(Copy, Eq)
 pub struct DeviceBoostPolicy {
@@ -50,6 +56,30 @@ pub fn apply_device_switch(requested_boost: f32, policy: DeviceBoostPolicy) -> f
         policy.opted_in,
         policy.device_max_boost,
     )
+}
+
+/// Resolves output-device switch gain through `preet_audio_policy.resolve_gain_on_device_switch`
+/// and applies clamp-before-unmute directly to the lock-free `AudioMailbox`.
+pub fn apply_policy_device_switch(
+    request: preet_audio_policy.DeviceSwitchRequest,
+) -> (preet_audio_policy.DeviceSwitchDecision, f32) needs { AudioMailbox } {
+    let decision = preet_audio_policy.resolve_gain_on_device_switch(request)
+    let opted_in = match request.pref {
+        .Some(p) => p.boost_opted_in,
+        .None => false,
+    }
+    let max_boost = match request.pref {
+        .Some(p) => preet_audio_policy.volume_pct_to_linear(p.max_gain_pct.to_u16()),
+        .None => UNITY_BOOST,
+    }
+    let requested_linear = preet_audio_policy.volume_pct_to_linear(decision.effective_gain_pct.to_u16())
+    let applied = AudioMailbox.apply_device_switch(
+        requested_linear,
+        request.supports_pcm_boost,
+        opted_in,
+        max_boost,
+    )
+    (decision, applied)
 }
 
 /// Abstract audio boost sink so callers and tests can swap live FFI with a fake layer.

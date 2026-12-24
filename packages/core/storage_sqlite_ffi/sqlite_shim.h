@@ -45,6 +45,9 @@ PreetDbStatus preet_db_get_theme_override(
     size_t *out_len
 );
 
+PreetDbStatus preet_db_wal_checkpoint_truncate(PreetDb *db);
+PreetDbStatus preet_db_backup_to(PreetDb *db, const char *dest_path);
+
 #ifdef __cplusplus
 }
 #endif

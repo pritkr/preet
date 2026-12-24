@@ -128,6 +128,18 @@ bool preet_audio_mailbox_read_levels(PreetAudioLevels *out) {
 }
 
 /*
+ * Lock-free reader for the most recent limiter gain-reduction value in dB (<= 0.0f).
+ * Returns 0.0f before the first RT callback completes.
+ */
+float preet_audio_mailbox_last_gr_db(void) {
+    const uint32_t idx = atomic_load_explicit(&g_mailbox.active_slot, memory_order_acquire) & 1u;
+    if (!g_mailbox.slots[idx].valid) {
+        return 0.0f;
+    }
+    return g_mailbox.slots[idx].limiter_gr_db;
+}
+
+/*
  * Desktop RT callback entrypoint: strictly 0 alloc, 0 lock, 0 log, 0 IPC.
  */
 void preet_audio_rt_callback(
@@ -209,3 +221,46 @@ void preet_audio_rt_callback_from_ring(
 
     preet_audio_rt_callback(lim, out_lr, frames);
 }
+
+#ifdef PREET_USE_MINIAUDIO
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#include "miniaudio.h"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+typedef struct PreetMaStreamCtx {
+    PreetBoostLimiter *limiter;
+    PreetSpscRing *ring;
+} PreetMaStreamCtx;
+
+/*
+ * miniaudio data_callback entrypoint: strictly 0 alloc, 0 lock, 0 log, 0 IPC.
+ */
+void preet_audio_ma_rt_callback(
+    ma_device *device,
+    void *output,
+    const void *input,
+    ma_uint32 frame_count
+) {
+    (void)input;
+    if (!device || !output || frame_count == 0u) {
+        return;
+    }
+    PreetMaStreamCtx *ctx = (PreetMaStreamCtx *)device->pUserData;
+    if (!ctx || !ctx->limiter || !ctx->ring) {
+        memset(output, 0, (size_t)frame_count * 2u * sizeof(float));
+        return;
+    }
+    preet_audio_rt_callback_from_ring(
+        ctx->limiter,
+        ctx->ring,
+        (float *)output,
+        (size_t)frame_count
+    );
+}
+#endif

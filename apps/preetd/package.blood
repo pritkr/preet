@@ -15,6 +15,11 @@ Package {
         Dep { name: "preet_cli", source: .Path { path: "../../clients/cli" } }
         Dep { name: "preet_daemon_uds_ffi", source: .Path { path: "../../packages/daemon_uds_ffi" }, allow_ffi: true }
         Dep { name: "preet_storage_sqlite_ffi", source: .Path { path: "../../packages/core/storage_sqlite_ffi" }, allow_ffi: true }
+        Dep { name: "preet_updater", source: .Path { path: "../../packages/services/updater" }, allow_ffi: true }
+        Dep { name: "preet_http", source: .Path { path: "../../packages/services/http" }, caps: [.Net, .Fs], allow_ffi: true }
+        Dep { name: "preet_services", source: .Path { path: "../../packages/services" }, allow_ffi: true }
+        Dep { name: "preet_audio_rt", source: .Path { path: "../../packages/audio_rt" }, allow_ffi: true }
     ]
-    caps: [.Env, .Stdio]
+    caps: [.Env, .Stdio, .Net, .Fs]
+    test_caps: [.Fs]
 }

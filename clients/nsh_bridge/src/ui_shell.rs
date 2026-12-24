@@ -11,8 +11,10 @@
 
 /// Maximum software gain volume percentage supported by the audio engine.
 pub const MAX_VOLUME_PCT: u16 = 200;
-/// Unity gain detent percentage (100%).
+/// Unity gain detent / reference mark percentage (100%).
 pub const VOLUME_UNITY_DETENT_PCT: u16 = 100;
+/// Explicit 100% reference mark constant on the 0–200% boost slider.
+pub const VOLUME_REFERENCE_MARK_PCT: u16 = VOLUME_UNITY_DETENT_PCT;
 /// Snap tolerance around the 100% unity gain detent.
 pub const VOLUME_DETENT_SNAP_TOLERANCE_PCT: u16 = 3;
 /// Solid 100%-opacity ink alpha invariant for lyrics.
@@ -167,6 +169,11 @@ impl ShellState {
     /// Update volume percentage with a magnetic detent snap around 100%.
     pub fn set_volume_pct_with_detent(&mut self, volume_pct: u16) {
         self.volume_pct = snap_volume_detent(volume_pct);
+    }
+
+    /// Keyboard reset back to the 100% unity reference mark.
+    pub fn reset_volume_to_unity(&mut self) {
+        self.volume_pct = VOLUME_REFERENCE_MARK_PCT;
     }
 
     /// Navigate to a primary shell route.
@@ -775,6 +782,96 @@ pub const fn lyric_position_immediately(reduced_motion: bool) -> bool {
     reduced_motion
 }
 
+/// Locked <=50 ms p95 anchor sync budget for full-lyrics rendering.
+pub const LYRIC_ANCHOR_SYNC_P95_BUDGET_MS: u32 = 50;
+
+/// Desktop viewport dimensions (dp).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopViewport {
+    pub width_dp: u32,
+    pub height_dp: u32,
+}
+
+/// Resolved desktop shell geometry for 1440×900, 1024×700, and 800×600 viewports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopLayout {
+    pub viewport: DesktopViewport,
+    pub sidebar_width_dp: u32,
+    pub sidebar_expanded: bool,
+    pub content_width_dp: u32,
+    pub grid_columns: usize,
+    pub dock_width_dp: u32,
+    pub now_playing_artwork_pct: u8,
+    pub now_playing_lyrics_pct: u8,
+    pub has_overflow: bool,
+}
+
+/// Compute overflow-free desktop geometry for the given viewport width and height.
+pub fn compute_desktop_layout(width_dp: u32, height_dp: u32) -> DesktopLayout {
+    let sidebar_expanded = width_dp >= 1200;
+    let sidebar_width_dp = if sidebar_expanded {
+        SIDEBAR_EXPANDED_DP as u32
+    } else {
+        SIDEBAR_RAIL_DP as u32
+    };
+    let content_width_dp = width_dp.saturating_sub(sidebar_width_dp);
+    let inset = (GRID_DESKTOP_INSET_DP as u32) * 2;
+    let usable = content_width_dp.saturating_sub(inset);
+    let gutter = GRID_DESKTOP_GUTTER_DP as u32;
+    let tile = GRID_TILE_MIN_DP as u32;
+    let raw_cols = ((usable + gutter) / (tile + gutter)) as usize;
+    let grid_columns = raw_cols.clamp(1, 6);
+    let dock_width_dp = width_dp.saturating_sub(32).min(1120);
+    DesktopLayout {
+        viewport: DesktopViewport {
+            width_dp,
+            height_dp,
+        },
+        sidebar_width_dp,
+        sidebar_expanded,
+        content_width_dp,
+        grid_columns,
+        dock_width_dp,
+        now_playing_artwork_pct: NOW_PLAYING_ARTWORK_SPLIT_PCT,
+        now_playing_lyrics_pct: NOW_PLAYING_LYRICS_SPLIT_PCT,
+        has_overflow: sidebar_width_dp + content_width_dp > width_dp || dock_width_dp > width_dp,
+    }
+}
+
+/// Full-screen Lyrics view model enforcing solid 100%-opacity InkRamp and <=50ms p95 sync budget.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FullLyricsViewModel {
+    pub lines: Vec<LyricWordLine>,
+    pub active_line_index: usize,
+    pub viewport_anchor_ratio: f32,
+    pub manual_scroll_suspend_ms: u32,
+    pub show_resume_sync: bool,
+    pub anchor_sync_error_ms: u32,
+}
+
+impl FullLyricsViewModel {
+    pub fn new(lines: Vec<LyricWordLine>, active_line_index: usize, anchor_sync_error_ms: u32) -> Self {
+        Self {
+            lines,
+            active_line_index,
+            viewport_anchor_ratio: LYRIC_VIEWPORT_ANCHOR_RATIO,
+            manual_scroll_suspend_ms: LYRIC_MANUAL_SCROLL_SUSPEND_MS,
+            show_resume_sync: false,
+            anchor_sync_error_ms,
+        }
+    }
+
+    pub const fn within_sync_budget(&self) -> bool {
+        self.anchor_sync_error_ms <= LYRIC_ANCHOR_SYNC_P95_BUDGET_MS
+    }
+
+    pub fn all_lines_solid_and_unblurred(&self) -> bool {
+        self.lines
+            .iter()
+            .all(|l| l.opacity == SOLID_INK_ALPHA && l.blur_dp == ZERO_BLUR_DP && !l.ink_token.starts_with('#'))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1128,5 +1225,48 @@ mod tests {
         assert!(lyric_should_show_resume_sync(97.0, 800.0));
         assert!(lyric_position_immediately(true));
         assert!(!lyric_position_immediately(false));
+    }
+
+    #[test]
+    fn desktop_viewports_volume_reset_and_full_lyrics_view_model() {
+        let l1440 = compute_desktop_layout(1440, 900);
+        assert!(l1440.sidebar_expanded);
+        assert_eq!(l1440.sidebar_width_dp, 232);
+        assert!(l1440.grid_columns >= 5);
+        assert_eq!(l1440.now_playing_artwork_pct, 44);
+        assert_eq!(l1440.now_playing_lyrics_pct, 56);
+        assert!(!l1440.has_overflow);
+
+        let l1024 = compute_desktop_layout(1024, 700);
+        assert!(!l1024.sidebar_expanded);
+        assert_eq!(l1024.sidebar_width_dp, 72);
+        assert!(l1024.grid_columns >= 4);
+        assert!(!l1024.has_overflow);
+
+        let l800 = compute_desktop_layout(800, 600);
+        assert!(!l800.sidebar_expanded);
+        assert_eq!(l800.sidebar_width_dp, 72);
+        assert!(l800.grid_columns >= 3);
+        assert!(!l800.has_overflow);
+
+        let mut shell = ShellState::default();
+        shell.set_volume_pct(175);
+        assert_eq!(shell.volume_pct, 175);
+        shell.reset_volume_to_unity();
+        assert_eq!(shell.volume_pct, VOLUME_REFERENCE_MARK_PCT);
+        assert_eq!(shell.volume_pct, 100);
+
+        let lyrics = FullLyricsViewModel::new(
+            vec![
+                LyricWordLine::with_lit_words("प्रभात की किरणें", 2, 0),
+                LyricWordLine::with_lit_words("सूरज उग आया", 0, 1),
+            ],
+            0,
+            22,
+        );
+        assert!(lyrics.within_sync_budget());
+        assert!(lyrics.all_lines_solid_and_unblurred());
+        let late = FullLyricsViewModel::new(vec![], 0, 55);
+        assert!(!late.within_sync_budget());
     }
 }

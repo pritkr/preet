@@ -9,6 +9,9 @@ pub struct DaemonHost {
     pub cursor: preet_sync_state.SyncCursor,
     pub player: preet_player.PlaybackSnapshot,
     pub db_version: u32,
+    pub update_channel: str,
+    pub update_policy: str,
+    pub imported_keys: Vec<str>,
 }
 
 pub fn DaemonHost.new() -> DaemonHost {
@@ -21,6 +24,27 @@ pub fn DaemonHost.new() -> DaemonHost {
         },
         player,
         db_version: 0,
+        update_channel: "stable",
+        update_policy: "auto",
+        imported_keys: Vec.new(),
+    }
+}
+
+priv fn with_host(
+    cursor: preet_sync_state.SyncCursor,
+    move player: preet_player.PlaybackSnapshot,
+    db_version: u32,
+    update_channel: str,
+    update_policy: str,
+    move imported_keys: Vec<str>,
+) -> DaemonHost {
+    DaemonHost {
+        cursor,
+        player,
+        db_version,
+        update_channel: update_channel.clone(),
+        update_policy: update_policy.clone(),
+        imported_keys,
     }
 }
 
@@ -131,11 +155,7 @@ pub fn init_storage(
     move host: DaemonHost,
 ) -> DaemonHost needs { preet_db_schema.MigrationRunner } fails { preet_contract.ParseErr } {
     let next_version = preet_db_schema.apply_migrations(host.db_version)?
-    DaemonHost {
-        cursor: host.cursor,
-        player: host.player,
-        db_version: next_version,
-    }
+    with_host(host.cursor, move host.player, next_version, host.update_channel, host.update_policy, move host.imported_keys)
 }
 
 /// Validates the expected queue revision via `preet_sync_state`, applies the mutation
@@ -148,11 +168,7 @@ pub fn apply_queue_mutation(
     preet_sync_state.validate_queue_rev(host.cursor.queue_rev, expected_rev)?
     let next_player = preet_player.apply_queue_mutation(move host.player, move mutation, expected_rev)?
     let next_cursor = bump_cursor(host.cursor, next_player.queue.snapshot.queue_rev)
-    DaemonHost {
-        cursor: next_cursor,
-        player: next_player,
-        db_version: host.db_version,
-    }
+    with_host(next_cursor, move next_player, host.db_version, host.update_channel, host.update_policy, move host.imported_keys)
 }
 
 /// Executes a parsed CLI command directly against the host player snapshot
@@ -165,12 +181,12 @@ pub fn execute_cli(
         preet_cli.CliCommand.Play => {
             let next_player = with_status(move host.player, .Playing)
             let next_cursor = bump_cursor(host.cursor, next_player.queue.snapshot.queue_rev)
-            (DaemonHost { cursor: next_cursor, player: next_player, db_version: host.db_version }, "ok: play")
+            (with_host(next_cursor, move next_player, host.db_version, host.update_channel, host.update_policy, move host.imported_keys), "ok: play")
         },
         preet_cli.CliCommand.Pause => {
             let next_player = with_status(move host.player, .Paused)
             let next_cursor = bump_cursor(host.cursor, next_player.queue.snapshot.queue_rev)
-            (DaemonHost { cursor: next_cursor, player: next_player, db_version: host.db_version }, "ok: pause")
+            (with_host(next_cursor, move next_player, host.db_version, host.update_channel, host.update_policy, move host.imported_keys), "ok: pause")
         },
         preet_cli.CliCommand.Toggle => {
             let is_playing = host.player.status == .Playing
@@ -178,7 +194,7 @@ pub fn execute_cli(
             let msg = if is_playing { "ok: pause" } else { "ok: play" }
             let next_player = with_status(move host.player, next_status)
             let next_cursor = bump_cursor(host.cursor, next_player.queue.snapshot.queue_rev)
-            (DaemonHost { cursor: next_cursor, player: next_player, db_version: host.db_version }, msg)
+            (with_host(next_cursor, move next_player, host.db_version, host.update_channel, host.update_policy, move host.imported_keys), msg)
         },
         preet_cli.CliCommand.Next => {
             let len = host.player.queue.snapshot.entries.len()
@@ -188,17 +204,17 @@ pub fn execute_cli(
                 .Some(cur) => {
                     if cur + 1 < len {
                         let next_player = with_queue_index(move host.player, .Some(cur + 1), 0)
-                        (DaemonHost { cursor: next_cursor, player: next_player, db_version: host.db_version }, "ok: next")
+                        (with_host(next_cursor, move next_player, host.db_version, host.update_channel, host.update_policy, move host.imported_keys), "ok: next")
                     } else {
-                        (DaemonHost { cursor: next_cursor, player: host.player, db_version: host.db_version }, "ok: next (end of queue)")
+                        (with_host(next_cursor, move host.player, host.db_version, host.update_channel, host.update_policy, move host.imported_keys), "ok: next (end of queue)")
                     }
                 },
                 .None => {
                     if len > 0 {
                         let next_player = with_queue_index(move host.player, .Some(0), 0)
-                        (DaemonHost { cursor: next_cursor, player: next_player, db_version: host.db_version }, "ok: next")
+                        (with_host(next_cursor, move next_player, host.db_version, host.update_channel, host.update_policy, move host.imported_keys), "ok: next")
                     } else {
-                        (DaemonHost { cursor: next_cursor, player: host.player, db_version: host.db_version }, "ok: next (end of queue)")
+                        (with_host(next_cursor, move host.player, host.db_version, host.update_channel, host.update_policy, move host.imported_keys), "ok: next (end of queue)")
                     }
                 },
             }
@@ -210,15 +226,15 @@ pub fn execute_cli(
                 .Some(cur) => {
                     if cur > 0 {
                         let next_player = with_queue_index(move host.player, .Some(cur - 1), 0)
-                        (DaemonHost { cursor: next_cursor, player: next_player, db_version: host.db_version }, "ok: prev")
+                        (with_host(next_cursor, move next_player, host.db_version, host.update_channel, host.update_policy, move host.imported_keys), "ok: prev")
                     } else {
                         let next_player = with_pos_ms(move host.player, 0)
-                        (DaemonHost { cursor: next_cursor, player: next_player, db_version: host.db_version }, "ok: prev (start of queue)")
+                        (with_host(next_cursor, move next_player, host.db_version, host.update_channel, host.update_policy, move host.imported_keys), "ok: prev (start of queue)")
                     }
                 },
                 .None => {
                     let next_player = with_pos_ms(move host.player, 0)
-                    (DaemonHost { cursor: next_cursor, player: next_player, db_version: host.db_version }, "ok: prev (start of queue)")
+                    (with_host(next_cursor, move next_player, host.db_version, host.update_channel, host.update_policy, move host.imported_keys), "ok: prev (start of queue)")
                 },
             }
         },
@@ -226,14 +242,14 @@ pub fn execute_cli(
             let next_player = with_pos_ms(move host.player, pos_ms)
             let next_cursor = bump_cursor(host.cursor, next_player.queue.snapshot.queue_rev)
             let msg = "ok: seek ${pos_ms}ms"
-            (DaemonHost { cursor: next_cursor, player: next_player, db_version: host.db_version }, msg)
+            (with_host(next_cursor, move next_player, host.db_version, host.update_channel, host.update_policy, move host.imported_keys), msg)
         },
         preet_cli.CliCommand.Volume { pct } => {
             let next_player = preet_player.set_volume_pct(move host.player, pct)
             let clamped = next_player.volume_pct
             let next_cursor = bump_cursor(host.cursor, next_player.queue.snapshot.queue_rev)
             let msg = "ok: volume ${clamped}%"
-            (DaemonHost { cursor: next_cursor, player: next_player, db_version: host.db_version }, msg)
+            (with_host(next_cursor, move next_player, host.db_version, host.update_channel, host.update_policy, move host.imported_keys), msg)
         },
         preet_cli.CliCommand.Status => {
             let state = player_state_for_status(host.player)
@@ -276,6 +292,53 @@ pub fn execute_cli(
         preet_cli.CliCommand.Probe => {
             (host, "probe: ok")
         },
+        preet_cli.CliCommand.ImportPreview { payload } => {
+            let msg = try {
+                preet_cli.format_import_preview(payload)?
+            } catch {
+                preet_contract.ParseErr { message, .. } => "err: import: ${message}",
+            }
+            (host, msg)
+        },
+        preet_cli.CliCommand.ImportApply { plan_id, plan_hash, payload } => {
+            let trimmed = payload.trim()
+            let fmt: preet_features.ImportFormat = if trimmed.starts_with("{") { .NewPipe } else { .Opml }
+            let keys = host.imported_keys
+            let res_opt: Option<preet_features.ImportCommitResult> = try {
+                let plan = preet_features.build_import_plan(trimmed, fmt)?
+                .Some(preet_features.commit_import_plan(plan, plan_id, plan_hash, keys.view_of())?)
+            } catch {
+                preet_contract.ParseErr { .. } => .None,
+            }
+            match res_opt {
+                .Some(committed) => {
+                    for i in 0..committed.inserted.len() {
+                        let k = preet_features.canonical_import_key(fmt, committed.inserted[i].feed_url)
+                        if !k.is_empty() {
+                            keys.push(k)
+                        }
+                    }
+                    let next_cursor = bump_cursor(host.cursor, host.player.queue.snapshot.queue_rev)
+                    let msg = "import applied: plan_id=${committed.import_plan_id} inserted=${committed.inserted.len()} skipped=${committed.skipped_existing}"
+                    (with_host(next_cursor, move host.player, host.db_version, host.update_channel, host.update_policy, move keys), msg)
+                },
+                .None => (with_host(host.cursor, move host.player, host.db_version, host.update_channel, host.update_policy, move keys), "err: import: plan mismatch or malformed payload"),
+            }
+        },
+        preet_cli.CliCommand.UpdateStatus => {
+            let msg = "update: channel=${host.update_channel} policy=${host.update_policy} phase=idle"
+            (host, msg)
+        },
+        preet_cli.CliCommand.UpdateChannel { channel } => {
+            let next_cursor = bump_cursor(host.cursor, host.player.queue.snapshot.queue_rev)
+            let msg = "ok: update channel ${channel} (policy=${host.update_policy})"
+            (with_host(next_cursor, move host.player, host.db_version, channel.clone(), host.update_policy, move host.imported_keys), msg)
+        },
+        preet_cli.CliCommand.UpdatePolicy { policy } => {
+            let next_cursor = bump_cursor(host.cursor, host.player.queue.snapshot.queue_rev)
+            let msg = "ok: update policy ${policy} (channel=${host.update_channel})"
+            (with_host(next_cursor, move host.player, host.db_version, host.update_channel, policy.clone(), move host.imported_keys), msg)
+        },
         preet_cli.CliCommand.Version => {
             let msg = "preet ${preet_cli.CLI_VERSION} (proto ${PROTOCOL_VERSION})"
             (host, msg)
@@ -290,3 +353,86 @@ pub fn execute_cli(
 pub fn audio_levels_rate(host: DaemonHost, subscribed: bool) -> u32 {
     preet_sync_state.audio_levels_hz(subscribed, host.player.status == .Playing)
 }
+
+/// Projects the current `DaemonHost` playback snapshot into the IPC `PlayerState` wire view.
+pub fn player_state(host: DaemonHost) -> preet_contract.PlayerState {
+    player_state_for_status(host.player)
+}
+
+/// Stops playback, resets position to 0, and advances `host.cursor`.
+pub fn stop_playback(move host: DaemonHost) -> DaemonHost {
+    let stopped = with_status(move host.player, .Stopped)
+    let reset = with_pos_ms(move stopped, 0)
+    let next_cursor = bump_cursor(host.cursor, reset.queue.snapshot.queue_rev)
+    with_host(next_cursor, move reset, host.db_version, host.update_channel, host.update_policy, move host.imported_keys)
+}
+
+/// Infallibly restores persisted volume_pct and pos_ms on startup without mutating epoch/seq.
+pub fn restore_playback_state(move host: DaemonHost, volume_pct: u16, pos_ms: u64) -> DaemonHost {
+    let with_vol = preet_player.set_volume_pct(move host.player, volume_pct)
+    let with_pos = with_pos_ms(move with_vol, pos_ms)
+    with_host(host.cursor, move with_pos, host.db_version, host.update_channel, host.update_policy, move host.imported_keys)
+}
+
+/// Infallibly appends tracks to the host queue and advances queue_rev + cursor seq.
+pub fn append_tracks_infallible(move host: DaemonHost, move tracks: Vec<preet_contract.Track>) -> DaemonHost {
+    let entries = host.player.queue.snapshot.entries
+    let next_id = host.player.queue.next_item_id
+    for i in 0..tracks.len() {
+        let t = tracks[i]
+        let artists: Vec<preet_contract.ArtistRef> = Vec.with_capacity(t.artists.len())
+        for j in 0..t.artists.len() {
+            artists.push(preet_contract.ArtistRef {
+                id: t.artists[j].id.clone(),
+                name: t.artists[j].name.clone(),
+            })
+        }
+        let album: Option<preet_contract.AlbumRef> = match t.album {
+            .Some(a) => .Some(preet_contract.AlbumRef {
+                id: a.id.clone(),
+                title: a.title.clone(),
+            }),
+            .None => .None,
+        }
+        entries.push(preet_contract.QueueEntry {
+            item_id: next_id,
+            track: preet_contract.Track {
+                id: t.id.clone(),
+                title: t.title.clone(),
+                artists,
+                album,
+                duration_ms: t.duration_ms,
+                kind: t.kind,
+                artwork_rev: t.artwork_rev,
+                is_explicit: t.is_explicit,
+                is_local: t.is_local,
+            },
+            added_by_user: true,
+        })
+        next_id = next_id + 1
+    }
+    let next_qrev = host.player.queue.snapshot.queue_rev + 1
+    let next_idx: Option<u64> = match host.player.queue.snapshot.current_index {
+        .Some(idx) => .Some(idx),
+        .None => if entries.len() > 0 { .Some(0) } else { .None },
+    }
+    let next_queue = preet_queue.QueueEngine {
+        snapshot: preet_contract.QueueSnapshot {
+            queue_rev: next_qrev,
+            current_index: next_idx,
+            entries,
+        },
+        next_item_id: next_id,
+    }
+    let next_player = preet_player.PlaybackSnapshot {
+        queue: next_queue,
+        status: host.player.status,
+        pos_ms: host.player.pos_ms,
+        volume_pct: host.player.volume_pct,
+        active_client: host.player.active_client,
+        active_lyrics: host.player.active_lyrics,
+    }
+    let next_cursor = bump_cursor(host.cursor, next_qrev)
+    with_host(next_cursor, move next_player, host.db_version, host.update_channel, host.update_policy, move host.imported_keys)
+}
+

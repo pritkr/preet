@@ -96,6 +96,19 @@ preet_http_status_t preet_http_sanitize_error_url(const char *url, char *out, si
  */
 preet_http_status_t preet_http_execute(const preet_http_request_t *req, preet_http_response_t *resp);
 
+/* Flat C ABI wrapper over preet_http_execute() for FFI callers (no C struct layout dependency).
+ * Enforces the same HTTPS-only, fail-closed TLS, and bounded-response invariants.
+ */
+int preet_http_execute_simple(
+    const char *method,
+    const char *url,
+    uint32_t max_redirects,
+    uint32_t timeout_ms,
+    int64_t *out_status_code,
+    uint8_t *out_body,
+    size_t out_body_cap,
+    size_t *out_body_len);
+
 #ifdef __cplusplus
 }
 #endif

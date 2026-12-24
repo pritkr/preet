@@ -5,6 +5,7 @@ Package {
         Dep { name: "preet_contract", source: .Path { path: "../../../packages/contract" } }
         Dep { name: "preet_palette", source: .Path { path: "../../../packages/core/palette" } }
         Dep { name: "preet_theme", source: .Path { path: "../../../packages/core/theme" } }
+        Dep { name: "preet_features", source: .Path { path: "../../../packages/core/features" } }
         Dep { name: "preet_blood_ui_platform", source: .Path { path: "../platform" } }
     ]
     caps: []

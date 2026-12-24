@@ -1,62 +1,62 @@
 # Preet
 
-**A fast, quiet, native YouTube Music client — built to feel light on your machine and kind to your ears.**
+Preet is a lightweight, fast YouTube Music and local music client built around a single shared daemon (`preetd`) and slim native interfaces for desktop, terminal, command line, and Android.
 
-Preet brings your YouTube Music library, local music folders, and synchronized lyrics together across **desktop**, **Android**, and the **terminal** — without a heavy browser wrapper or background bloat.
+## Highlights
 
-> **Status:** Active development. The shared core, audio limiter, security layer, and protocol are built and verified; packaged desktop installers, Android `.aar` builds, and live visual QA on hardware are in progress. See [phase status](docs/phase_status.md) for exact details.
+- **Shared background playback (`preetd`)** — One local playback daemon keeps your queue, playback position, settings, and offline library in sync across the desktop app, terminal UI, and CLI.
+- **0–200% safe volume boost** — A built-in 4× oversampled `−1.0 dBTP` true-peak limiter lets you boost quiet tracks up to 200% without clipping.
+- **Clean, readable lyrics** — Synchronized lyrics with whole-word highlighting designed to preserve Indic/Devanagari and RTL text shaping, rendered at full opacity with high contrast.
+- **Local folders & offline playback** — Play local audio libraries alongside streaming tracks, resume interrupted downloads safely, and import subscriptions from OPML or NewPipe exports with preview-before-apply deduplication.
+- **Optional Video Watch** — Open a single video view on demand while keeping audio playback unified.
+- **Privacy & security by default** — Fail-closed TLS verification, OS keychain/credential-vault seams with zero plaintext fallback, and automatic secret redaction in logs and CLI output.
 
----
+## Quick Start
 
-## Why Preet feels different
+### Prerequisites
 
-- **Built native with Blood** — Preet's shared core is written in [Blood](https://github.com/anomalyco/blood), a lean native systems language with explicit safety and error boundaries. Paired with tiny C and Rust platform bridges, you get one consistent music engine across every client — no Electron, no duplicated logic, and fast cold starts.
-- **Safe 0–200% volume boost** — A real-time, 4× oversampled peak limiter capped at `−1.0 dBTP` lets you boost quiet tracks without harsh clipping. Switching headphones or speakers automatically resets unsafe boost back to `100%` before unmuting.
-- **Lyrics built for real readability** — Synchronized sidecar and provider lyrics render with solid, high-contrast ink (no blurry or faded text) and whole-word highlighting that keeps **Devanagari and Indic scripts** properly shaped.
-- **Calm, adaptable design** — Four curated themes (**Studio**, **Paper**, **Nocturne**, and **Sleeve**) plus community palettes. Subtle artwork-reactive backdrops and frosted chrome automatically simplify on older GPUs, reduced-motion settings, or battery saver.
-- **Local folders & dependable offline listening** — Point Preet at your local music folders (with automatic sibling `.lrc` lyric pickup). Explicitly downloaded tracks stay safe — they are never silently evicted to make room for cache, and interrupted downloads resume cleanly.
-- **Privacy without clutter** — Strict fail-closed TLS, encrypted OS credential storage, separate anonymous vs. signed-in modes, and zero secrets in logs or IPC. No third-party trackers or presence integrations (**no ListenBrainz, Last.fm, or Discord RPC**).
-- **Updates that never cut off a song** — Signed updates download and verify quietly in the background, offer a subtle *Restart to update* button, and roll back automatically if a new version fails its offline startup health check.
+- Blood `0.0.22` (`blood`)
+- `clang` / `gcc`, `libsqlite3`, `libcurl`, and `openssl`
+- Rust (`cargo`) for the desktop NSH bridge
+- [Bun](https://bun.sh) for verification and packaging scripts
 
----
-
-## One core, four ways to listen
-
-| Client | Experience |
-|---|---|
-| **Desktop** | Adaptive artwork backdrop, floating playback dock, mini-player, full lyrics, and keyboard-first navigation (`1440×900`, `1024×700`, `800×600`). |
-| **Android** | `arm64-v8a` (Android 9+), native Media3 playback, DSP boost limiter, mini-player, and local folder support. |
-| **Terminal (TUI)** | Fast keyboard-driven layout with chord shortcuts and compact album art. |
-| **CLI (`preet`)** | Lightweight scriptable control with structured JSON output and clean exit codes. |
-
----
-
-## Built with simplicity in mind
-
-- **No forbidden wrappers** — does not depend on `yt-dlp`, Piped, Invidious, `rustypipe`, or `ytmapi-rs`.
-- **Blood-first architecture** — strict separation between audio, network, storage, and UI means a network hiccup never freezes playback, and the real-time audio path never allocates memory, takes locks, logs, or does IPC.
-- **Strict verification** — TLS rejection, zero-allocation audio callbacks, contrast ratios, secret redaction, and excluded-integration guards are continuously verified.
-
----
-
-## For contributors
-
-If you're exploring the repository:
-
-- [Architecture & Build Plan](docs/architecture_and_build_plan.md) — design system, audio pipeline, and security boundaries
-- [P2–P4 Consensus Plan](docs/p2_p3_p4_consensus_plan.md) — locked milestones and engineering budgets
-- [Phase Status](docs/phase_status.md) — truthful breakdown of what is implemented vs. unit, runtime, and visually verified
-- [Visual QA Checklist](docs/visual_qa_checklist.md) — layout, theme, typography, and motion acceptance checks
-
-### Quick check
-
-Requires [Blood `v0.0.22`](https://github.com/anomalyco/blood/releases/tag/v0.0.22), [Bun](https://bun.sh), and a C compiler (`clang` or `gcc`):
+### Build `preetd` and `preet`
 
 ```bash
-blood check && blood lint && blood test --all-reaching
-bun test tools/
+blood build apps/preetd/src/main.blood -o preetd
+blood build apps/preet/src/main.blood -o preet
 ```
 
----
+Or using workspace entrypoints:
 
-*Preet is an independent, unofficial client and is not affiliated with YouTube or Google.*
+```bash
+blood build preetd_app.main -o preetd
+blood build preet_app.main -o preet
+```
+
+### Basic CLI Usage
+
+```bash
+preet status
+preet play
+preet pause
+preet seek 42000
+preet volume 150
+preet queue list
+preet theme list
+preet import --preview subscriptions.opml
+preet update status
+```
+
+Pass `--json` to any CLI command for stable machine-readable output (`"schema_version": 1`).
+
+## Packaging (Linux)
+
+Desktop entry and user service files are provided under `packaging/`:
+
+- `packaging/preet.desktop` — FreeDesktop application entry
+- `packaging/preetd.service` — `systemd --user` service unit for `preetd`
+
+## Status
+
+Preet is preparing for **`v0.1.0-alpha`**. Core playback, multi-client daemon IPC, storage, themes, lyrics, CLI/TUI, and signed update verification are implemented and verified on Linux `x86_64`. See [`docs/phase_status.md`](docs/phase_status.md) for the full verification matrix and platform notes (Android, macOS, Windows, and GPU visual QA).

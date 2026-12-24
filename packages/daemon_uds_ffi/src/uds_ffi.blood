@@ -31,7 +31,13 @@ pub extern service UdsC {
     fn preet_uds_close(fd: i32) -> () = "preet_uds_close";
 }
 
-/// Maps a `preet_uds_*` status code to a typed `preet_contract.IpcErr`.
+pub const POLL_ERR_FULL: i32 = -10
+pub const POLL_ERR_NOT_FOUND: i32 = -11
+pub const POLL_ERR_OVERFLOW: i32 = -12
+pub const POLL_ERR_ALLOC: i32 = -13
+pub const POLL_ERR_EMPTY: i32 = -14
+
+/// Maps a `preet_uds_*` / `preet_poll_*` status code to a typed `preet_contract.IpcErr`.
 pub fn status_to_ipc_err(code: i32) -> preet_contract.IpcErr {
     match code {
         -1 => preet_contract.IpcErr {
@@ -65,6 +71,22 @@ pub fn status_to_ipc_err(code: i32) -> preet_contract.IpcErr {
         -8 => preet_contract.IpcErr {
             kind: .Disconnected,
             message: "uds peer disconnected (eof)",
+        },
+        -10 => preet_contract.IpcErr {
+            kind: .Disconnected,
+            message: "uds poll server client table full",
+        },
+        -11 => preet_contract.IpcErr {
+            kind: .Disconnected,
+            message: "uds poll client connection not found",
+        },
+        -12 => preet_contract.IpcErr {
+            kind: .FrameTooLarge,
+            message: "uds poll client outbound buffer overflow (4 MiB cap)",
+        },
+        -13 => preet_contract.IpcErr {
+            kind: .Disconnected,
+            message: "uds poll server allocation failed",
         },
         _ => preet_contract.IpcErr {
             kind: .MalformedFrame,
@@ -150,23 +172,50 @@ pub fn close(fd: i32) -> () needs { UdsC } {
 
 /// Low-level C ABI bindings for `packages/daemon_uds_ffi/uds_poll.c`
 /// (byte-identical mirror of `packages/daemon/uds_poll.c`).
+/// Nullable C pointer parameters use `Option<std.ffi.MutPtr<u8>>` because
+/// `std.ffi.MutPtr<T>` is NON-NULL across Blood 0.0.22 FFI.
 pub extern service UdsPollC {
     fn preet_poll_create(
         listen_fd: i32,
         daemon_epoch: u64,
-        on_frame: std.ffi.MutPtr<u8>,
-        on_disconnect: std.ffi.MutPtr<u8>,
-        ctx: std.ffi.MutPtr<u8>,
+        on_frame: Option<std.ffi.MutPtr<u8>>,
+        on_disconnect: Option<std.ffi.MutPtr<u8>>,
+        ctx: Option<std.ffi.MutPtr<u8>>,
         mut out_srv: Option<std.ffi.MutPtr<u8>>,
     ) -> i32 = "preet_poll_create";
     fn preet_poll_destroy(srv: std.ffi.MutPtr<u8>) -> () = "preet_poll_destroy";
+    fn preet_poll_step(srv: std.ffi.MutPtr<u8>, timeout_ms: i32) -> i32 = "preet_poll_step";
+    fn preet_poll_pop_frame(
+        srv: std.ffi.MutPtr<u8>,
+        mut out_conn_id: u64,
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "preet_poll_pop_frame";
+    fn preet_poll_send(
+        srv: std.ffi.MutPtr<u8>,
+        conn_id: u64,
+        payload: [u8],
+        event_kind: u32,
+        generation_key: u64,
+    ) -> i32 = "preet_poll_send";
+    fn preet_poll_broadcast(
+        srv: std.ffi.MutPtr<u8>,
+        payload: [u8],
+        event_kind: u32,
+        generation_key: u64,
+    ) -> i32 = "preet_poll_broadcast";
+    fn preet_poll_disconnect(srv: std.ffi.MutPtr<u8>, conn_id: u64) -> i32 = "preet_poll_disconnect";
+    fn preet_poll_daemon_epoch(srv: std.ffi.MutPtr<u8>) -> u64 = "preet_poll_daemon_epoch";
+    fn preet_poll_state_rev(srv: std.ffi.MutPtr<u8>) -> u64 = "preet_poll_state_rev";
     fn preet_poll_next_state_rev(srv: std.ffi.MutPtr<u8>) -> u64 = "preet_poll_next_state_rev";
+    fn preet_poll_dropped_overflow(srv: std.ffi.MutPtr<u8>) -> u64 = "preet_poll_dropped_overflow";
+    fn preet_poll_client_count(srv: std.ffi.MutPtr<u8>) -> u64 = "preet_poll_client_count";
 }
 
 /// Owned handle to a multi-client `poll()` UDS server backed by `uds_poll.c`.
 /// Call `poll_server_destroy(mut srv)` to close sockets and free queued buffers.
 pub struct PollServer {
-    priv handle: std.ffi.MutPtr<u8>,
+    priv handle: Option<std.ffi.MutPtr<u8>>,
 }
 
 /// Create a multi-client `poll()` server over an already-bound listening socket `listen_fd`.
@@ -176,25 +225,20 @@ pub fn poll_server_create(
     daemon_epoch: u64,
 ) -> PollServer needs { UdsPollC } fails { preet_contract.IpcErr } {
     let handle: Option<std.ffi.MutPtr<u8>> = .None
-    let null_cb = std.ffi.MutPtr.null<u8>()
+    let none_ptr: Option<std.ffi.MutPtr<u8>> = .None
     let rc = UdsPollC.preet_poll_create(
         listen_fd,
         daemon_epoch,
-        null_cb,
-        null_cb,
-        null_cb,
+        none_ptr,
+        none_ptr,
+        none_ptr,
         mut handle,
     )
     if rc != UDS_OK {
         fail status_to_ipc_err(rc)
     }
     match handle {
-        .Some(h) => {
-            if h.is_null() {
-                fail status_to_ipc_err(UDS_ERR_SYS)
-            }
-            PollServer { handle: h }
-        }
+        .Some(h) => PollServer { handle: .Some(h) },
         .None => fail status_to_ipc_err(UDS_ERR_SYS),
     }
 }
@@ -202,16 +246,117 @@ pub fn poll_server_create(
 /// Destroy a `PollServer`, closing all client sockets and the listen socket.
 /// Safe to call multiple times.
 pub fn poll_server_destroy(mut srv: PollServer) -> () needs { UdsPollC } {
-    if !srv.handle.is_null() {
-        UdsPollC.preet_poll_destroy(srv.handle)
-        srv.handle = std.ffi.MutPtr.null<u8>()
+    match srv.handle {
+        .Some(h) => {
+            UdsPollC.preet_poll_destroy(h)
+            srv.handle = .None
+        },
+        .None => (),
     }
 }
 
-/// Advance and return the monotonic `state_rev` counter (0 if handle is null).
-pub fn poll_next_state_rev(srv: PollServer) -> u64 needs { UdsPollC } {
-    if srv.handle.is_null() {
-        return 0u64
+/// Run one `poll()` iteration waiting up to `timeout_ms` ms.
+pub fn poll_step(srv: PollServer, timeout_ms: i32) -> () needs { UdsPollC } fails { preet_contract.IpcErr } {
+    let .Some(h) = srv.handle else {
+        fail status_to_ipc_err(UDS_ERR_INVALID_ARG)
     }
-    UdsPollC.preet_poll_next_state_rev(srv.handle)
+    let rc = UdsPollC.preet_poll_step(h, timeout_ms)
+    check_status(rc)?
+}
+
+/// Pop the next complete inbound frame queued in pull mode (`on_frame == NULL`).
+/// Returns `.None` when no frame is queued, or `.Some((conn_id, len))` on success.
+pub fn poll_pop_frame(
+    srv: PollServer,
+    mut out_buf: [u8],
+) -> Option<(u64, u64)> needs { UdsPollC } fails { preet_contract.IpcErr } {
+    let .Some(h) = srv.handle else {
+        fail status_to_ipc_err(UDS_ERR_INVALID_ARG)
+    }
+    let out_conn_id: u64 = 0
+    let out_len: u64 = 0
+    let rc = UdsPollC.preet_poll_pop_frame(h, mut out_conn_id, mut out_buf, mut out_len)
+    if rc == POLL_ERR_EMPTY {
+        return .None
+    }
+    check_status(rc)?
+    .Some((out_conn_id, out_len))
+}
+
+/// Enqueue a length-prefixed frame to one connected client (N39 coalescing + 4 MiB overflow isolation).
+pub fn poll_send(
+    srv: PollServer,
+    conn_id: u64,
+    payload: [u8],
+    event_kind: u32,
+    generation_key: u64,
+) -> () needs { UdsPollC } fails { preet_contract.IpcErr } {
+    let .Some(h) = srv.handle else {
+        fail status_to_ipc_err(UDS_ERR_INVALID_ARG)
+    }
+    let rc = UdsPollC.preet_poll_send(h, conn_id, payload, event_kind, generation_key)
+    check_status(rc)?
+}
+
+/// Broadcast a frame to all connected clients (N39 coalescing + per-client overflow isolation).
+pub fn poll_broadcast(
+    srv: PollServer,
+    payload: [u8],
+    event_kind: u32,
+    generation_key: u64,
+) -> () needs { UdsPollC } fails { preet_contract.IpcErr } {
+    let .Some(h) = srv.handle else {
+        fail status_to_ipc_err(UDS_ERR_INVALID_ARG)
+    }
+    let rc = UdsPollC.preet_poll_broadcast(h, payload, event_kind, generation_key)
+    check_status(rc)?
+}
+
+/// Explicitly disconnect a client by `conn_id`.
+pub fn poll_disconnect(srv: PollServer, conn_id: u64) -> () needs { UdsPollC } fails { preet_contract.IpcErr } {
+    let .Some(h) = srv.handle else {
+        fail status_to_ipc_err(UDS_ERR_INVALID_ARG)
+    }
+    let rc = UdsPollC.preet_poll_disconnect(h, conn_id)
+    check_status(rc)?
+}
+
+/// Read the immutable `daemon_epoch` (0 if destroyed).
+pub fn poll_daemon_epoch(srv: PollServer) -> u64 needs { UdsPollC } {
+    match srv.handle {
+        .Some(h) => UdsPollC.preet_poll_daemon_epoch(h),
+        .None => 0u64,
+    }
+}
+
+/// Read the current monotonic `state_rev` counter (0 if destroyed).
+pub fn poll_state_rev(srv: PollServer) -> u64 needs { UdsPollC } {
+    match srv.handle {
+        .Some(h) => UdsPollC.preet_poll_state_rev(h),
+        .None => 0u64,
+    }
+}
+
+/// Advance and return the monotonic `state_rev` counter (0 if destroyed).
+pub fn poll_next_state_rev(srv: PollServer) -> u64 needs { UdsPollC } {
+    match srv.handle {
+        .Some(h) => UdsPollC.preet_poll_next_state_rev(h),
+        .None => 0u64,
+    }
+}
+
+/// Return the number of clients disconnected due to 4 MiB outbound overflow (0 if destroyed).
+pub fn poll_dropped_overflow(srv: PollServer) -> u64 needs { UdsPollC } {
+    match srv.handle {
+        .Some(h) => UdsPollC.preet_poll_dropped_overflow(h),
+        .None => 0u64,
+    }
+}
+
+/// Return the number of active connected clients (0 if destroyed).
+pub fn poll_client_count(srv: PollServer) -> u64 needs { UdsPollC } {
+    match srv.handle {
+        .Some(h) => UdsPollC.preet_poll_client_count(h),
+        .None => 0u64,
+    }
 }

@@ -88,8 +88,16 @@ int preet_qjs_idle_tick(preet_qjs_vm *vm, uint64_t now_ms);
 /* Destroys the VM handle and releases all associated memory. Safe on NULL. */
 void preet_qjs_destroy(preet_qjs_vm *vm);
 
+/* Creates a sandboxed QuickJS-NG VM handle using default two-phase limits (flat FFI helper). */
+preet_qjs_status preet_qjs_create_default(preet_qjs_vm **out_vm);
+
+/* Switches VM budgets between steady (0: 32 MiB / 512 KiB / 250 ms) and preprocess (1: 96/128 MiB / 1 MiB / 3000 ms). */
+preet_qjs_status preet_qjs_set_phase(preet_qjs_vm *vm, int is_preprocess);
+
 /* Small state accessors for diagnostics and tests. */
 size_t preet_qjs_get_heap_limit(const preet_qjs_vm *vm);
+size_t preet_qjs_get_stack_limit(const preet_qjs_vm *vm);
+uint32_t preet_qjs_get_watchdog_ms(const preet_qjs_vm *vm);
 uint64_t preet_qjs_get_last_used_ms(const preet_qjs_vm *vm);
 int preet_qjs_is_active(const preet_qjs_vm *vm);
 

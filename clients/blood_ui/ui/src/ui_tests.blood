@@ -738,3 +738,157 @@ test "P3 queue drawer clamps width, pins current track, handles duplicates, reor
     assert undone.entries[1].item_id == 101
     assert is_queue_drawer_safe(undone)
 }
+
+test "P3 desktop viewport geometry handles 1440x900, 1024x700, and 800x600 without overflow" {
+    let wide = compute_desktop_layout(1440, 900)
+    assert wide.sidebar_expanded
+    assert wide.sidebar_width_dp == 232
+    assert wide.grid_columns >= 5
+    assert wide.now_playing_artwork_pct == 44
+    assert wide.now_playing_lyrics_pct == 56
+    assert !wide.has_overflow
+
+    let medium = compute_desktop_layout(1024, 700)
+    assert !medium.sidebar_expanded
+    assert medium.sidebar_width_dp == 72
+    assert medium.grid_columns >= 4
+    assert !medium.has_overflow
+
+    let compact = compute_desktop_layout(800, 600)
+    assert !compact.sidebar_expanded
+    assert compact.sidebar_width_dp == 72
+    assert compact.grid_columns >= 3
+    assert !compact.has_overflow
+}
+
+test "P3 Home/Explore, Search, Library empty state + sidecar lrc, Full Lyrics, and Volume boost opt-in" {
+    let shelves: Vec<HomeShelfModel> = [
+        build_home_shelf("quick-picks", "Quick picks", 12, "home/quick-picks"),
+        build_home_shelf("new-releases", "New releases", 8, "explore/new"),
+    ]
+    let home = build_home_explore_screen(1440, 900, move shelves, 120, .None)
+    assert home.scroll_offset_dp == 120
+    assert is_home_explore_safe(home)
+
+    let s0 = build_search_screen()
+    assert s0.load_state == .Empty
+    assert !s0.focused
+    let s1 = search_focus(s0, true)
+    assert s1.focused
+    let s2 = search_begin_query(s1, "राग यमन")
+    assert s2.load_state == .Loading
+    assert s2.active_rev == 1
+    // Stale rev response is dropped
+    let s2_stale = search_apply_response(s2, 0, 5, .None)
+    assert s2_stale.load_state == .Loading
+    let s3 = search_apply_response(s2_stale, 1, 7, .None)
+    assert s3.load_state == .Loaded
+    assert s3.result_count == 7
+    assert is_search_screen_safe(s3)
+    let s4 = search_clear(s3)
+    assert s4.query == ""
+    assert s4.load_state == .Empty
+
+    let empty_lib = library_empty_state(0)
+    assert empty_lib.visible
+    assert empty_lib.title == "Your library is empty"
+    assert empty_lib.sole_cta_label == "Add music folder"
+    assert has_valid_hit_target(empty_lib.cta_hit_target_dp)
+    let populated_lib = library_empty_state(2)
+    assert !populated_lib.visible
+
+    let sidecar = build_sidecar_discovery("/music/classical/raag_yaman.flac", true)
+    assert sidecar.sidecar_lrc_path == "/music/classical/raag_yaman.lrc"
+    assert sidecar.has_sidecar_lrc
+
+    let ink = preet_contract.InkRamp {
+        active: preet_contract.Rgb { r: 245, g: 246, b: 250 },
+        near: preet_contract.Rgb { r: 210, g: 214, b: 224 },
+        middle: preet_contract.Rgb { r: 170, g: 176, b: 190 },
+        distant: preet_contract.Rgb { r: 138, g: 144, b: 158 },
+    }
+    let line = build_lyric_line_model(["सूरज", "की", "किरणें"], 1, ink)
+    let lyrics = build_full_lyrics_view(move line, false, 18)
+    assert within_lyric_sync_budget(18)
+    assert !within_lyric_sync_budget(51)
+    assert is_full_lyrics_view_safe(lyrics)
+
+    let dev_default = build_device_boost_opt_in("bt-1", "Headphones", false)
+    assert !dev_default.boost_enabled
+    assert dev_default.max_gain_pct == 100
+    let dev_opt_in = build_device_boost_opt_in("spk-1", "Desk Monitors", true)
+    assert dev_opt_in.boost_enabled
+    assert dev_opt_in.max_gain_pct == 200
+
+    let vol = build_volume_control(180, -2.5)
+    assert vol.reference_mark_pct == 100
+    assert vol.is_boosted
+    assert vol.limiter_active
+    assert vol.gr_millidb == -2500
+    let reset_pct = volume_keyboard_reset_100()
+    assert reset_pct == 100
+    let vol_unity = build_volume_control(reset_pct, 0.0)
+    assert !vol_unity.is_boosted
+    assert !vol_unity.limiter_active
+}
+
+test "P4 reserved 160x32 update pill slot guarantees zero CLS and never forces mid-song restart" {
+    let u0 = build_default_update_settings()
+    let slot_idle = build_update_pill_slot(u0)
+    assert is_update_pill_slot_safe(slot_idle)
+    assert slot_idle.width_dp == 160
+    assert slot_idle.height_dp == 32
+    assert slot_idle.slot_reserved
+    assert slot_idle.zero_cls
+    assert !slot_idle.visible
+
+    let u_ready = apply_update_phase(u0, .ReadyToRestart, "0.2.0")
+    let slot_ready = build_update_pill_slot(u_ready)
+    assert is_update_pill_slot_safe(slot_ready)
+    assert slot_ready.visible
+    assert slot_ready.label == "Restart to update"
+    assert !slot_ready.forces_mid_song_restart
+
+    let u_rolled = apply_update_phase(u_ready, .RolledBack, "0.1.9")
+    let slot_rolled = build_update_pill_slot(u_rolled)
+    assert is_update_pill_slot_safe(slot_rolled)
+    assert !slot_rolled.visible
+}
+
+test "P4 OPML and NewPipe import preview enforces N33 immutability and (source_kind, external_id) dedupe" {
+    let opml = "<opml version=\"1.1\"><body><outline title=\"Channel A\" xmlUrl=\"https://www.youtube.com/feeds/videos.xml?channel_id=UCAAA111\" /><outline title=\"Channel A Dup\" xmlUrl=\"https://www.youtube.com/channel/UCAAA111\" /><outline title=\"Channel B\" xmlUrl=\"https://www.youtube.com/feeds/videos.xml?channel_id=UCBBB222\" /></body></opml>"
+    let existing: [str] = ["opml:yt:channel:UCAAA111"]
+
+    let preview = build_import_preview_model(opml, .Opml, existing)?
+    assert is_import_preview_safe(preview)
+    assert preview.duplicate_in_file_count == 1
+    assert preview.already_present_count == 1
+    assert preview.new_item_count == 1
+
+    // Mismatched hash must fail closed.
+    let bad_commit = try {
+        let _ = apply_import_preview(preview, preview.plan.import_plan_id, "00000000000000000000000000000000", existing)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "plan_hash",
+    }
+    assert bad_commit
+
+    // Matching plan_id + plan_hash commits only the new entry and skips existing.
+    let committed = apply_import_preview(preview, preview.plan.import_plan_id, preview.plan.plan_hash, existing)?
+    assert committed.skipped_existing == 1
+    assert committed.inserted.len() == 1
+    assert committed.inserted[0].title == "Channel B"
+
+    // NewPipe JSON fixture works identically with source_kind = "newpipe".
+    let newpipe = "{\"subscriptions\":[{\"name\":\"Raag Studio\",\"url\":\"https://www.youtube.com/channel/UCNPP999\"},{\"name\":\"Raag Studio Dup\",\"url\":\"https://www.youtube.com/feeds/videos.xml?channel_id=UCNPP999\"}]}"
+    let np_preview = build_import_preview_model(newpipe, .NewPipe, [])?
+    assert is_import_preview_safe(np_preview)
+    assert np_preview.duplicate_in_file_count == 1
+    assert np_preview.new_item_count == 1
+    let np_commit = apply_import_preview(np_preview, np_preview.plan.import_plan_id, np_preview.plan.plan_hash, [])?
+    assert np_commit.inserted.len() == 1
+    assert np_commit.inserted[0].title == "Raag Studio"
+}
+
+

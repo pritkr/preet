@@ -142,12 +142,44 @@ priv fn extract_attr(line: str, name: str) -> str {
 }
 
 
+pub const MAX_IMPORT_BYTES: u64 = 2_097_152
+pub const MAX_OPML_DEPTH: u64 = 64
+
+priv fn contains_ascii_ci(haystack: str, needle_lower: str) -> bool {
+    let n = needle_lower.len()
+    if n == 0 || haystack.len() < n {
+        return false
+    }
+    let limit = haystack.len() - n + 1
+    for i in 0..limit {
+        let matched = for j in 0..n {
+            let b = haystack.byte(i + j)
+            let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if lb != needle_lower.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
 /// Strictly parses an OPML subscription export into a deduplicated preview.
-/// Malformed root/tags/attributes return typed `ParseErr` failures and never trap.
+/// Malformed root/tags/attributes, XXE declarations, or excessive depth return typed `ParseErr` failures and never trap.
 pub fn parse_opml_preview_checked(xml: str) -> ImportPreview fails { preet_contract.ParseErr } {
+    if xml.len() > MAX_IMPORT_BYTES {
+        fail parse_err("opml", "OPML payload exceeds maximum allowed size")
+    }
     let trimmed = xml.trim()
     if trimmed.is_empty() {
         fail parse_err("opml", "empty OPML payload")
+    }
+    if contains_ascii_ci(trimmed, "<!doctype") || contains_ascii_ci(trimmed, "<!entity") {
+        fail parse_err("opml", "XML DOCTYPE/ENTITY declarations are forbidden")
     }
     let open_needle = "<outline"
     let close_needle = "</outline"
@@ -192,6 +224,9 @@ pub fn parse_opml_preview_checked(xml: str) -> ImportPreview fails { preet_contr
                 let text_opt = extract_attr_strict(tag, "text")?
                 if !self_closing {
                     depth = depth + 1
+                    if depth > MAX_OPML_DEPTH {
+                        fail parse_err("outline", "OPML outline nesting exceeds maximum depth")
+                    }
                 }
                 match url_opt {
                     .Some(url) => {
@@ -313,13 +348,42 @@ priv fn extract_attr_strict(tag: str, name: str) -> Option<str> fails { preet_co
 }
 
 /// Strictly parses NewPipe subscriptions JSON into a deduplicated preview.
-/// Malformed JSON or entries return typed `ParseErr` failures and never trap.
+/// Malformed JSON, excessive nesting/size, or invalid entries return typed `ParseErr` failures and never trap.
 pub fn parse_newpipe_preview(json: str) -> ImportPreview fails { preet_contract.ParseErr } {
+    if json.len() > MAX_IMPORT_BYTES {
+        fail parse_err("newpipe", "NewPipe payload exceeds maximum allowed size")
+    }
     let trimmed = json.trim()
     if trimmed.is_empty() {
         fail parse_err("newpipe", "empty NewPipe payload")
     }
     let bytes = std.bytes.of_str(trimmed)
+    let depth: u64 = 0
+    let in_str = false
+    let escaped = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else if b == 34u8 {
+            in_str = true
+        } else if b == 123u8 || b == 91u8 {
+            depth = depth + 1
+            if depth > MAX_OPML_DEPTH {
+                fail parse_err("$", "NewPipe JSON nesting exceeds maximum depth")
+            }
+        } else if b == 125u8 || b == 93u8 {
+            if depth > 0 {
+                depth = depth - 1
+            }
+        }
+    }
     let probe = std.json.Cursor.new(bytes.view_of())
     probe.skip_value() catch {
         std.json.Bad { .. } => fail parse_err("$", "malformed NewPipe JSON"),
@@ -394,3 +458,161 @@ pub fn parse_import_preview_auto(raw: str) -> ImportPreview fails { preet_contra
         parse_opml_preview_checked(trimmed)?
     }
 }
+
+/// Stable tag identifying the source format for `(source_kind, external_id)` deduplication.
+pub fn import_source_kind_tag(format: ImportFormat) -> str {
+    match format {
+        .Opml => "opml",
+        .NewPipe => "newpipe",
+    }
+}
+
+/// Canonical external identifier derived from a subscription feed/channel URL.
+pub fn external_import_id(feed_url: str) -> str {
+    normalize_feed_key(feed_url)
+}
+
+/// Canonical `(source_kind, external_id)` key used for N33 single-transaction deduplication.
+pub fn canonical_import_key(format: ImportFormat, feed_url: str) -> str {
+    let ext_id = normalize_feed_key(feed_url)
+    if ext_id.is_empty() {
+        return ""
+    }
+    "${import_source_kind_tag(format)}:${ext_id}"
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+@overflow(wrap)
+priv fn fnv1a_64_update(hash: u64, s: str) -> u64 {
+    let h = hash
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn u64_to_hex16(val: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    let shift: u64 = 60
+    loop (step: u64 = 0) {
+        if step >= 16 {
+            break
+        }
+        let nib = ((val >> shift) & 15u64).to_u8()
+        out.push_byte(hex_nibble(nib))
+        if shift >= 4 {
+            shift = shift - 4
+        }
+        continue(step + 1)
+    }
+    out.to_str() catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+priv fn compute_plan_hash(format: ImportFormat, entries: [ImportEntry]) -> str {
+    let h1: u64 = 14695981039346656037u64
+    let h2: u64 = 1099511628211u64 ^ 14695981039346656037u64
+    let tag = import_source_kind_tag(format)
+    h1 = fnv1a_64_update(h1, tag)
+    h1 = fnv1a_64_update(h1, "|${entries.len()}|")
+    h2 = fnv1a_64_update(h2, "${entries.len()}:${tag}:")
+    for i in 0..entries.len() {
+        let ext_id = normalize_feed_key(entries[i].feed_url)
+        h1 = fnv1a_64_update(h1, entries[i].title)
+        h1 = fnv1a_64_update(h1, "\u{001f}")
+        h1 = fnv1a_64_update(h1, ext_id)
+        h1 = fnv1a_64_update(h1, "\u{001f}")
+        h1 = fnv1a_64_update(h1, entries[i].feed_url)
+        h1 = fnv1a_64_update(h1, "\n")
+
+        h2 = fnv1a_64_update(h2, ext_id)
+        h2 = fnv1a_64_update(h2, "|")
+        h2 = fnv1a_64_update(h2, entries[i].title)
+        h2 = fnv1a_64_update(h2, "\n")
+    }
+    "${u64_to_hex16(h1)}${u64_to_hex16(h2)}"
+}
+
+/// N33 immutable preview-before-commit import plan.
+pub struct ImportPlan {
+    pub import_plan_id: str,
+    pub plan_hash: str,
+    pub format: ImportFormat,
+    pub entries: Vec<ImportEntry>,
+    pub duplicate_count: u64,
+}
+
+/// Result of a single-transaction N33 import commit.
+pub struct ImportCommitResult {
+    pub import_plan_id: str,
+    pub inserted: Vec<ImportEntry>,
+    pub skipped_existing: u64,
+}
+
+/// Parses an OPML or NewPipe export into an immutable preview plan with a deterministic
+/// `import_plan_id` and `plan_hash`. Never traps on untrusted input.
+pub fn build_import_plan(raw: str, format: ImportFormat) -> ImportPlan fails { preet_contract.ParseErr } {
+    let preview = parse_import_preview(raw, format)?
+    let hash = compute_plan_hash(format, preview.entries.view_of())
+    let plan_id = "plan-${import_source_kind_tag(format)}-${hash[0..16]}"
+    ImportPlan {
+        import_plan_id: plan_id,
+        plan_hash: hash,
+        format,
+        entries: preview.entries,
+        duplicate_count: preview.duplicate_count,
+    }
+}
+
+/// Commits an N33 preview plan in a single atomic pass, verifying `import_plan_id`,
+/// `plan_hash`, and payload immutability, then deduplicating on `(source_kind, external_id)`
+/// against `existing_keys`.
+pub fn commit_import_plan(
+    plan: ImportPlan,
+    expected_plan_id: str,
+    expected_plan_hash: str,
+    existing_keys: [str],
+) -> ImportCommitResult fails { preet_contract.ParseErr } {
+    if expected_plan_id.is_empty() || plan.import_plan_id != expected_plan_id {
+        fail parse_err("import_plan_id", "import plan id mismatch")
+    }
+    if expected_plan_hash.is_empty() || plan.plan_hash != expected_plan_hash {
+        fail parse_err("plan_hash", "import plan hash mismatch")
+    }
+    let recomputed = compute_plan_hash(plan.format, plan.entries.view_of())
+    if recomputed != plan.plan_hash {
+        fail parse_err("plan_hash", "import plan mutated after preview")
+    }
+
+    let seen: std.Set<str> = std.Set.new()
+    for i in 0..existing_keys.len() {
+        let k = existing_keys[i].trim()
+        if !k.is_empty() {
+            let _ = seen.insert(k)
+        }
+    }
+
+    let inserted: Vec<ImportEntry> = []
+    let skipped_existing: u64 = 0
+    for i in 0..plan.entries.len() {
+        let item = plan.entries[i].clone()
+        let key = canonical_import_key(plan.format, item.feed_url)
+        if key.is_empty() {
+            continue
+        }
+        if !seen.insert(key) {
+            skipped_existing = skipped_existing + 1
+            continue
+        }
+        inserted.push(move item)
+    }
+
+    ImportCommitResult {
+        import_plan_id: plan.import_plan_id.clone(),
+        inserted,
+        skipped_existing,
+    }
+}
+

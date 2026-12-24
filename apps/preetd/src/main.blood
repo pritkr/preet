@@ -139,22 +139,42 @@ pub fn main() -> u8 {
                     let db_res = provide { preet_storage_sqlite_ffi.SqliteC } {
                         bootstrap_sqlite_theme(db_path, live_cfg.theme_id)?
                     }
+                    let sqlite_settings = provide {
+                        preet_storage_sqlite_ffi.SqliteC,
+                        preet_storage_sqlite_ffi.SqliteKv.Live,
+                    } {
+                        let loaded = load_settings_sqlite(db_path)?
+                        save_settings_sqlite(db_path, loaded.clone())?
+                        loaded
+                    }
                     let themed = match db_res.active_theme {
                         .Some(theme_id) => provide {
-                            preet_settings.SettingsStore.InMemory,
+                            preet_storage_sqlite_ffi.SqliteC,
+                            preet_storage_sqlite_ffi.SqliteKv.Live,
+                            SettingsStore.Sqlite(db_path),
                             preet_theme_store.ThemeRegistry.InMemory,
                         } {
                             apply_theme(move booted, theme_id)?
                         },
-                        .None => booted,
+                        .None => DaemonRuntime {
+                            host: booted.host,
+                            settings: sqlite_settings,
+                            transport: booted.transport,
+                            storage_version: booted.storage_version,
+                            protocol_version: booted.protocol_version,
+                            using_in_memory_storage: false,
+                        },
                     }
-                    DaemonRuntime {
+                    let db_ready = DaemonRuntime {
                         host: themed.host,
                         settings: themed.settings,
                         transport: themed.transport,
                         storage_version: db_res.db_version,
                         protocol_version: themed.protocol_version,
                         using_in_memory_storage: false,
+                    }
+                    provide { preet_storage_sqlite_ffi.SqliteC } {
+                        restore_daemon_state_sqlite(db_path, move db_ready)
                     }
                 },
                 .None => match live_cfg.theme_id {
@@ -177,6 +197,28 @@ pub fn main() -> u8 {
                 return 1
             },
         }
+        let probe_flag = std.sys.Env.var("PREET_PROBE_SHIMS") ?? ""
+        if probe_flag == "1" {
+            let lock_file = result.transport.lock_path.clone()
+            let _ = try {
+                provide {
+                    std.mem.Arena,
+                    preet_updater.UpdaterLockC,
+                    preet_audio_rt.AudioMailbox,
+                    preet_audio_rt.BoostSink.Live,
+                    preet_services.VaultC,
+                    preet_http.CurlTlsC,
+                } {
+                    let _ = probe_runtime_shims(lock_file, 1u64)?
+                    true
+                }
+            } catch {
+                preet_updater.UpdateErr { message, .. } => {
+                    std.sys.Stdio.eprintln("preetd shim probe failed: ${message}")
+                    return 1
+                },
+            }
+        }
         let (ready_rt, status_line) = try {
             handle_command(move result, preet_cli.CliCommand.Status)?
         } catch {
@@ -193,11 +235,38 @@ pub fn main() -> u8 {
         }
         match live_cfg.socket_path {
             .Some(socket_path) => {
+                let multi_flag = std.sys.Env.var("PREET_MULTI_CLIENT") ?? ""
+                let max_req_raw = std.sys.Env.var("PREET_MAX_REQUESTS") ?? "0"
+                let max_reqs = std.num.parse_u64(max_req_raw) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 0u64,
+                }
+                let idle_raw = std.sys.Env.var("PREET_IDLE_EXIT_MS") ?? "0"
+                let idle_exit_ms = std.num.parse_u64(idle_raw) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 0u64,
+                }
                 let served_ok = try {
-                    let (_, ok) = provide { preet_daemon_uds_ffi.UdsC, std.mem.Arena } {
-                        serve_one_uds_request(move ready_rt, socket_path)?
+                    if multi_flag == "1" {
+                        let _ = provide {
+                            preet_daemon_uds_ffi.UdsC,
+                            preet_daemon_uds_ffi.UdsPollC,
+                            preet_storage_sqlite_ffi.SqliteC,
+                            std.mem.Arena,
+                        } {
+                            serve_multi_client_uds(
+                                move ready_rt,
+                                socket_path,
+                                live_cfg.db_path,
+                                max_reqs,
+                                idle_exit_ms,
+                            )?
+                        }
+                        true
+                    } else {
+                        let (_, ok) = provide { preet_daemon_uds_ffi.UdsC, std.mem.Arena } {
+                            serve_one_uds_request(move ready_rt, socket_path)?
+                        }
+                        ok
                     }
-                    ok
                 } catch {
                     preet_contract.IpcErr { message, .. } => {
                         std.sys.Stdio.eprintln("preetd uds failed (ipc): ${message}")

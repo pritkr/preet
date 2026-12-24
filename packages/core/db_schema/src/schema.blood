@@ -146,6 +146,23 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 """
 
+// Playback snapshot persisted across coordinated daemon restarts (WAL handoff).
+// Strictly zero credentials, cookies, PO tokens, or signed media URLs.
+pub const DDL_PLAYBACK_SNAPSHOT: str = """
+CREATE TABLE IF NOT EXISTS playback_snapshot (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    track_id TEXT,
+    position_ms INTEGER NOT NULL DEFAULT 0,
+    queue_rev INTEGER NOT NULL DEFAULT 0,
+    was_playing INTEGER NOT NULL DEFAULT 0,
+    volume_pct INTEGER NOT NULL DEFAULT 100,
+    lyrics_rev INTEGER NOT NULL DEFAULT 0,
+    theme_id TEXT NOT NULL DEFAULT 'studio',
+    nav_route TEXT NOT NULL DEFAULT 'home',
+    updated_at_ms INTEGER NOT NULL DEFAULT 0
+);
+"""
+
 // Full-text search index over track title, artist, and album.
 pub const DDL_TRACKS_FTS: str = """
 CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
@@ -191,6 +208,7 @@ pub fn v1_statements() -> Vec<str> {
         DDL_LYRICS_CACHE.clone(),
         DDL_OFFLINE_DOWNLOADS.clone(),
         DDL_SETTINGS.clone(),
+        DDL_PLAYBACK_SNAPSHOT.clone(),
         DDL_TRACKS_FTS.clone(),
         DDL_TRACKS_FTS_INSERT_TRIGGER.clone(),
         DDL_TRACKS_FTS_DELETE_TRIGGER.clone(),
@@ -221,6 +239,7 @@ pub fn contains_forbidden_secret_column(sql: str) -> bool {
         "sapisid",
         "po_token",
         "signed_url",
+        "authorization",
     ]
     let i: u64 = 0
     while i < forbidden.len() {
@@ -236,3 +255,15 @@ pub fn contains_forbidden_secret_column(sql: str) -> bool {
     }
     false
 }
+
+/// Returns true iff the DDL statement is expand-only (never drops tables,
+/// drops columns, or renames columns in place, preserving >= N-1 rollback safety).
+pub fn is_expand_only_ddl(sql: str) -> bool {
+    let lower = to_ascii_lower(sql)
+    !lower.contains("drop table")
+        && !lower.contains("drop column")
+        && !lower.contains("rename column")
+        && !lower.contains("drop index")
+        && !lower.contains("truncate table")
+}
+

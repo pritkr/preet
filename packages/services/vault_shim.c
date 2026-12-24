@@ -6,6 +6,10 @@
 #if defined(__APPLE__) && defined(PREET_VAULT_USE_KEYCHAIN)
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
+#elif defined(_WIN32) && defined(PREET_VAULT_USE_WINCRED)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <wincred.h>
 #endif
 
 static bool preet_vault_is_allowed_key_char(unsigned char c) {
@@ -61,6 +65,25 @@ int preet_vault_validate_key(const char *key) {
         return PREET_VAULT_ERR_INVALID_ARG;
     }
 
+    return PREET_VAULT_OK;
+}
+
+int preet_vault_format_win_target(const char *key, char *out, size_t out_cap) {
+    int rc = preet_vault_validate_key(key);
+    if (rc != PREET_VAULT_OK) {
+        return rc;
+    }
+    if (out == NULL || out_cap == 0u) {
+        return PREET_VAULT_ERR_INVALID_ARG;
+    }
+    const size_t prefix_len = strlen(PREET_VAULT_WIN_TARGET_PREFIX);
+    const size_t key_len = strlen(key);
+    const size_t total = prefix_len + key_len + 1u;
+    if (total > out_cap) {
+        return PREET_VAULT_ERR_BUFFER_TOO_SMALL;
+    }
+    memcpy(out, PREET_VAULT_WIN_TARGET_PREFIX, prefix_len);
+    memcpy(out + prefix_len, key, key_len + 1u);
     return PREET_VAULT_OK;
 }
 
@@ -273,6 +296,141 @@ int preet_vault_delete(const char *key) {
         return PREET_VAULT_ERR_NOT_FOUND;
     }
     return PREET_VAULT_ERR_OS;
+}
+
+#elif defined(_WIN32) && defined(PREET_VAULT_USE_WINCRED)
+
+static int preet_vault_win_target_wide(const char *key, wchar_t *out_w, size_t out_w_cap) {
+    char target_utf8[sizeof(PREET_VAULT_WIN_TARGET_PREFIX) + PREET_VAULT_MAX_KEY_BYTES + 2u];
+    int rc = preet_vault_format_win_target(key, target_utf8, sizeof(target_utf8));
+    if (rc != PREET_VAULT_OK) {
+        return rc;
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, target_utf8, -1, out_w, (int)out_w_cap);
+    if (wlen <= 0) {
+        return PREET_VAULT_ERR_OS;
+    }
+    return PREET_VAULT_OK;
+}
+
+bool preet_vault_backend_available(void) {
+    return true;
+}
+
+int preet_vault_put(const char *key, const uint8_t *val, size_t val_len) {
+    int rc = preet_vault_validate_key(key);
+    if (rc != PREET_VAULT_OK) {
+        return rc;
+    }
+    if (val_len > PREET_VAULT_MAX_VALUE_BYTES) {
+        return PREET_VAULT_ERR_INVALID_ARG;
+    }
+    if (val == NULL && val_len > 0u) {
+        return PREET_VAULT_ERR_INVALID_ARG;
+    }
+
+    wchar_t target_w[256];
+    rc = preet_vault_win_target_wide(key, target_w, sizeof(target_w) / sizeof(target_w[0]));
+    if (rc != PREET_VAULT_OK) {
+        return rc;
+    }
+
+    uint8_t *tmp = NULL;
+    if (val_len > 0u) {
+        tmp = (uint8_t *)malloc(val_len);
+        if (tmp == NULL) {
+            return PREET_VAULT_ERR_OS;
+        }
+        memcpy(tmp, val, val_len);
+    }
+
+    CREDENTIALW cred;
+    memset(&cred, 0, sizeof(cred));
+    cred.Type = CRED_TYPE_GENERIC;
+    cred.TargetName = target_w;
+    cred.CredentialBlobSize = (DWORD)val_len;
+    cred.CredentialBlob = (LPBYTE)tmp;
+    cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
+
+    BOOL ok = CredWriteW(&cred, 0u);
+    if (tmp != NULL) {
+        preet_vault_zeroize(tmp, val_len);
+        free(tmp);
+    }
+    return ok ? PREET_VAULT_OK : PREET_VAULT_ERR_OS;
+}
+
+int preet_vault_get(const char *key, uint8_t *out, size_t out_cap, size_t *out_len) {
+    int rc = preet_vault_validate_key(key);
+    if (rc != PREET_VAULT_OK) {
+        return rc;
+    }
+    if (out_len == NULL) {
+        return PREET_VAULT_ERR_INVALID_ARG;
+    }
+    if (out == NULL && out_cap > 0u) {
+        return PREET_VAULT_ERR_INVALID_ARG;
+    }
+    *out_len = 0u;
+
+    wchar_t target_w[256];
+    rc = preet_vault_win_target_wide(key, target_w, sizeof(target_w) / sizeof(target_w[0]));
+    if (rc != PREET_VAULT_OK) {
+        return rc;
+    }
+
+    PCREDENTIALW cred = NULL;
+    if (!CredReadW(target_w, CRED_TYPE_GENERIC, 0u, &cred) || cred == NULL) {
+        if (GetLastError() == ERROR_NOT_FOUND) {
+            return PREET_VAULT_ERR_NOT_FOUND;
+        }
+        return PREET_VAULT_ERR_OS;
+    }
+
+    size_t ulen = (size_t)cred->CredentialBlobSize;
+    if (ulen > PREET_VAULT_MAX_VALUE_BYTES) {
+        if (cred->CredentialBlob != NULL && ulen > 0u) {
+            preet_vault_zeroize(cred->CredentialBlob, ulen);
+        }
+        CredFree(cred);
+        return PREET_VAULT_ERR_OS;
+    }
+
+    *out_len = ulen;
+    if (ulen > out_cap) {
+        if (cred->CredentialBlob != NULL && ulen > 0u) {
+            preet_vault_zeroize(cred->CredentialBlob, ulen);
+        }
+        CredFree(cred);
+        return PREET_VAULT_ERR_BUFFER_TOO_SMALL;
+    }
+    if (ulen > 0u && cred->CredentialBlob != NULL) {
+        memcpy(out, cred->CredentialBlob, ulen);
+        preet_vault_zeroize(cred->CredentialBlob, ulen);
+    }
+    CredFree(cred);
+    return PREET_VAULT_OK;
+}
+
+int preet_vault_delete(const char *key) {
+    int rc = preet_vault_validate_key(key);
+    if (rc != PREET_VAULT_OK) {
+        return rc;
+    }
+
+    wchar_t target_w[256];
+    rc = preet_vault_win_target_wide(key, target_w, sizeof(target_w) / sizeof(target_w[0]));
+    if (rc != PREET_VAULT_OK) {
+        return rc;
+    }
+
+    if (!CredDeleteW(target_w, CRED_TYPE_GENERIC, 0u)) {
+        if (GetLastError() == ERROR_NOT_FOUND) {
+            return PREET_VAULT_ERR_NOT_FOUND;
+        }
+        return PREET_VAULT_ERR_OS;
+    }
+    return PREET_VAULT_OK;
 }
 
 #else /* Strict fail-closed default: zero plaintext fallback */

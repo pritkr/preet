@@ -523,3 +523,274 @@ test "80x24 narrow and 120x38 standard layouts stay within bounds" {
         render_frame_sized(state, words, cursor, 120, 38)
     }
 }
+
+test "regression: redact_log_line is strictly idempotent across double redaction" {
+    let samples: [str] = [
+        "Cookie: SID=S1; SAPISID=S2",
+        "Authorization: SAPISIDHASH 1700000000_deadbeef",
+        "Authorization: Bearer tok_abc123",
+        "Proxy-Authorization: Basic dXNlcjpwYXNz",
+        "Set-Cookie: HSID=H1; Path=/; Secure",
+        "{\"Authorization\": \"Bearer J1\", \"po_token\": \"P1\", \"poToken\": \"P2\", \"SAPISID\": \"SA1\", \"ok\": \"yes\"}",
+        "GET https://rr1.googlevideo.com/videoplayback?sig=SG1&n=N1&pot=PT1&expire=999&lsig=LS1&itag=251",
+        "Bearer STANDALONE_TOK and SAPISIDHASH 123_hash and __Secure-3PSID=SEC123 and po_token=POT99 end",
+        "संगीत SAPISID=DEVSECRET के लिए",
+    ]
+    for i in 0..samples.len() {
+        let once = redact_log_line(samples[i])
+        let twice = redact_log_line(once)
+        let thrice = redact_log_line(twice)
+        assert twice == once
+        assert thrice == once
+    }
+}
+
+test "N36 layered router enforces Global > Modal > SearchInput > ChordBuffer > ActivePane" {
+    // 1. ActivePane normal navigation
+    let st = TuiRouterState.new(5)
+    let r1 = route_key_layered(move st, "j", 100)
+    assert r1.layer == .ActivePane
+    assert r1.action == .Some(.MoveDown)
+    assert r1.state.tui.selected == 1
+
+    // 2. '/' opens SearchInput; printable keys, Space, q, g, Devanagari stay owned by SearchInput
+    let r2 = route_key_layered(move r1.state, "/", 200)
+    assert r2.layer == .SearchInput
+    assert r2.state.search.active
+    assert r2.state.tui.pane == .Search
+
+    let r3 = route_key_layered(move r2.state, "q", 210)
+    assert r3.layer == .SearchInput
+    assert r3.action == .None
+    assert r3.state.search.query == "q"
+
+    let r4 = route_key_layered(move r3.state, "Space", 220)
+    assert r4.layer == .SearchInput
+    assert r4.state.search.query == "q "
+
+    // IME composition + Devanagari input: Enter during IME commits composition instead of submitting
+    let r5 = route_key_layered(move r4.state, "ImeStart", 230)
+    assert r5.layer == .SearchInput
+    assert r5.state.search.ime_composing
+
+    let r6 = route_key_layered(move r5.state, "क", 240)
+    assert r6.layer == .SearchInput
+    assert r6.state.search.query == "q क"
+
+    let r7 = route_key_layered(move r6.state, "Enter", 250)
+    assert r7.layer == .SearchInput
+    assert r7.submitted_query == .None
+    assert !r7.state.search.ime_composing
+    assert r7.state.search.active
+
+    // Backspace pops whole UTF-8 Devanagari char cleanly without corruption
+    let r8 = route_key_layered(move r7.state, "Backspace", 260)
+    assert r8.layer == .SearchInput
+    assert r8.state.search.query == "q "
+
+    // Global F1 beats SearchInput and opens Help modal; Modal then beats SearchInput & ActivePane
+    let r9 = route_key_layered(move r8.state, "F1", 270)
+    assert r9.layer == .Global
+    assert r9.action == .Some(.ShowHelp)
+    assert r9.state.modal == .Help
+
+    let r10 = route_key_layered(move r9.state, "q", 280)
+    assert r10.layer == .Modal
+    assert r10.action == .None
+    assert r10.state.modal == .Help
+    assert r10.state.search.query == "q "
+
+    // Escape closes Modal (returning to SearchInput)
+    let r11 = route_key_layered(move r10.state, "Escape", 290)
+    assert r11.layer == .Modal
+    assert r11.state.modal == .None
+    assert r11.state.search.active
+
+    // Enter submits search query cleanly and deactivates SearchInput
+    let r12 = route_key_layered(move r11.state, "Enter", 300)
+    assert r12.layer == .SearchInput
+    assert r12.submitted_query == .Some("q ")
+    assert !r12.state.search.active
+
+    // 4. ChordBuffer beats ActivePane once SearchInput is closed
+    let r13 = route_key_layered(move r12.state, "g", 400)
+    assert r13.layer == .ChordBuffer
+    assert r13.state.chords.pending == .AwaitG
+
+    let r14 = route_key_layered(move r13.state, "l", 500)
+    assert r14.layer == .ChordBuffer
+    assert r14.action == .Some(.GoLibrary)
+}
+
+test "TUI artwork cadence enforces 0Hz paused and <=4Hz playing with safe clock handling" {
+    assert ARTWORK_MAX_PLAYING_HZ == 4
+    assert ARTWORK_PAUSED_HZ == 0
+    assert ARTWORK_MIN_INTERVAL_MS == 250
+
+    // Paused never renders artwork ticks.
+    assert !should_render_artwork_tick(true, false, 0, 1000)
+    assert !should_render_artwork_tick(true, true, 1000, 5000)
+
+    // Playing renders initial frame, then waits at least 250ms (<=4 Hz).
+    assert should_render_artwork_tick(false, false, 0, 100)
+    assert !should_render_artwork_tick(false, true, 100, 100)
+    assert !should_render_artwork_tick(false, true, 100, 349)
+    assert should_render_artwork_tick(false, true, 100, 350)
+    assert should_render_artwork_tick(false, true, 100, 1000)
+
+    // Backwards clock never underflows or redraws.
+    assert !should_render_artwork_tick(false, true, 1000, 500)
+}
+
+test "TUI half-block and semantic ANSI frame renderer stay Devanagari-safe with zero raw hex" {
+    let top: [preet_contract.Rgb] = [
+        preet_contract.Rgb { r: 24, g: 32, b: 48 },
+        preet_contract.Rgb { r: 200, g: 120, b: 60 },
+    ]
+    let bot: [preet_contract.Rgb] = [
+        preet_contract.Rgb { r: 10, g: 12, b: 16 },
+        preet_contract.Rgb { r: 90, g: 80, b: 70 },
+    ]
+    assert render_half_block_row(top, bot, 0) == ""
+    let row = render_half_block_row(top, bot, 1)
+    assert row.contains("[38;2;24;32;48;48;2;10;12;16m▀")
+    assert !row.contains("200;120;60")
+    assert row.contains("[0m")
+
+    let full_row = render_half_block_row(top, bot, 8)
+    assert full_row.contains("200;120;60")
+    assert full_row.contains("90;80;70")
+
+    let ramp = preet_contract.SchemeRamp {
+        foundation: preet_contract.Rgb { r: 16, g: 18, b: 22 },
+        ambient_primary: preet_contract.Rgb { r: 24, g: 26, b: 32 },
+        ambient_secondary: preet_contract.Rgb { r: 34, g: 38, b: 46 },
+        active_ink: preet_contract.Rgb { r: 245, g: 246, b: 250 },
+    }
+    let ink = preet_contract.InkRamp {
+        active: preet_contract.Rgb { r: 245, g: 246, b: 250 },
+        near: preet_contract.Rgb { r: 210, g: 214, b: 224 },
+        middle: preet_contract.Rgb { r: 170, g: 176, b: 190 },
+        distant: preet_contract.Rgb { r: 138, g: 144, b: 158 },
+    }
+    let seeds = preet_contract.AmbientSeeds {
+        top_left: preet_contract.Rgb { r: 24, g: 26, b: 32 },
+        top_right: preet_contract.Rgb { r: 34, g: 38, b: 46 },
+        bottom_left: preet_contract.Rgb { r: 16, g: 18, b: 22 },
+        bottom_right: preet_contract.Rgb { r: 48, g: 54, b: 64 },
+    }
+    let palette = preet_contract.SchemePalette {
+        ramp,
+        ink,
+        accent_vivid: preet_contract.Rgb { r: 214, g: 96, b: 72 },
+        on_accent: preet_contract.Rgb { r: 16, g: 18, b: 22 },
+        focus: preet_contract.Rgb { r: 240, g: 196, b: 120 },
+        surface: preet_contract.Rgb { r: 22, g: 24, b: 30 },
+        elevated: preet_contract.Rgb { r: 30, g: 34, b: 42 },
+        kawarp_seeds: seeds,
+        dim_factor: 0.25,
+        reading_luma_bound: 0.12,
+    }
+    let frame = TuiFrame {
+        pane: .NowPlaying,
+        surface: .Elevated,
+        ink: .Active,
+        selected: 2,
+        queue_len: 9,
+        paused: false,
+        lyric_line: render_lyric_line_words(["दिल", "से", "रे"], 1),
+    }
+    assert format_ansi_frame(frame.clone(), palette, 0) == ""
+    let rendered = format_ansi_frame(frame, palette, 80)
+    assert rendered.contains("[38;2;245;246;250;48;2;30;34;42m")
+    assert rendered.contains("Preet | Now Playing | Playing | 2/9")
+    assert rendered.contains("दिल [से] रे")
+    assert rendered.contains("[0m")
+}
+
+test "TuiViewport and TuiSession live loop enforce 80x24/120x38 bounds, artwork cadence, and F1/F12 redaction" {
+    let narrow = tui_viewport_layout(80, 24)
+    assert narrow.is_narrow
+    assert !narrow.sidebar_visible
+    assert narrow.sidebar_width == 0
+    assert narrow.main_width == 80
+    assert narrow.content_rows == 22
+
+    let standard = tui_viewport_layout(120, 38)
+    assert !standard.is_narrow
+    assert standard.sidebar_visible
+    assert standard.sidebar_width == 26
+    assert standard.main_width == 94
+    assert standard.sidebar_width + standard.main_width == 120
+
+    let ramp = preet_contract.SchemeRamp {
+        foundation: preet_contract.Rgb { r: 16, g: 18, b: 22 },
+        ambient_primary: preet_contract.Rgb { r: 24, g: 26, b: 32 },
+        ambient_secondary: preet_contract.Rgb { r: 34, g: 38, b: 46 },
+        active_ink: preet_contract.Rgb { r: 245, g: 246, b: 250 },
+    }
+    let ink = preet_contract.InkRamp {
+        active: preet_contract.Rgb { r: 245, g: 246, b: 250 },
+        near: preet_contract.Rgb { r: 210, g: 214, b: 224 },
+        middle: preet_contract.Rgb { r: 170, g: 176, b: 190 },
+        distant: preet_contract.Rgb { r: 138, g: 144, b: 158 },
+    }
+    let seeds = preet_contract.AmbientSeeds {
+        top_left: preet_contract.Rgb { r: 24, g: 26, b: 32 },
+        top_right: preet_contract.Rgb { r: 34, g: 38, b: 46 },
+        bottom_left: preet_contract.Rgb { r: 16, g: 18, b: 22 },
+        bottom_right: preet_contract.Rgb { r: 48, g: 54, b: 64 },
+    }
+    let palette = preet_contract.SchemePalette {
+        ramp,
+        ink,
+        accent_vivid: preet_contract.Rgb { r: 214, g: 96, b: 72 },
+        on_accent: preet_contract.Rgb { r: 16, g: 18, b: 22 },
+        focus: preet_contract.Rgb { r: 240, g: 196, b: 120 },
+        surface: preet_contract.Rgb { r: 22, g: 24, b: 30 },
+        elevated: preet_contract.Rgb { r: 30, g: 34, b: 42 },
+        kawarp_seeds: seeds,
+        dim_factor: 0.25,
+        reading_luma_bound: 0.12,
+    }
+    let cursor = preet_contract.LyricCursor {
+        document_revision: 1,
+        media_generation: 1,
+        discontinuity_id: 0,
+        anchor_line: 0,
+        active_line: 0,
+        active_word: 0,
+        lit_words: 1,
+        line_progress: 0.2,
+        position_ms: 500,
+    }
+
+    let s0 = TuiSession.new(4, 80, 24)
+    let s1 = tui_session_push_log(move s0, "Cookie: SAPISID=SESSIONSECRET_999")
+    // Paused initially -> artwork_updated == false (0 Hz)
+    let t1 = tui_session_render_frame(move s1, palette, ["प्रभात", "गीत"], cursor, 100)
+    assert !t1.artwork_updated
+    assert t1.ansi_output.contains("Paused")
+
+    // Toggle play via Space -> artwork updates on first tick, then throttles <=4 Hz
+    let (s2, act_play, layer_play) = tui_session_step(move t1.session, "Space", 200)
+    assert act_play == .Some(.TogglePlay)
+    assert layer_play == .ActivePane
+    let t2 = tui_session_render_frame(move s2, palette, ["प्रभात", "गीत"], cursor, 200)
+    assert t2.artwork_updated
+    let t3 = tui_session_render_frame(move t2.session, palette, ["प्रभात", "गीत"], cursor, 300)
+    assert !t3.artwork_updated
+    let t4 = tui_session_render_frame(move t3.session, palette, ["प्रभात", "गीत"], cursor, 450)
+    assert t4.artwork_updated
+
+    // F12 shows redacted logs without double-redaction corruption or secret leakage
+    let (s3, act_logs, layer_logs) = tui_session_step(move t4.session, "F12", 500)
+    assert act_logs == .Some(.ShowLogs)
+    assert layer_logs == .Global
+    let t5 = tui_session_render_frame(move s3, palette, ["प्रभात", "गीत"], cursor, 500)
+    assert !t5.ansi_output.contains("SESSIONSECRET_999")
+    assert t5.ansi_output.contains("Cookie: [REDACTED]")
+}
+
+
+

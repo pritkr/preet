@@ -163,6 +163,25 @@ int main(void) {
     CHECK(preet_db_get_theme_override(db, "dark-1", buf, sizeof(buf), &out_len) == PREET_DB_OK);
     CHECK(strcmp(buf, json_v2) == 0);
 
+    /* WAL checkpoint TRUNCATE + online sqlite3_backup + secret-path guard */
+    CHECK(preet_db_wal_checkpoint_truncate(db) == PREET_DB_OK);
+    CHECK(preet_db_backup_to(db, "/tmp/bad_SAPISID_backup.db") == PREET_DB_ERR_SECRET_REJECTED);
+
+    char backup_path[] = "/tmp/preet_sqlite_backup_XXXXXX";
+    int bfd = mkstemp(backup_path);
+    CHECK(bfd >= 0);
+    close(bfd);
+    CHECK(preet_db_backup_to(db, backup_path) == PREET_DB_OK);
+
+    PreetDb *backup_db = NULL;
+    CHECK(preet_db_open(backup_path, &backup_db) == PREET_DB_OK);
+    CHECK(preet_db_get_setting(backup_db, "theme_id", buf, sizeof(buf), &out_len) == PREET_DB_OK);
+    CHECK(strcmp(buf, "midnight-ink") == 0);
+    CHECK(preet_db_get_theme_override(backup_db, "dark-1", buf, sizeof(buf), &out_len) == PREET_DB_OK);
+    CHECK(strcmp(buf, json_v2) == 0);
+    preet_db_close(backup_db);
+    cleanup_db_files(backup_path);
+
     preet_db_close(db);
     cleanup_db_files(db_path);
 

@@ -1,0 +1,130 @@
+namespace preet_services;
+
+// C11 FFI bindings for `packages/services/vault_shim.c`.
+// Strictly fail-closed: when no OS keychain/keystore backend is compiled in,
+// put/get/delete return AuthErr(VaultUnavailable) with ZERO plaintext fallback.
+
+pub const VAULT_OK: i32 = 0
+pub const VAULT_ERR_INVALID_ARG: i32 = -1
+pub const VAULT_ERR_NOT_FOUND: i32 = -2
+pub const VAULT_ERR_BUFFER_TOO_SMALL: i32 = -3
+pub const VAULT_ERR_UNAVAILABLE: i32 = -4
+pub const VAULT_ERR_OS: i32 = -5
+pub const VAULT_MAX_VALUE_BYTES: u64 = 65536
+
+pub extern service VaultC {
+    fn preet_vault_zeroize(mut buf: [u8]) -> () = "preet_vault_zeroize";
+    fn preet_vault_validate_key(key: std.ffi.CStr) -> i32 = "preet_vault_validate_key";
+    fn preet_vault_backend_available() -> bool = "preet_vault_backend_available";
+    fn preet_vault_put(key: std.ffi.CStr, val: [u8]) -> i32 = "preet_vault_put";
+    fn preet_vault_get(key: std.ffi.CStr, mut out: [u8], mut out_len: u64) -> i32 = "preet_vault_get";
+    fn preet_vault_delete(key: std.ffi.CStr) -> i32 = "preet_vault_delete";
+}
+
+priv fn vault_key_cstr(key: str) -> std.ffi.CStr needs { std.mem.Arena } fails { preet_contract.AuthErr } {
+    try {
+        std.ffi.CStr.from_str(key)?
+    } catch {
+        std.Malformed { .. } => fail preet_contract.AuthErr {
+            kind: .VaultUnavailable,
+            message: "vault key contains embedded nul",
+        },
+    }
+}
+
+priv fn vault_err_from_rc(rc: i32) -> preet_contract.AuthErr {
+    match rc {
+        -1 => preet_contract.AuthErr {
+            kind: .VaultUnavailable,
+            message: "invalid vault key or argument",
+        },
+        -3 => preet_contract.AuthErr {
+            kind: .VaultUnavailable,
+            message: "vault secret exceeds maximum value size",
+        },
+        -4 => preet_contract.AuthErr {
+            kind: .VaultUnavailable,
+            message: "OS credential vault unavailable (plaintext fallback forbidden)",
+        },
+        _ => preet_contract.AuthErr {
+            kind: .VaultUnavailable,
+            message: "OS credential vault operation failed",
+        },
+    }
+}
+
+/// Volatile byte wipe backed by `preet_vault_zeroize` in `vault_shim.c`.
+pub fn zeroize_bytes(mut buf: [u8]) -> () needs { VaultC } {
+    VaultC.preet_vault_zeroize(mut buf)
+}
+
+/// Validates a vault key using the C11 shim (`[A-Za-z0-9._:/-]`, 1..=128 bytes, no `..`).
+pub fn validate_vault_key(key: str) -> bool needs { VaultC, std.mem.Arena } {
+    let c_key = try {
+        std.ffi.CStr.from_str(key)?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    VaultC.preet_vault_validate_key(c_key) == VAULT_OK
+}
+
+/// Returns true only when a compiled OS keychain/keystore backend is active.
+pub fn os_vault_available() -> bool needs { VaultC } {
+    VaultC.preet_vault_backend_available()
+}
+
+/// OS keychain/keystore SecretVault layer backed by `vault_shim.c`.
+/// Fails closed with `AuthErr(VaultUnavailable)` if no OS vault is compiled in.
+pub layer SecretVault.OsVault: SecretVault needs { VaultC, std.mem.Arena } {
+    fn put(key: str, value: [u8]) -> () fails { preet_contract.AuthErr } {
+        let c_key = vault_key_cstr(key)?
+        let rc = VaultC.preet_vault_put(c_key, value)
+        if rc != VAULT_OK {
+            fail vault_err_from_rc(rc)
+        }
+    }
+
+    fn get(key: str) -> Option<Vec<u8>> fails { preet_contract.AuthErr } {
+        let c_key = vault_key_cstr(key)?
+        let buf: Vec<u8> = Vec.with_capacity(VAULT_MAX_VALUE_BYTES)
+        for _ in 0..VAULT_MAX_VALUE_BYTES {
+            buf.push(0u8)
+        }
+        let out_len: u64 = 0
+        let rc = VaultC.preet_vault_get(
+            c_key,
+            mut buf.items.slice_mut(0, VAULT_MAX_VALUE_BYTES),
+            mut out_len,
+        )
+        if rc == VAULT_ERR_NOT_FOUND {
+            VaultC.preet_vault_zeroize(mut buf.items.slice_mut(0, VAULT_MAX_VALUE_BYTES))
+            return .None
+        }
+        if rc != VAULT_OK {
+            VaultC.preet_vault_zeroize(mut buf.items.slice_mut(0, VAULT_MAX_VALUE_BYTES))
+            fail vault_err_from_rc(rc)
+        }
+        if out_len > VAULT_MAX_VALUE_BYTES {
+            VaultC.preet_vault_zeroize(mut buf.items.slice_mut(0, VAULT_MAX_VALUE_BYTES))
+            fail vault_err_from_rc(VAULT_ERR_BUFFER_TOO_SMALL)
+        }
+        let out: Vec<u8> = Vec.with_capacity(out_len)
+        for i in 0..out_len {
+            out.push(buf[i])
+        }
+        VaultC.preet_vault_zeroize(mut buf.items.slice_mut(0, VAULT_MAX_VALUE_BYTES))
+        .Some(out)
+    }
+
+    fn delete(key: str) -> bool fails { preet_contract.AuthErr } {
+        let c_key = vault_key_cstr(key)?
+        let rc = VaultC.preet_vault_delete(c_key)
+        if rc == VAULT_ERR_NOT_FOUND {
+            return false
+        }
+        if rc != VAULT_OK {
+            fail vault_err_from_rc(rc)
+        }
+        true
+    }
+}

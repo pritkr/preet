@@ -607,7 +607,11 @@ preet_http_status_t preet_http_execute(const preet_http_request_t *req, preet_ht
                 return PREET_HTTP_ERR_HEADER_INJECTION;
             }
             char line[4096];
-            snprintf(line, sizeof(line), "%s: %s", req->headers[i].name, req->headers[i].value);
+            memcpy(line, req->headers[i].name, nlen);
+            line[nlen] = ':';
+            line[nlen + 1] = ' ';
+            memcpy(line + nlen + 2, req->headers[i].value, vlen);
+            line[nlen + vlen + 2] = '\0';
             hdr_list = curl_slist_append(hdr_list, line);
         }
 
@@ -705,4 +709,38 @@ preet_http_status_t preet_http_execute(const preet_http_request_t *req, preet_ht
         }
     }
 #endif
+}
+
+int preet_http_execute_simple(
+    const char *method,
+    const char *url,
+    uint32_t max_redirects,
+    uint32_t timeout_ms,
+    int64_t *out_status_code,
+    uint8_t *out_body,
+    size_t out_body_cap,
+    size_t *out_body_len) {
+    if (out_status_code == NULL || out_body_len == NULL) {
+        return (int)PREET_HTTP_ERR_INVALID_ARG;
+    }
+    *out_status_code = 0;
+    *out_body_len = 0;
+
+    preet_http_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.method = method;
+    req.url = url;
+    req.max_redirects = max_redirects;
+    req.max_body_bytes = out_body_cap;
+    req.timeout_ms = timeout_ms;
+
+    preet_http_response_t resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.body = out_body;
+    resp.body_cap = out_body_cap;
+
+    preet_http_status_t st = preet_http_execute(&req, &resp);
+    *out_status_code = (int64_t)resp.status_code;
+    *out_body_len = resp.body_len;
+    return (int)st;
 }

@@ -1,4 +1,4 @@
-# `raag-slim` — Final Consensus Architecture, Visual Design System & Parallel DeepSeek Build Plan
+# `Preet` — Final Consensus Architecture, Visual Design System & Parallel DeepSeek Build Plan
 
 > **Status:** **CONSENSUS LOCKED** across **3 debate rounds** between **Neon low** (`google-agy-acp/gemini-4-neon-low`, Systems & Protocol Architect) and **Astra low** (`openai/gpt-6.3-astra#low`, Lead Design Engineer & Co-Architect), grounded in all 15/15 verified research reports in [raag_slim_deep_research_and_architecture.md](file:///Users/aashishpandey/.local/share/agy-profiles/helium7/brain/d3bd3c9a-adfb-49c0-b70a-98385e60418d/raag_slim_deep_research_and_architecture.md).  
 > **Scope:** Strictly read-only planning & specification. Zero files in `Raag` were modified, and `raag-slim/` has not been created yet.
@@ -9,26 +9,26 @@
 
 | Area | Final Locked Decision |
 |---|---|
-| **Core Language** | **Blood (`anomalyco/blood`, pinned `toolchain: "0.0.21"`)** using actual repo conventions: `workspace.blood`, `package.blood`, `.blood`. Compiler checksum recorded; no auto-upgrades on feature branches. |
+| **Core Language** | **Blood (`anomalyco/blood`, pinned `toolchain: "0.0.22"`)** using actual repo conventions: `workspace.blood`, `package.blood`, `.blood`. Compiler checksum recorded; no auto-upgrades on feature branches. |
 | **Zero Forbidden Deps** | **NO `yt-dlp`, NO Piped/Invidious, NO `rustypipe`, NO `ytmapi-rs`.** Owned InnerTube + QuickJS-NG C-FFI running hot-updatable `yt-dlp/ejs` bundle (SHA-256 verified). |
 | **TLS Security Rule** | `Http` defines `TlsBackend = BloodTls \| PlatformTls`. **`BloodTls` is tested first in P0** against the negative-cert fixture suite (**0 `false_accept` tolerance**). Any failure automatically disables cookie-bearing traffic on `BloodTls` and promotes `PlatformTls` FFI as the signed-in default until `BloodTls` passes 100%. Never ship an "allow insecure certs" toggle. |
-| **Desktop Clients** | **One per-user daemon (`raagd`)** over Unix domain socket (`0600` + `SO_PEERCRED`/`getpeereid`) / Windows named pipe (user-SID DACL + `PIPE_REJECT_REMOTE_CLIENTS`) using length-delimited **Protobuf v3** (~350 LOC hand-rolled codec). **NSH desktop** is the dependable reference graphical client while **Blood UI (`pkg/ui`)** graduates to default flagship **per OS** across 10 parity gates (IME, a11y, menus, virtual lists, scrolling, artwork/bg, lifecycle, queue, packaging). **TUI** & **CLI** are thin zero-business-state `raagd` clients. |
-| **Android Matrix & Host** | Explicit waiver: **`arm64-v8a`, `minSdk 28`+ only** (Blood `v0.0.21` emits `cdylib` only on Android, no `armeabi-v7a`, no `android-x64`). Package `libraag_core.so` in local **`raag-core.aar`** inside NSH Android + **thin Kotlin host** (Media3 + `boost_limiter.c`, ForegroundService/MediaSessionService, Keystore AES-256-GCM, ephemeral WebView cookie/BotGuard capture, durable SAF). Zero duplicated business logic in Kotlin. Escalate to `android:process=":core"` only if 2-week soak hits **≥1 Blood trap/50h** or **>2% crash-free drop**. |
+| **Desktop Clients** | **One per-user daemon (`preetd`)** over Unix domain socket (`0600` + `SO_PEERCRED`/`getpeereid`) / Windows named pipe (user-SID DACL + `PIPE_REJECT_REMOTE_CLIENTS`) using length-delimited **Protobuf v3** (~350 LOC hand-rolled codec). **NSH desktop** is the dependable reference graphical client while **Blood UI (`pkg/ui`)** graduates to default flagship **per OS** across 10 parity gates (IME, a11y, menus, virtual lists, scrolling, artwork/bg, lifecycle, queue, packaging). **TUI** & **CLI** are thin zero-business-state `preetd` clients. |
+| **Android Matrix & Host** | Explicit waiver: **`arm64-v8a`, `minSdk 28`+ only** (Blood `v0.0.22` emits `cdylib` only on Android, no `armeabi-v7a`, no `android-x64`). Package `libpreet_core.so` in local **`preet-core.aar`** inside NSH Android + **thin Kotlin host** (Media3 + `boost_limiter.c`, ForegroundService/MediaSessionService, Keystore AES-256-GCM, ephemeral WebView cookie/BotGuard capture, durable SAF). Zero duplicated business logic in Kotlin. Escalate to `android:process=":core"` only if 2-week soak hits **≥1 Blood trap/50h** or **>2% crash-free drop**. |
 | **0–200% Volume Boost** | **True `0.0–2.0` (+6.02 dB)** via shared C shim `boost_limiter.c` (Desktop `miniaudio` + Android Media3 `AudioProcessor`): **4× polyphase FIR oversampled true-peak detector**, **monotonic-deque sliding-window max** over **5 ms lookahead** (mathematically guarantees attack finishes before delayed peak), **−1.0 dBTP (`0.89125094`) ceiling**, 30 ms pre-gain smoothing, 150 ms release, stereo-linked, 0 alloc/lock/log in RT callback, device-switch clamp-before-unmute. Honestly capped at **100%** on non-PCM backends (e.g. NSH-only audio or video without limiter). |
 | **Presentation Latency** | `AudioOut` publishes **measured total presentation latency** (limiter lookahead + output buffer), compensated **exactly once** in `PlaybackAnchor` — zero double-compensation across lyric clock & seek bar. |
 | **Visual System** | **Astra's anti-slop editorial + `Kawarp` design system**: `SchemeRamp = [foundation, ambient_primary, ambient_secondary, active_ink]` + separate `accent_vivid` + **100% opacity solid `InkRamp`** (worst-case **4.67–9.12:1 dark / 5.21–12.80:1 light** — fixing `Raag`'s 1.56–3.76:1 bug!), `active_word`/`lit_words` (**`lit_chars` rejected** for Indic/Devanagari safety), `AmbientSeeds`, **Tier A→E rendering ladder** (Blood UI starts at **Tier B 96×54 texture** since `v.canvas` caps at 128 tris!), frosted glass ONLY on chrome panels (**zero blur in virtual lists**), opaque fallbacks, **adaptive grids + `Show all`** replacing horizontal desktop carousels. |
-| **Music-Video Watch** | Strictly `AuthMode::AnonymousOnly`, minimal Watch/captions/chapters only (NO Shorts/comments/storyboards). Native engine (`Media3` on Android; opt-in `libmpv` or external player on desktop) + **`VideoPresentationLease`** on `raagd` (one active video/audio owner). **Zero** `media_stage.rs` remux hack. |
+| **Music-Video Watch** | Strictly `AuthMode::AnonymousOnly`, minimal Watch/captions/chapters only (NO Shorts/comments/storyboards). Native engine (`Media3` on Android; opt-in `libmpv` or external player on desktop) + **`VideoPresentationLease`** on `preetd` (one active video/audio owner). **Zero** `media_stage.rs` remux hack. |
 | **Hard Cuts** | Listen Together + `room-relay`, LAN cast/DLNA/AirPlay, Stream Deck, `ytmapi-rs`/`rustypipe`/`HybridMusicProvider`, `lyrics_enrich.rs` phrase tables, `ATR` watchtime reporter, web preview/`nsh_preview`/fixtures, iOS host. |
 | **Kept Features (~80%)** | Full YTM + minimal YT watch, logged-in primary (cookie/WebView + paste; **dead TV OAuth hidden until live client passes canary**), SponsorBlock, RYD, OPML/NewPipe import, multi-source synced lyrics (YTM → LRCLIB → Better Lyrics), offline `.part` resumable downloads + quota + tags, local folders + sidecar `.lrc`, signed auto-updater, 0–200% boost, gorgeous dynamic bg + glass UI. |
 | **Build Order** | **4 concurrent vertical tracks (P0→P5)** with **Dual Milestones A (Local Flagship) & B (Provider Viability)** running in parallel so neither UI polish nor InnerTube viability blocks the other. |
 
 ---
 
-## 2. Unified Repository Layout (`raag-slim/`)
+## 2. Unified Repository Layout (`preet/`)
 
 ```text
-raag-slim/
-├── workspace.blood                     # Pin toolchain: "0.0.21"
+preet/
+├── workspace.blood                     # Pin toolchain: "0.0.22"
 ├── config/
 │   ├── client_matrix.json              # Ed25519-signed InnerTube client priority & policy
 │   ├── client_matrix.json.sig          # Detached Ed25519 signature (anti-rollback)
@@ -38,7 +38,7 @@ raag-slim/
 │       ├── themes.json                 # 4 declarative themes (studio, paper, nocturne, sleeve)
 │       └── editorial_palettes.json     # 6 fallback palettes (Terracotta..Graphite)
 ├── proto/
-│   └── raag_ipc.proto                  # Single wire schema (Daemon UDS/pipe + Android C ABI)
+│   └── preet_ipc.proto                 # Single wire schema (Daemon UDS/pipe + Android C ABI)
 ├── assets/
 │   └── ejs/yt.solver.lib.min.js        # Bundled fallback yt-dlp/ejs AST solver (Unlicense)
 ├── packages/
@@ -98,7 +98,7 @@ raag-slim/
 │   │   ├── boost_limiter.c             # 4× polyphase FIR, monotonic-deque 5ms LA, -1.0 dBTP
 │   │   ├── miniaudio_out.c             # Desktop RT callback + lock-free telemetry mailbox
 │   │   └── audio_ffi.blood             # Blood AudioOut layer + non-RT AudioLevels coordinator
-│   ├── daemon/                         # Desktop per-user daemon (`raagd`)
+│   ├── daemon/                         # Desktop per-user daemon (`preetd`)
 │   │   ├── package.blood
 │   │   ├── server.blood                # UDS (0600 + SO_PEERCRED) / Win named pipe (user-SID DACL)
 │   │   ├── session.blood               # Hello/Ready, epoch, seq, PlaybackAnchor, PresentationLease
@@ -149,12 +149,12 @@ raag-slim/
 7. **Vault + structured redactor:** Eliminate `RAAGV1` sibling key file; structured redactor scrubs `SID=`, `SAPISID=`, `__Secure-*`, JSON `"Authorization":`, any `Bearer <tok>`, `po_token`, and signed query params (`sig=`, `n=`, `pot=`, `expire=`) on *any* host.
 
 ### 3.3 Fail-Closed TLS Release Gate (CI-Blocking)
-Negative certificate fixtures executed against pinned Blood `=0.0.21` on every OS and every compiler bump:
+Negative certificate fixtures executed against pinned Blood `=0.0.22` on every OS and every compiler bump:
 - Untrusted/self-signed root, expired leaf, not-yet-valid, wrong hostname/SAN, `CA:FALSE` intermediate, broken signature, unknown critical extension, malformed cert, redirect credential isolation, TLS 1.2-only server (clean `NetErr::TlsUnsupported`, never downgrade).
 - **Rule:** **0 `false_accept` allowed.** Any failure automatically blocks cookie-bearing traffic on `BloodTls` and promotes `PlatformTls` FFI as the signed-in default.
 
 ### 3.4 Blood Trap-Safety & Crash Recovery
-- `raagd` runs separately from GUIs (auto-respawns <500 ms; UI crash never stops playback).
+- `preetd` runs separately from GUIs (auto-respawns <500 ms; UI crash never stops playback).
 - `bsqlite` WAL mode (`synchronous = NORMAL`), queue + `PlaybackAnchor` persisted every 5 s and on track change, `.part` downloads atomic rename.
 - Android starts in-process inside NSH APK; escalate to `android:process=":core"` if 2-week soak exceeds **≥1 trap/50h** or **>2% crash-free session drop**.
 
@@ -254,7 +254,7 @@ Negative certificate fixtures executed against pinned Blood `=0.0.21` on every O
 ### P0 — Foundation & Irreversible-Risk Spikes (3–7 days, up to 10 parallel workers)
 | Worker | Exclusive Ownership | Gate |
 |---|---|---|
-| **P0-01** | `workspace.blood`, `packages/contract/*`, `proto/raag_ipc.proto` | Pinned `=0.0.21`; frozen commands/revisions/visual types |
+| **P0-01** | `workspace.blood`, `packages/contract/*`, `proto/preet_ipc.proto` | Pinned `=0.0.22`; frozen commands/revisions/visual types |
 | **P0-02** | `packages/services/*` (all traits + deterministic mock layers) | Offline trait contract tests pass |
 | **P0-03** | `packages/services/http/` (**TLS negative-cert gate**) | 0 `false_accept` or auto-promote `PlatformTls` FFI |
 | **P0-04** | `packages/solver_ffi/*`, `config/solver_manifest.json` | QuickJS-NG solves fixture `n`+`sig` (<10s, ≤64 MB) |
@@ -278,7 +278,7 @@ Negative certificate fixtures executed against pinned Blood `=0.0.21` on every O
 - **Milestone B (Provider Viability):** Verified sign-in + Brand Accounts + catalog/search + authorized playback + sustained playback past 1 MiB + seek/cancel + honest access-denial/expired-session states.
 
 ### P3 — Feature Completion (Months 2–4)
-Parallel screen/feature workers (all consuming frozen `ui/` components): Home & Explore (adaptive grids + `Show all`), Search (IME-safe, 180 ms debounce), Library & Local Folders (durable SAF), Offline Downloads (`.part` resume + quota + tags), Multi-source Lyrics (YTM → LRCLIB → Better Lyrics), SponsorBlock (Undo skip) & RYD, Account/Settings/Integrations, **TUI** (commands, chords, F1 help, F12 redacted logs), Android Media3 lifecycle hardening, `raagd` recovery & perf.
+Parallel screen/feature workers (all consuming frozen `ui/` components): Home & Explore (adaptive grids + `Show all`), Search (IME-safe, 180 ms debounce), Library & Local Folders (durable SAF), Offline Downloads (`.part` resume + quota + tags), Multi-source Lyrics (YTM → LRCLIB → Better Lyrics), SponsorBlock (Undo skip) & RYD, Account/Settings/Integrations, **TUI** (commands, chords, F1 help, F12 redacted logs), Android Media3 lifecycle hardening, `preetd` recovery & perf.
 
 ### P4 — Extended Features & Remaining Clients
 Minimal anonymous-only music-video Watch (`VideoPresentationLease`, Media3 Android / opt-in `libmpv` desktop), captions & chapters, OPML/NewPipe import preview, Ed25519 signed updater, thin CLI (`--show-source`, `-i <json>`, `probe`), per-OS Blood UI graduation checks.

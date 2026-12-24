@@ -74,12 +74,38 @@ pub enum CliCommand {
     ShowSource,
     Replay { input: str },
     Probe,
+    ImportPreview { payload: str },
+    ImportApply { plan_id: str, plan_hash: str, payload: str },
+    UpdateStatus,
+    UpdateChannel { channel: str },
+    UpdatePolicy { policy: str },
     Version,
     Help,
 }
 
 pub service DaemonClient {
     fn send_command(cmd: CliCommand) -> str fails { preet_contract.ParseErr }
+}
+
+pub fn format_import_preview(payload: str) -> str fails { preet_contract.ParseErr } {
+    let trimmed = payload.trim()
+    let fmt: preet_features.ImportFormat = if trimmed.starts_with("{") { .NewPipe } else { .Opml }
+    let plan = preet_features.build_import_plan(trimmed, fmt)?
+    let kind_tag = preet_features.import_source_kind_tag(fmt)
+    "import preview: plan_id=${plan.import_plan_id} plan_hash=${plan.plan_hash} format=${kind_tag} items=${plan.entries.len()} duplicates=${plan.duplicate_count}"
+}
+
+pub fn format_import_apply(
+    plan_id: str,
+    plan_hash: str,
+    payload: str,
+    existing_keys: [str],
+) -> str fails { preet_contract.ParseErr } {
+    let trimmed = payload.trim()
+    let fmt: preet_features.ImportFormat = if trimmed.starts_with("{") { .NewPipe } else { .Opml }
+    let plan = preet_features.build_import_plan(trimmed, fmt)?
+    let committed = preet_features.commit_import_plan(plan, plan_id, plan_hash, existing_keys)?
+    "import applied: plan_id=${committed.import_plan_id} inserted=${committed.inserted.len()} skipped=${committed.skipped_existing}"
 }
 
 pub layer DaemonClient.Mock: DaemonClient {
@@ -105,6 +131,11 @@ pub layer DaemonClient.Mock: DaemonClient {
                 "ok: replay ${n} bytes"
             },
             CliCommand.Probe => "probe: ok",
+            CliCommand.ImportPreview { payload } => format_import_preview(payload)?,
+            CliCommand.ImportApply { plan_id, plan_hash, payload } => format_import_apply(plan_id, plan_hash, payload, [])?,
+            CliCommand.UpdateStatus => "update: channel=stable policy=auto phase=idle",
+            CliCommand.UpdateChannel { channel } => "ok: update channel ${channel}",
+            CliCommand.UpdatePolicy { policy } => "ok: update policy ${policy}",
             CliCommand.Version => "preet ${CLI_VERSION}",
             CliCommand.Help => format_help(),
         }
@@ -174,6 +205,32 @@ priv fn parse_replay_json(raw: str) -> str fails { preet_contract.ParseErr } {
         fail parse_err("input", "offline replay JSON exceeds 1 MiB limit")
     }
     let bytes = std.bytes.of_str(trimmed)
+    let depth: u64 = 0
+    let in_str = false
+    let escaped = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else if b == 34u8 {
+            in_str = true
+        } else if b == 123u8 || b == 91u8 {
+            depth = depth + 1
+            if depth > 128 {
+                fail parse_err("input", "offline replay JSON nesting exceeds maximum depth")
+            }
+        } else if b == 125u8 || b == 93u8 {
+            if depth > 0 {
+                depth = depth - 1
+            }
+        }
+    }
     let probe = std.json.Cursor.new(bytes.view_of())
     probe.skip_value() catch {
         std.json.Bad { .. } => fail parse_err("input", "offline replay input must be valid JSON"),
@@ -230,6 +287,9 @@ fn skip_ws(input: str, start: u64) -> u64 {
 }
 
 fn skip_until_delim(input: str, start: u64) -> u64 {
+    if match_ascii_ci(input, start, "[redacted]") {
+        return start + 10
+    }
     loop (i: u64 = start) {
         if i >= input.len() || is_redact_delim(input.byte(i)) {
             break i
@@ -291,20 +351,26 @@ fn secret_header_colon_after(input: str, pos: u64) -> u64 {
 fn secret_kv_key_len(input: str, pos: u64) -> u64 {
     let key_len: u64 =
         if match_ascii_ci(input, pos, "proxy-authorization") { 19 }
+        else if match_ascii_ci(input, pos, "x-goog-signature") { 16 }
         else if match_ascii_ci(input, pos, "authorization") { 13 }
-        else if match_ascii_ci(input, pos, "sapisid") { 7 }
-        else if match_ascii_ci(input, pos, "apisid") { 6 }
-        else if match_ascii_ci(input, pos, "cookies") { 7 }
-        else if match_ascii_ci(input, pos, "cookie") { 6 }
+        else if match_ascii_ci(input, pos, "login_info") { 10 }
+        else if match_ascii_ci(input, pos, "signature") { 9 }
         else if match_ascii_ci(input, pos, "po_token") { 8 }
+        else if match_ascii_ci(input, pos, "sapisid") { 7 }
+        else if match_ascii_ci(input, pos, "papisid") { 7 }
+        else if match_ascii_ci(input, pos, "cookies") { 7 }
         else if match_ascii_ci(input, pos, "potoken") { 7 }
+        else if match_ascii_ci(input, pos, "api_key") { 7 }
+        else if match_ascii_ci(input, pos, "apisid") { 6 }
+        else if match_ascii_ci(input, pos, "cookie") { 6 }
         else if match_ascii_ci(input, pos, "bearer") { 6 }
+        else if match_ascii_ci(input, pos, "expire") { 6 }
+        else if match_ascii_ci(input, pos, "sidcc") { 5 }
         else if match_ascii_ci(input, pos, "hsid") { 4 }
         else if match_ascii_ci(input, pos, "ssid") { 4 }
-        else if match_ascii_ci(input, pos, "sid") { 3 }
-        else if match_ascii_ci(input, pos, "signature") { 9 }
+        else if match_ascii_ci(input, pos, "lsid") { 4 }
         else if match_ascii_ci(input, pos, "lsig") { 4 }
-        else if match_ascii_ci(input, pos, "expire") { 6 }
+        else if match_ascii_ci(input, pos, "sid") { 3 }
         else if match_ascii_ci(input, pos, "sig") { 3 }
         else if match_ascii_ci(input, pos, "pot") { 3 }
         else { 0 }
@@ -323,9 +389,44 @@ fn secret_kv_key_len(input: str, pos: u64) -> u64 {
     }
 }
 
+fn secret_json_quoted_key_len(input: str, pos: u64) -> u64 {
+    if match_ascii_ci(input, pos, "\"__secure-") || match_ascii_ci(input, pos, "\"__host-") {
+        let close = skip_json_string_end(input, pos + 1)
+        if close < input.len() && input.byte(close) == 34 {
+            return (close + 1) - pos
+        }
+        return 0
+    }
+    if match_ascii_ci(input, pos, "\"proxy-authorization\"") { 21 }
+    else if match_ascii_ci(input, pos, "\"x-goog-signature\"") { 18 }
+    else if match_ascii_ci(input, pos, "\"authorization\"") { 15 }
+    else if match_ascii_ci(input, pos, "\"set-cookie\"") { 12 }
+    else if match_ascii_ci(input, pos, "\"login_info\"") { 12 }
+    else if match_ascii_ci(input, pos, "\"signature\"") { 11 }
+    else if match_ascii_ci(input, pos, "\"po_token\"") { 10 }
+    else if match_ascii_ci(input, pos, "\"sapisid\"") { 9 }
+    else if match_ascii_ci(input, pos, "\"papisid\"") { 9 }
+    else if match_ascii_ci(input, pos, "\"cookies\"") { 9 }
+    else if match_ascii_ci(input, pos, "\"potoken\"") { 9 }
+    else if match_ascii_ci(input, pos, "\"api_key\"") { 9 }
+    else if match_ascii_ci(input, pos, "\"apisid\"") { 8 }
+    else if match_ascii_ci(input, pos, "\"cookie\"") { 8 }
+    else if match_ascii_ci(input, pos, "\"bearer\"") { 8 }
+    else if match_ascii_ci(input, pos, "\"sidcc\"") { 7 }
+    else if match_ascii_ci(input, pos, "\"hsid\"") { 6 }
+    else if match_ascii_ci(input, pos, "\"ssid\"") { 6 }
+    else if match_ascii_ci(input, pos, "\"lsid\"") { 6 }
+    else if match_ascii_ci(input, pos, "\"lsig\"") { 6 }
+    else if match_ascii_ci(input, pos, "\"sid\"") { 5 }
+    else if match_ascii_ci(input, pos, "\"sig\"") { 5 }
+    else if match_ascii_ci(input, pos, "\"pot\"") { 5 }
+    else { 0 }
+}
+
 // Structured redactor for CLI errors, args, and log output.
 // Scrubs cookie headers/keys, SAPISID*, Authorization/Bearer, po_token,
 // and signed query parameters on any host while preserving benign text.
+// Guaranteed idempotent: redact_secrets(redact_secrets(x)) == redact_secrets(x).
 pub fn redact_secrets(input: str) -> str {
     if input.is_empty() {
         return ""
@@ -346,37 +447,28 @@ pub fn redact_secrets(input: str) -> str {
             }
         }
 
-        if at_boundary && match_ascii_ci(input, i, "bearer") {
-            let after_scheme = i + 6
-            if after_scheme < input.len() && is_space_byte(input.byte(after_scheme)) {
-                let val_start = skip_ws(input, after_scheme)
-                out.push_str(input[i..val_start])
-                out.push_str(REDACTED_TEXT)
-                i = skip_until_delim(input, val_start)
-                continue
-            }
-        }
-        if at_boundary && match_ascii_ci(input, i, "sapisidhash") {
-            let after_scheme = i + 11
-            if after_scheme < input.len() && is_space_byte(input.byte(after_scheme)) {
-                let val_start = skip_ws(input, after_scheme)
-                out.push_str(input[i..val_start])
-                out.push_str(REDACTED_TEXT)
-                i = skip_until_delim(input, val_start)
-                continue
+        if at_boundary {
+            let scheme_len: u64 =
+                if match_ascii_ci(input, i, "sapisid1phash") { 13 }
+                else if match_ascii_ci(input, i, "sapisid3phash") { 13 }
+                else if match_ascii_ci(input, i, "sapisidhash") { 11 }
+                else if match_ascii_ci(input, i, "bearer") { 6 }
+                else if match_ascii_ci(input, i, "basic") { 5 }
+                else { 0 }
+            if scheme_len > 0 {
+                let after_scheme = i + scheme_len
+                if after_scheme < input.len() && is_space_byte(input.byte(after_scheme)) {
+                    let val_start = skip_ws(input, after_scheme)
+                    out.push_str(input[i..val_start])
+                    out.push_str(REDACTED_TEXT)
+                    i = skip_until_delim(input, val_start)
+                    continue
+                }
             }
         }
 
         if input.byte(i) == 34 {
-            let matched_key: u64 =
-                if match_ascii_ci(input, i, "\"proxy-authorization\"") { 21 }
-                else if match_ascii_ci(input, i, "\"authorization\"") { 15 }
-                else if match_ascii_ci(input, i, "\"set-cookie\"") { 12 }
-                else if match_ascii_ci(input, i, "\"cookie\"") { 8 }
-                else if match_ascii_ci(input, i, "\"po_token\"") { 10 }
-                else if match_ascii_ci(input, i, "\"potoken\"") { 9 }
-                else if match_ascii_ci(input, i, "\"sapisid\"") { 9 }
-                else { 0 }
+            let matched_key = secret_json_quoted_key_len(input, i)
             if matched_key > 0 {
                 let after_key = skip_ws(input, i + matched_key)
                 if after_key < input.len() && input.byte(after_key) == 58 {
@@ -399,8 +491,12 @@ pub fn redact_secrets(input: str) -> str {
         }
 
         if at_boundary {
-            if match_ascii_ci(input, i, "__secure-") {
-                let eq = loop (j: u64 = i + 9) {
+            let prefix_len: u64 =
+                if match_ascii_ci(input, i, "__secure-") { 9 }
+                else if match_ascii_ci(input, i, "__host-") { 7 }
+                else { 0 }
+            if prefix_len > 0 {
+                let eq = loop (j: u64 = i + prefix_len) {
                     if j >= input.len() {
                         break input.len()
                     }
@@ -436,17 +532,39 @@ pub fn redact_secrets(input: str) -> str {
     out.to_str() catch { std.Malformed { .. } => REDACTED_TEXT }
 }
 
+fn contains_ascii_ci(text: str, needle_lower: str) -> bool {
+    let n = needle_lower.len()
+    if n == 0 || text.len() < n {
+        return false
+    }
+    let limit = text.len() - n + 1
+    for i in 0..limit {
+        if match_ascii_ci(text, i, needle_lower) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn contains_secret_marker(text: str) -> bool {
-    text.contains("SAPISID") || text.contains("sapisid")
-        || text.contains("APISID") || text.contains("apisid")
-        || text.contains("Cookie") || text.contains("cookie")
-        || text.contains("Authorization") || text.contains("authorization")
-        || text.contains("Bearer") || text.contains("bearer")
-        || text.contains("po_token") || text.contains("poToken") || text.contains("potoken")
-        || text.contains("__Secure-") || text.contains("__secure-")
-        || text.contains("signature=") || text.contains("signature:")
-        || text.contains("sig=") || text.contains("pot=")
-        || text.contains("SID=") || text.contains("sid=")
+    contains_ascii_ci(text, "sapisid")
+        || contains_ascii_ci(text, "apisid")
+        || contains_ascii_ci(text, "papisid")
+        || contains_ascii_ci(text, "login_info")
+        || contains_ascii_ci(text, "cookie")
+        || contains_ascii_ci(text, "authorization")
+        || contains_ascii_ci(text, "bearer")
+        || contains_ascii_ci(text, "po_token")
+        || contains_ascii_ci(text, "potoken")
+        || contains_ascii_ci(text, "__secure-")
+        || contains_ascii_ci(text, "__host-")
+        || contains_ascii_ci(text, "signature=")
+        || contains_ascii_ci(text, "signature:")
+        || contains_ascii_ci(text, "sig=")
+        || contains_ascii_ci(text, "pot=")
+        || contains_ascii_ci(text, "sid=")
+        || contains_ascii_ci(text, "hsid=")
+        || contains_ascii_ci(text, "ssid=")
 }
 
 priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
@@ -610,6 +728,73 @@ pub fn parse_args(args: [str]) -> CliCommand fails { preet_contract.ParseErr } {
                 }
             }
         },
+        "import" => {
+            if args.len() < 3 {
+                fail parse_err("import", "expected 'import --preview <payload>' or 'import apply <plan_id> <plan_hash> <payload>'")
+            }
+            match args[1] {
+                "--preview" => {
+                    expect_no_extra_args(args, 3, "import")?
+                    let payload = args[2].trim()
+                    if payload.is_empty() {
+                        fail parse_err("import", "missing OPML or NewPipe import payload")
+                    }
+                    let _ = format_import_preview(payload)?
+                    CliCommand.ImportPreview { payload: payload.clone() }
+                },
+                "apply" => {
+                    if args.len() < 5 {
+                        fail parse_err("import", "expected 'import apply <plan_id> <plan_hash> <payload>'")
+                    }
+                    expect_no_extra_args(args, 5, "import")?
+                    let plan_id = args[2].trim()
+                    let plan_hash = args[3].trim()
+                    let payload = args[4].trim()
+                    if plan_id.is_empty() || plan_hash.is_empty() || payload.is_empty() {
+                        fail parse_err("import", "missing plan_id, plan_hash, or import payload")
+                    }
+                    CliCommand.ImportApply {
+                        plan_id: plan_id.clone(),
+                        plan_hash: plan_hash.clone(),
+                        payload: payload.clone(),
+                    }
+                },
+                _ => fail parse_err("import", "unknown import subcommand (expected --preview or apply)"),
+            }
+        },
+        "update" => {
+            if args.len() == 1 {
+                CliCommand.UpdateStatus
+            } else {
+                match args[1] {
+                    "status" => {
+                        expect_no_extra_args(args, 2, "update")?
+                        CliCommand.UpdateStatus
+                    },
+                    "channel" => {
+                        if args.len() < 3 {
+                            fail parse_err("update", "missing update channel (stable or nightly)")
+                        }
+                        expect_no_extra_args(args, 3, "update")?
+                        match args[2] {
+                            "stable" | "nightly" => CliCommand.UpdateChannel { channel: args[2].clone() },
+                            _ => fail parse_err("update", "update channel must be stable or nightly"),
+                        }
+                    },
+                    "policy" => {
+                        if args.len() < 3 {
+                            fail parse_err("update", "missing update policy (auto or manual-only)")
+                        }
+                        expect_no_extra_args(args, 3, "update")?
+                        match args[2] {
+                            "auto" | "manual-only" => CliCommand.UpdatePolicy { policy: args[2].clone() },
+                            _ => fail parse_err("update", "update policy must be auto or manual-only"),
+                        }
+                    },
+                    _ => fail parse_err("update", "unknown update subcommand (expected status, channel, or policy)"),
+                }
+            }
+        },
         "version" | "--version" | "-V" => {
             expect_no_extra_args(args, 1, "version")?
             CliCommand.Version
@@ -634,7 +819,7 @@ pub fn dispatch(cmd: CliCommand) -> str needs { DaemonClient } fails { preet_con
 }
 
 pub fn format_help() -> str {
-    "preet ${CLI_VERSION} — thin CLI for preetd\n\nCommands:\n  play              Resume playback\n  pause             Pause playback\n  toggle            Toggle play/pause\n  next              Next track\n  prev              Previous track\n  seek <ms>         Seek to position in milliseconds\n  volume <0..200>   Set volume percent (0-200% limiter range)\n  status            Show current player status\n  --show-source     Show resolved playback source metadata\n  -i <json>         Replay captured JSON offline\n  probe             Probe daemon transport and capabilities\n  queue [list]      List queued tracks\n  queue clear       Clear playback queue\n  theme [list]      List built-in and community themes\n  theme get         Show active theme\n  theme set <id>    Set active theme\n  theme palette <p> Override editorial palette\n  version           Show CLI version\n  help              Show this help"
+    "preet ${CLI_VERSION} — thin CLI for preetd\n\nCommands:\n  play                                Resume playback\n  pause                               Pause playback\n  toggle                              Toggle play/pause\n  next                                Next track\n  prev                                Previous track\n  seek <ms>                           Seek to position in milliseconds\n  volume <0..200>                     Set volume percent (0-200% limiter range)\n  status                              Show current player status\n  --show-source                       Show resolved playback source metadata\n  -i <json>                           Replay captured JSON offline\n  probe                               Probe daemon transport and capabilities\n  import --preview <payload>          Preview OPML/NewPipe import plan (N33)\n  import apply <id> <hash> <payload>  Commit immutable OPML/NewPipe import plan\n  update [status]                     Show updater channel, policy, and phase\n  update channel <stable|nightly>     Set update release channel\n  update policy <auto|manual-only>    Set update check policy (preserves channel)\n  queue [list]                        List queued tracks\n  queue clear                         Clear playback queue\n  theme [list]                        List built-in and community themes\n  theme get                           Show active theme\n  theme set <id>                      Set active theme\n  theme palette <p>                   Override editorial palette\n  version                             Show CLI version\n  help                                Show this help"
 }
 
 priv fn status_label(status: preet_contract.PlayerStatus) -> str {

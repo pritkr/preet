@@ -5,4 +5,12 @@ Package {
     deps: [
         Dep { name: "preet_contract", source: .Path { path: "../../contract" }, caps: [] }
     ]
+    ffi: Ffi {
+        symbols: ["preet_http_*"]
+        common: Link {
+            c_sources: ["curl_tls_shim.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
+    }
 }

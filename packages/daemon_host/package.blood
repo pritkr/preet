@@ -9,6 +9,7 @@ Package {
         Dep { name: "preet_db_schema", source: .Path { path: "../core/db_schema" } }
         Dep { name: "preet_cli", source: .Path { path: "../../clients/cli" } }
         Dep { name: "preet_queue", source: .Path { path: "../core/queue" } }
+        Dep { name: "preet_features", source: .Path { path: "../core/features" } }
     ]
     caps: []
 }
