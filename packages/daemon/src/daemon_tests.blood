@@ -1,0 +1,719 @@
+namespace preet_daemon;
+
+priv fn hello(kind: preet_contract.ClientKind, subscribe_audio_levels: bool) -> preet_contract.HelloRequest {
+    preet_contract.HelloRequest {
+        supported_versions: [PROTOCOL_VERSION],
+        client_kind: kind,
+        known_epoch: .None,
+        last_sequence: .None,
+        subscribe_audio_levels: subscribe_audio_levels,
+    }
+}
+
+test "codec wire roundtrip and unknown field skipping" {
+    let w = std.bytes.Writer.new()
+    push_u64_field(mut w, 1, 300)
+    push_str_field(mut w, 2, "hello")
+    push_bool_field(mut w, 3, true)
+    push_fixed32_field(mut w, 4, 0x12345678)
+    push_fixed64_field(mut w, 5, 0x1122334455667788)
+    let r = WireReader.new(w.view_of())
+
+    let t1 = read_tag(mut r)?
+    assert t1.field_number == 1
+    assert t1.wire_type == WireType.Varint
+    assert read_u64(mut r)? == 300
+
+    let t2 = read_tag(mut r)?
+    assert t2.field_number == 2
+    assert t2.wire_type == WireType.LengthDelimited
+    let text = read_bytes(mut r)?
+    assert text.len() == 5
+    assert text[0] == 104
+    assert text[1] == 101
+    assert text[4] == 111
+
+    let t3 = read_tag(mut r)?
+    assert t3.field_number == 3
+    assert read_bool(mut r)? == true
+
+    let t4 = read_tag(mut r)?
+    assert t4.field_number == 4
+    assert t4.wire_type == WireType.Fixed32
+    assert read_fixed32(mut r)? == 0x12345678
+
+    let t5 = read_tag(mut r)?
+    assert t5.field_number == 5
+    assert t5.wire_type == WireType.Fixed64
+    assert read_fixed64(mut r)? == 0x1122334455667788
+    assert r.is_empty()
+
+    let w2 = std.bytes.Writer.new()
+    push_u64_field(mut w2, 7, 42)
+    push_str_field(mut w2, 2, "ok")
+    let r2 = WireReader.new(w2.view_of())
+    skip_unknown_field(mut r2)?
+    let t6 = read_tag(mut r2)?
+    assert t6.field_number == 2
+    let ok = read_bytes(mut r2)?
+    assert ok.len() == 2
+    assert ok[0] == 111
+    assert ok[1] == 107
+    assert r2.is_empty()
+}
+
+test "codec rejects malformed varints and tags" {
+    let overflow_bytes: [u8; 11] = [128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1]
+    let r1 = WireReader.new(overflow_bytes)
+    let overflow_kind = try {
+        let _ = read_varint(mut r1)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert overflow_kind == preet_contract.IpcErrKind.MalformedFrame
+
+    let truncated: [u8; 1] = [128]
+    let r2 = WireReader.new(truncated)
+    let truncated_kind = try {
+        let _ = read_varint(mut r2)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert truncated_kind == preet_contract.IpcErrKind.MalformedFrame
+
+    let bad_wire: [u8; 1] = [14]
+    let r3 = WireReader.new(bad_wire)
+    let wire_kind = try {
+        let _ = read_tag(mut r3)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert wire_kind == preet_contract.IpcErrKind.MalformedFrame
+
+    let zero_field: [u8; 1] = [0]
+    let r4 = WireReader.new(zero_field)
+    let field_kind = try {
+        let _ = read_tag(mut r4)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert field_kind == preet_contract.IpcErrKind.MalformedFrame
+
+    let r5 = WireReader.new([5, 1])
+    let len_kind = try {
+        let _ = read_bytes(mut r5)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert len_kind == preet_contract.IpcErrKind.MalformedFrame
+}
+
+test "codec frame roundtrip is streaming" {
+    let payload: [u8; 3] = [1, 2, 3]
+    let framed = frame(payload)?
+    assert framed.len() == 7
+    assert framed[0] == 3
+    assert framed[1] == 0
+    assert framed[2] == 0
+    assert framed[3] == 0
+    let first = unframe(framed)?
+    assert first.consumed == 7
+    assert first.payload.len() == 3
+    assert first.payload[0] == 1
+    assert first.payload[2] == 3
+
+    let a = frame([10, 11])?
+    let b = frame([12, 13, 14])?
+    let stream: Vec<u8> = Vec.with_capacity(a.len() + b.len())
+    stream.push_bytes(a)
+    stream.push_bytes(b)
+    let one = unframe(stream)?
+    assert one.consumed == 6
+    assert one.payload.len() == 2
+    let tail = stream.view_of()[one.consumed..]
+    let two = unframe(tail)?
+    assert two.consumed == 7
+    assert two.payload.len() == 3
+    assert two.payload[0] == 12
+    assert two.payload[2] == 14
+}
+
+test "codec rejects oversized and truncated frames" {
+    let header_plus_one: [u8; 4] = [1, 0, 16, 0] // 1,048,577 LE
+    let oversized = try {
+        let _ = unframe(header_plus_one)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert oversized == preet_contract.IpcErrKind.FrameTooLarge
+
+    let huge: Vec<u8> = Vec.filled(MAX_CONTROL_FRAME_BYTES + 1, 0)
+    let encoder_oversized = try {
+        let _ = frame(huge)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert encoder_oversized == preet_contract.IpcErrKind.FrameTooLarge
+
+    let short_header = try {
+        let _ = unframe([1, 2, 3])?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert short_header == preet_contract.IpcErrKind.MalformedFrame
+
+    let short_payload: [u8; 6] = [5, 0, 0, 0, 1, 2]
+    let truncated = try {
+        let _ = unframe(short_payload)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert truncated == preet_contract.IpcErrKind.MalformedFrame
+}
+
+test "hello ready handshake and version mismatch" {
+    let s = DaemonSession.new()
+    assert s.epoch == 1
+    assert s.seq == 0
+    let h1 = handshake(mut s, hello(preet_contract.ClientKind.BloodUi, false))?
+    assert h1.client_id == 1
+    assert h1.ready.protocol_version == PROTOCOL_VERSION
+    assert h1.ready.epoch == 1
+    assert h1.ready.seq == 1
+    assert h1.ready.audio_caps.has_limiter
+    assert h1.ready.queue.queue_rev == 1
+
+    let bad_hello = preet_contract.HelloRequest {
+        supported_versions: [999],
+        client_kind: preet_contract.ClientKind.Cli,
+        known_epoch: .None,
+        last_sequence: .None,
+        subscribe_audio_levels: false,
+    }
+    let mismatch = try {
+        let _ = handshake(mut s, bad_hello)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert mismatch == preet_contract.IpcErrKind.VersionMismatch
+    assert client_count(s) == 1
+}
+
+test "monotonic epoch and sequence on events" {
+    let s = DaemonSession.new()
+    let h = handshake(mut s, hello(preet_contract.ClientKind.Tui, false))?
+    let e1 = emit_event(mut s, preet_contract.Event.LyricsChanged { document_revision: 1 })
+    let e2 = emit_event(mut s, preet_contract.Event.LyricsChanged { document_revision: 2 })
+    assert e1.epoch == h.ready.epoch
+    assert e1.seq > h.ready.seq
+    assert e2.seq > e1.seq
+    let next_epoch = rotate_epoch(mut s)
+    assert next_epoch == 2
+    assert s.seq == 0
+    let e3 = emit_event(mut s, preet_contract.Event.LyricsChanged { document_revision: 3 })
+    assert e3.epoch == 2
+    assert e3.seq == 1
+}
+
+test "two clients share one session queue and revision fence" {
+    let s = DaemonSession.new()
+    let a = handshake(mut s, hello(preet_contract.ClientKind.BloodUi, false))?
+    let b = handshake(mut s, hello(preet_contract.ClientKind.NshAndroid, false))?
+    assert a.client_id != b.client_id
+    assert client_count(s) == 2
+    assert a.ready.epoch == b.ready.epoch
+    assert b.ready.seq > a.ready.seq
+    assert a.ready.queue.queue_rev == b.ready.queue.queue_rev
+    assert client_state(s, a.client_id) is .Some(_)
+    assert client_state(s, b.client_id) is .Some(_)
+
+    let start_rev = a.ready.queue.queue_rev
+    let fresh_rev = commit_queue_mutation(mut s, preet_contract.QueueMutation.Clear { expected_queue_rev: start_rev })?
+    assert fresh_rev == start_rev + 1
+    assert s.queue.queue_rev == fresh_rev
+    assert s.revisions.queue_rev == fresh_rev
+    assert queue_snapshot(s).queue_rev == fresh_rev
+
+    // Client B still holds the stale revision and is fenced out.
+    let conflict = try {
+        let _ = commit_queue_mutation(mut s, preet_contract.QueueMutation.Clear { expected_queue_rev: start_rev })?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert conflict == preet_contract.IpcErrKind.QueueRevisionConflict
+
+    // With the refreshed revision, client B advances the same shared queue.
+    let next_rev = commit_queue_mutation(mut s, preet_contract.QueueMutation.Clear { expected_queue_rev: fresh_rev })?
+    assert next_rev == fresh_rev + 1
+    assert s.queue.queue_rev == next_rev
+    assert s.revisions.queue_rev == next_rev
+
+    let bad_mutation = preet_contract.QueueMutation.Append {
+        expected_queue_rev: start_rev,
+        tracks: [],
+    }
+    let append_conflict = try {
+        let _ = commit_queue_mutation(mut s, bad_mutation)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert append_conflict == preet_contract.IpcErrKind.QueueRevisionConflict
+}
+
+test "video presentation lease has a single active owner" {
+    let s = DaemonSession.new()
+    let a = handshake(mut s, hello(preet_contract.ClientKind.BloodUi, false))?
+    let b = handshake(mut s, hello(preet_contract.ClientKind.NshDesktop, false))?
+    assert active_video_lease(s).is_none()
+
+    let lease_a = acquire_video_lease(mut s, a.client_id, "video-a")?
+    assert lease_a == 1
+    assert active_video_lease(s).is_some()
+
+    let denied = try {
+        let _ = acquire_video_lease(mut s, b.client_id, "video-b")?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert denied == preet_contract.IpcErrKind.LeaseDenied
+
+    let wrong_owner = try {
+        release_video_lease(mut s, b.client_id, lease_a)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert wrong_owner == preet_contract.IpcErrKind.LeaseDenied
+
+    let wrong_id = try {
+        release_video_lease(mut s, a.client_id, 999)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert wrong_id == preet_contract.IpcErrKind.LeaseDenied
+
+    release_video_lease(mut s, a.client_id, lease_a)?
+    assert active_video_lease(s).is_none()
+
+    let lease_b = acquire_video_lease(mut s, b.client_id, "video-b")?
+    assert lease_b == 2
+    let active = active_video_lease(s)
+    if active is .Some(lease) {
+        assert lease.lease_id == lease_b
+        assert lease.owner_client_id == b.client_id
+        assert lease.video_id == "video-b"
+    } else {
+        assert false
+    }
+
+    let double_release = try {
+        release_video_lease(mut s, b.client_id, lease_b)?
+        release_video_lease(mut s, b.client_id, lease_b)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert double_release == preet_contract.IpcErrKind.LeaseDenied
+}
+
+test "audio levels are opt-in and zero unless playing" {
+    let s = DaemonSession.new()
+    let a = handshake(mut s, hello(preet_contract.ClientKind.BloodUi, true))?
+    let b = handshake(mut s, hello(preet_contract.ClientKind.Cli, false))?
+    assert audio_levels_hz(s, a.client_id)? == 0
+    set_player_status(mut s, preet_contract.PlayerStatus.Playing)
+    assert audio_levels_hz(s, a.client_id)? == AUDIO_LEVELS_HZ
+    assert audio_levels_hz(s, b.client_id)? == 0
+
+    set_audio_levels_subscription(mut s, b.client_id, true)?
+    assert audio_levels_hz(s, b.client_id)? == AUDIO_LEVELS_HZ
+    set_player_status(mut s, preet_contract.PlayerStatus.Paused)
+    assert audio_levels_hz(s, a.client_id)? == 0
+    assert audio_levels_hz(s, b.client_id)? == 0
+
+    set_player_status(mut s, preet_contract.PlayerStatus.Playing)
+    set_audio_levels_subscription(mut s, a.client_id, false)?
+    assert audio_levels_hz(s, a.client_id)? == 0
+    assert audio_levels_hz(s, b.client_id)? == AUDIO_LEVELS_HZ
+
+    let unknown: u64 = try {
+        let _ = audio_levels_hz(s, 999)?
+        0
+    } catch {
+        preet_contract.IpcErr { kind, .. } => match kind {
+            preet_contract.IpcErrKind.Disconnected => 1,
+            _ => 0,
+        }
+    }
+    assert unknown == 1
+}
+
+test "transport configs, permissions and peer policies" {
+    let endpoint = socket_path("/tmp/preet")
+    assert endpoint.ends_with("preetd.sock")
+    let lock = single_instance_lock_path("/tmp/preet")
+    assert lock.ends_with("preetd.lock")
+    assert lock_path("/tmp/preet").ends_with("preetd.lock")
+    assert UNIX_SOCKET_MODE == 384
+    assert UNIX_PEER_CRED_MECHANISM.contains("SO_PEERCRED")
+    assert UNIX_PEER_CRED_MECHANISM.contains("getpeereid")
+
+    let unix_cfg = unix_transport_config("/tmp/preet")
+    assert unix_cfg.kind == TransportKind.UnixDomainSocket
+    assert unix_cfg.socket_mode == UNIX_SOCKET_MODE
+    assert unix_cfg.require_same_uid_peer
+    assert !unix_cfg.reject_remote_clients
+    validate_transport_config(unix_cfg)?
+    validate_unix_socket_mode(UNIX_SOCKET_MODE)?
+    verify_unix_peer(501, 501)?
+
+    let bad_mode = try {
+        validate_unix_socket_mode(0x1a4)? // 0644: group/other readable
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert bad_mode == preet_contract.IpcErrKind.UnauthorizedPeer
+
+    let bad_peer = try {
+        verify_unix_peer(502, 501)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert bad_peer == preet_contract.IpcErrKind.UnauthorizedPeer
+
+    let win_cfg = windows_transport_config("preetd", "/tmp/preet/preetd.lock")
+    assert win_cfg.kind == TransportKind.WindowsNamedPipe
+    assert win_cfg.endpoint.ends_with("preetd")
+    assert win_cfg.reject_remote_clients
+    assert win_cfg.require_same_uid_peer
+    validate_transport_config(win_cfg)?
+    verify_windows_pipe_flags(PIPE_REJECT_REMOTE_CLIENTS)?
+    assert PIPE_REJECT_REMOTE_CLIENTS == 8
+
+    let bad_flags = try {
+        verify_windows_pipe_flags(0)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert bad_flags == preet_contract.IpcErrKind.UnauthorizedPeer
+
+    let sddl = windows_pipe_dacl_sddl("S-1-5-21-1-2-3-1000")
+    assert sddl.starts_with("D:P(A;;GA;;;")
+    assert sddl.contains("S-1-5-21-1-2-3-1000")
+}
+
+test "codec empty frame roundtrip and empty input" {
+    let empty = frame([])?
+    assert empty.len() == 4
+    assert empty[0] == 0
+    assert empty[1] == 0
+    assert empty[2] == 0
+    assert empty[3] == 0
+
+    let decoded = unframe(empty)?
+    assert decoded.consumed == FRAME_HEADER_BYTES
+    assert decoded.payload.is_empty()
+
+    let kind = try {
+        let _ = unframe([])?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert kind == preet_contract.IpcErrKind.MalformedFrame
+}
+
+test "codec max-boundary frame roundtrip" {
+    let payload: Vec<u8> = Vec.filled(MAX_CONTROL_FRAME_BYTES, 0x5A)
+    let framed = frame(payload)?
+    assert framed.len() == MAX_CONTROL_FRAME_BYTES + FRAME_HEADER_BYTES
+    assert framed[0] == 0
+    assert framed[1] == 0
+    assert framed[2] == 16
+    assert framed[3] == 0
+
+    let decoded = unframe(framed)?
+    assert decoded.consumed == MAX_CONTROL_FRAME_BYTES + FRAME_HEADER_BYTES
+    assert decoded.payload.len() == MAX_CONTROL_FRAME_BYTES
+    assert decoded.payload[0] == 0x5A
+    assert decoded.payload[decoded.payload.len() - 1] == 0x5A
+}
+
+test "codec rejects frames over the 1 MiB boundary" {
+    // 1,048,577 LE
+    let too_large_header: [u8; 4] = [1, 0, 16, 0]
+    let decode_kind = try {
+        let _ = unframe(too_large_header)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert decode_kind == preet_contract.IpcErrKind.FrameTooLarge
+
+    let too_large_payload: Vec<u8> = Vec.filled(MAX_CONTROL_FRAME_BYTES + 1, 0)
+    let encode_kind = try {
+        let _ = frame(too_large_payload)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert encode_kind == preet_contract.IpcErrKind.FrameTooLarge
+}
+
+test "codec rejects truncated length headers and payloads" {
+    let header_1: [u8; 1] = [1]
+    let h1_kind = try {
+        let _ = unframe(header_1)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert h1_kind == preet_contract.IpcErrKind.MalformedFrame
+
+    let header_2: [u8; 2] = [0, 16]
+    let h2_kind = try {
+        let _ = unframe(header_2)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert h2_kind == preet_contract.IpcErrKind.MalformedFrame
+
+    let header_3: [u8; 3] = [0, 0, 16]
+    let h3_kind = try {
+        let _ = unframe(header_3)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert h3_kind == preet_contract.IpcErrKind.MalformedFrame
+
+    let missing_payload: [u8; 4] = [1, 0, 0, 0]
+    let missing_kind = try {
+        let _ = unframe(missing_payload)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert missing_kind == preet_contract.IpcErrKind.MalformedFrame
+
+    let short_payload: [u8; 6] = [4, 0, 0, 0, 7, 8]
+    let short_kind = try {
+        let _ = unframe(short_payload)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert short_kind == preet_contract.IpcErrKind.MalformedFrame
+
+    // Declared max length with no payload body is truncated, not oversized.
+    let max_header_only: [u8; 4] = [0, 0, 16, 0]
+    let max_only_kind = try {
+        let _ = unframe(max_header_only)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert max_only_kind == preet_contract.IpcErrKind.MalformedFrame
+}
+
+test "codec leaves trailing garbage unconsumed" {
+    let valid = frame([1, 2, 3])?
+    let stream: Vec<u8> = Vec.with_capacity(valid.len() + 3)
+    stream.push_bytes(valid)
+    stream.push_bytes([0xDE, 0xAD, 0xBE])
+    let first = unframe(stream)?
+    assert first.consumed == 7
+    assert first.payload.len() == 3
+    assert first.payload[0] == 1
+    assert first.payload[2] == 3
+
+    let tail = stream.view_of()[first.consumed..]
+    assert tail.len() == 3
+    let garbage_kind = try {
+        let _ = unframe(tail)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert garbage_kind == preet_contract.IpcErrKind.MalformedFrame
+
+    // Trailing garbage shaped like an oversized header errors on the next unframe.
+    let oversized_tail: [u8; 4] = [1, 0, 16, 0]
+    let valid_again = frame([4, 5])?
+    let mixed: Vec<u8> = Vec.with_capacity(valid_again.len() + 4)
+    mixed.push_bytes(valid_again)
+    mixed.push_bytes(oversized_tail)
+    let only_frame = unframe(mixed)?
+    assert only_frame.consumed == 6
+    assert only_frame.payload.len() == 2
+    assert only_frame.payload[1] == 5
+
+    let next = mixed.view_of()[only_frame.consumed..]
+    let next_kind = try {
+        let _ = unframe(next)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert next_kind == preet_contract.IpcErrKind.FrameTooLarge
+}
+
+test "codec frame boundary matrix 0, 1 MiB and 1 MiB + 1" {
+    // Zero-length payload is a legal codec frame (the host UDS layer owns FRAME_EMPTY).
+    let zero = frame([])?
+    let zero_decoded = unframe(zero)?
+    assert zero_decoded.consumed == FRAME_HEADER_BYTES
+    assert zero_decoded.payload.is_empty()
+
+    // Zero input bytes cannot form a frame at all.
+    let no_input_kind = try {
+        let _ = unframe([])?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert no_input_kind == preet_contract.IpcErrKind.MalformedFrame
+
+    // Exactly 1 MiB is accepted on encode and decode.
+    let exact_payload: Vec<u8> = Vec.filled(MAX_CONTROL_FRAME_BYTES, 0x3C)
+    let exact = frame(exact_payload)?
+    assert exact.len() == MAX_CONTROL_FRAME_BYTES + FRAME_HEADER_BYTES
+    let exact_decoded = unframe(exact)?
+    assert exact_decoded.consumed == MAX_CONTROL_FRAME_BYTES + FRAME_HEADER_BYTES
+    assert exact_decoded.payload.len() == MAX_CONTROL_FRAME_BYTES
+    assert exact_decoded.payload[0] == 0x3C
+    assert exact_decoded.payload[MAX_CONTROL_FRAME_BYTES - 1] == 0x3C
+
+    // 1 MiB + 1 is rejected on encode and decode.
+    let over_payload: Vec<u8> = Vec.filled(MAX_CONTROL_FRAME_BYTES + 1, 0x3C)
+    let over_encode_kind = try {
+        let _ = frame(over_payload)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert over_encode_kind == preet_contract.IpcErrKind.FrameTooLarge
+
+    let over_header: [u8; 4] = [1, 0, 16, 0] // 1,048,577 LE
+    let over_decode_kind = try {
+        let _ = unframe(over_header)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert over_decode_kind == preet_contract.IpcErrKind.FrameTooLarge
+}
+
+test "codec preserves spaces quotes and Devanagari UTF-8 across framing" {
+    let text = "preet  \"साँवरिया\"  'दिल से रे'  two  spaces"
+    let w = std.bytes.Writer.new()
+    push_str_field(mut w, 2, text)
+    let wire = w.view_of()
+
+    let r = WireReader.new(wire)
+    let tag = read_tag(mut r)?
+    assert tag.field_number == 2
+    assert tag.wire_type == WireType.LengthDelimited
+    let bytes = read_bytes(mut r)?
+    assert bytes.len() == wire.len() - 2 // 1-byte tag + 1-byte length
+    assert bytes[0] == 112 // 'p'
+    assert bytes[bytes.len() - 1] == 115 // 's'
+
+    let decoded_text = std.text.from_utf8_slice(bytes)?
+    assert decoded_text == text
+
+    let payload: Vec<u8> = Vec.with_capacity(bytes.len())
+    payload.push_bytes(bytes)
+    let framed = frame(payload)?
+    assert framed.len() == bytes.len() + FRAME_HEADER_BYTES
+    let decoded = unframe(framed)?
+    assert decoded.consumed == framed.len()
+    assert decoded.payload.len() == bytes.len()
+    let framed_text = std.text.from_utf8_slice(decoded.payload.view_of())?
+    assert framed_text == text
+
+    // Byte-for-byte round-trip across framing (spaces, quotes, Devanagari untouched).
+    for i in 0..bytes.len() {
+        assert decoded.payload[i] == bytes[i]
+    }
+}
+
+test "N38 epoch ordering resets seq and detects daemon restart" {
+    let s = DaemonSession.new()
+    let first_hello = preet_contract.HelloRequest {
+        supported_versions: [PROTOCOL_VERSION],
+        client_kind: preet_contract.ClientKind.BloodUi,
+        known_epoch: .Some(0),
+        last_sequence: .None,
+        subscribe_audio_levels: false,
+    }
+    let before = handshake(mut s, first_hello)?
+    assert before.ready.epoch == 1
+    assert before.ready.seq == 1
+    let known_epoch = before.ready.epoch
+
+    let e1 = emit_event(mut s, preet_contract.Event.LyricsChanged { document_revision: 1 })
+    let e2 = emit_event(mut s, preet_contract.Event.LyricsChanged { document_revision: 2 })
+    assert e1.epoch == known_epoch
+    assert e2.epoch == known_epoch
+    assert e1.seq == 2
+    assert e2.seq == 3
+    assert e2.seq > e1.seq
+
+    let queue_rev_before = s.revisions.queue_rev
+    let next_epoch = rotate_epoch(mut s)
+    assert next_epoch == known_epoch + 1
+    assert s.epoch == next_epoch
+    assert s.seq == 0
+    assert s.revisions.queue_rev == queue_rev_before
+
+    // Reconnecting client presents the pre-restart epoch and last seen seq.
+    let reconnect_hello = preet_contract.HelloRequest {
+        supported_versions: [PROTOCOL_VERSION],
+        client_kind: preet_contract.ClientKind.BloodUi,
+        known_epoch: .Some(known_epoch),
+        last_sequence: .Some(e2.seq),
+        subscribe_audio_levels: false,
+    }
+    let after = handshake(mut s, reconnect_hello)?
+    assert after.ready.epoch != known_epoch
+    assert after.ready.epoch == next_epoch
+    // Sequence restarts lower than the client's last seen seq; epoch detects restart.
+    assert after.ready.seq == 1
+    assert after.ready.seq < e2.seq
+
+    // State revision stays monotonic across restart.
+    let next_rev = commit_queue_mutation(mut s, preet_contract.QueueMutation.Clear { expected_queue_rev: queue_rev_before })?
+    assert next_rev == queue_rev_before + 1
+    assert s.revisions.queue_rev == next_rev
+
+    let e3 = emit_event(mut s, preet_contract.Event.LyricsChanged { document_revision: 3 })
+    let e4 = emit_event(mut s, preet_contract.Event.LyricsChanged { document_revision: 4 })
+    assert e3.epoch == next_epoch
+    assert e4.epoch == next_epoch
+    assert e3.seq == 2
+    assert e4.seq == 3
+    assert e4.seq > e3.seq
+
+    // Same numeric seq in different epochs is disambiguated by epoch alone.
+    assert e3.seq == e1.seq
+    assert e3.epoch != e1.epoch
+}

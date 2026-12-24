@@ -1,0 +1,677 @@
+namespace preet_cli;
+
+// Thin CLI front-end for Preet.
+// Translates argv slices into typed CliCommand values and dispatches them over DaemonClient.
+// Zero business logic, zero runtime traps on untrusted input, zero secrets in help or errors.
+
+pub const CLI_VERSION: str = "0.1.0"
+pub const MIN_VOLUME_PCT: u16 = 0
+pub const MAX_VOLUME_PCT: u16 = 200
+pub const MAX_REPLAY_JSON_BYTES: u64 = 1_048_576
+
+// N35 frozen CLI exit codes.
+pub const EXIT_OK: u8 = 0
+pub const EXIT_RUNTIME: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_AUTH: u8 = 3
+pub const EXIT_NOT_FOUND: u8 = 4
+pub const EXIT_SECURITY: u8 = 5
+pub const JSON_SCHEMA_VERSION: u64 = 1
+
+const REDACTED_TEXT: str = "[redacted]"
+
+@derive(Copy, Eq)
+pub enum CliExitCode {
+    Ok,
+    Runtime,
+    Usage,
+    Auth,
+    NotFound,
+    Security,
+}
+
+pub fn exit_code_value(code: CliExitCode) -> u8 {
+    match code {
+        CliExitCode.Ok => EXIT_OK,
+        CliExitCode.Runtime => EXIT_RUNTIME,
+        CliExitCode.Usage => EXIT_USAGE,
+        CliExitCode.Auth => EXIT_AUTH,
+        CliExitCode.NotFound => EXIT_NOT_FOUND,
+        CliExitCode.Security => EXIT_SECURITY,
+    }
+}
+
+pub fn exit_code_for_field(field: str) -> u8 {
+    match field {
+        "ipc" | "runtime" | "io" => EXIT_RUNTIME,
+        "auth" | "cookie" | "login" => EXIT_AUTH,
+        "not_found" | "track" | "item" | "queue_item" => EXIT_NOT_FOUND,
+        "tls" | "security" | "cert" => EXIT_SECURITY,
+        _ => EXIT_USAGE,
+    }
+}
+
+pub fn exit_code_for_error(err: preet_contract.ParseErr) -> u8 {
+    exit_code_for_field(err.field)
+}
+
+@derive(Eq)
+pub enum CliCommand {
+    Play,
+    Pause,
+    Toggle,
+    Next,
+    Prev,
+    SeekMs { pos_ms: u64 },
+    Volume { pct: u16 },
+    Status,
+    QueueList,
+    QueueClear,
+    ThemeList,
+    ThemeGet,
+    ThemeSet { id: str },
+    ThemePalette { id: str },
+    ShowSource,
+    Replay { input: str },
+    Probe,
+    Version,
+    Help,
+}
+
+pub service DaemonClient {
+    fn send_command(cmd: CliCommand) -> str fails { preet_contract.ParseErr }
+}
+
+pub layer DaemonClient.Mock: DaemonClient {
+    fn send_command(cmd: CliCommand) -> str fails { preet_contract.ParseErr } {
+        match cmd {
+            CliCommand.Play => "ok: play",
+            CliCommand.Pause => "ok: pause",
+            CliCommand.Toggle => "ok: toggle",
+            CliCommand.Next => "ok: next",
+            CliCommand.Prev => "ok: prev",
+            CliCommand.SeekMs { pos_ms } => "ok: seek ${pos_ms}ms",
+            CliCommand.Volume { pct } => "ok: volume ${pct}%",
+            CliCommand.Status => "status: stopped | volume 100% | queue 0",
+            CliCommand.QueueList => "queue: 0 items",
+            CliCommand.QueueClear => "ok: queue clear",
+            CliCommand.ThemeList => "themes: studio, paper, nocturne, sleeve, dynamic-bg, grayspin, annie, frotia, everforest-dark, daylight-paper",
+            CliCommand.ThemeGet => "theme: studio",
+            CliCommand.ThemeSet { id } => "ok: theme ${id}",
+            CliCommand.ThemePalette { id } => "ok: palette ${id}",
+            CliCommand.ShowSource => "source: none",
+            CliCommand.Replay { input } => {
+                let n = input.len()
+                "ok: replay ${n} bytes"
+            },
+            CliCommand.Probe => "probe: ok",
+            CliCommand.Version => "preet ${CLI_VERSION}",
+            CliCommand.Help => format_help(),
+        }
+    }
+}
+
+priv fn parse_err(field: str, message: str) -> preet_contract.ParseErr {
+    preet_contract.ParseErr { field: field.clone(), message: message.clone() }
+}
+
+priv fn expect_no_extra_args(args: [str], expected: u64, cmd_name: str) -> () fails { preet_contract.ParseErr } {
+    if args.len() > expected {
+        fail parse_err(cmd_name, "unexpected extra argument")
+    }
+}
+
+priv fn parse_u64_strict(raw: str, field: str) -> u64 fails { preet_contract.ParseErr } {
+    if raw.is_empty() {
+        fail parse_err(field, "missing numeric value")
+    }
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => fail parse_err(field, "expected non-negative integer"),
+        std.Overflow { .. } => fail parse_err(field, "numeric value out of range"),
+    }
+}
+
+priv fn parse_volume_pct(raw: str) -> u16 fails { preet_contract.ParseErr } {
+    let val = parse_u64_strict(raw, "volume")?
+    if val < MIN_VOLUME_PCT.to_u64() || val > MAX_VOLUME_PCT.to_u64() {
+        fail parse_err("volume", "volume must be between ${MIN_VOLUME_PCT} and ${MAX_VOLUME_PCT}")
+    }
+    val.to_u16()
+}
+
+priv fn is_valid_theme_id_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+priv fn parse_theme_id(raw: str) -> str fails { preet_contract.ParseErr } {
+    let n = raw.len()
+    if n == 0 || n > 48 {
+        fail parse_err("theme", "theme id must be 1..=48 characters")
+    }
+    for i in 0..n {
+        if !is_valid_theme_id_byte(raw.byte(i)) {
+            fail parse_err("theme", "theme id must contain only lowercase a-z, 0-9, '_', or '-'")
+        }
+    }
+    raw.clone()
+}
+
+priv fn parse_palette_id_str(raw: str) -> str fails { preet_contract.ParseErr } {
+    match raw {
+        "terracotta" | "atlantic" | "olive" | "garnet" | "cobalt" | "graphite" => raw.clone(),
+        _ => fail parse_err("palette", "palette must be one of terracotta, atlantic, olive, garnet, cobalt, graphite"),
+    }
+}
+
+priv fn parse_replay_json(raw: str) -> str fails { preet_contract.ParseErr } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail parse_err("input", "missing offline replay JSON")
+    }
+    if trimmed.len() > MAX_REPLAY_JSON_BYTES {
+        fail parse_err("input", "offline replay JSON exceeds 1 MiB limit")
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let probe = std.json.Cursor.new(bytes.view_of())
+    probe.skip_value() catch {
+        std.json.Bad { .. } => fail parse_err("input", "offline replay input must be valid JSON"),
+    }
+    if !probe.at_end() {
+        fail parse_err("input", "offline replay input must contain a single JSON value")
+    }
+    trimmed.clone()
+}
+
+fn is_redact_delim(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+        || b == 59 || b == 38 || b == 34 || b == 39
+        || b == 44 || b == 41 || b == 93 || b == 125 || b == 35
+}
+
+fn is_space_byte(b: u8) -> bool {
+    b == 32 || b == 9
+}
+
+fn is_key_boundary_before(input: str, idx: u64) -> bool {
+    if idx == 0 {
+        return true
+    }
+    let b = input.byte(idx - 1)
+    let is_alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    !is_alnum && b != 95 && b != 45
+}
+
+fn match_ascii_ci(input: str, pos: u64, needle_lower: str) -> bool {
+    if pos + needle_lower.len() > input.len() {
+        return false
+    }
+    for i in 0..needle_lower.len() {
+        let b = input.byte(pos + i)
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if lb != needle_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+fn skip_ws(input: str, start: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= input.len() {
+            break i
+        }
+        if is_space_byte(input.byte(i)) {
+            continue(i + 1)
+        }
+        break i
+    }
+}
+
+fn skip_until_delim(input: str, start: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= input.len() || is_redact_delim(input.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+fn skip_until_newline(input: str, start: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= input.len() {
+            break i
+        }
+        let b = input.byte(i)
+        if b == 10 || b == 13 {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+fn skip_json_string_end(input: str, start: u64) -> u64 {
+    loop (i: u64 = start, escaped: bool = false) {
+        if i >= input.len() {
+            break i
+        }
+        let b = input.byte(i)
+        if escaped {
+            continue(i + 1, false)
+        }
+        if b == 92 {
+            continue(i + 1, true)
+        }
+        if b == 34 {
+            break i
+        }
+        continue(i + 1, false)
+    }
+}
+
+fn secret_header_colon_after(input: str, pos: u64) -> u64 {
+    let n: u64 =
+        if match_ascii_ci(input, pos, "proxy-authorization") { 19 }
+        else if match_ascii_ci(input, pos, "authorization") { 13 }
+        else if match_ascii_ci(input, pos, "set-cookie") { 10 }
+        else if match_ascii_ci(input, pos, "cookie") { 6 }
+        else { 0 }
+    if n == 0 {
+        return 0
+    }
+    let j = skip_ws(input, pos + n)
+    if j < input.len() && input.byte(j) == 58 {
+        j + 1
+    } else {
+        0
+    }
+}
+
+fn secret_kv_key_len(input: str, pos: u64) -> u64 {
+    let key_len: u64 =
+        if match_ascii_ci(input, pos, "proxy-authorization") { 19 }
+        else if match_ascii_ci(input, pos, "authorization") { 13 }
+        else if match_ascii_ci(input, pos, "sapisid") { 7 }
+        else if match_ascii_ci(input, pos, "apisid") { 6 }
+        else if match_ascii_ci(input, pos, "cookies") { 7 }
+        else if match_ascii_ci(input, pos, "cookie") { 6 }
+        else if match_ascii_ci(input, pos, "po_token") { 8 }
+        else if match_ascii_ci(input, pos, "potoken") { 7 }
+        else if match_ascii_ci(input, pos, "bearer") { 6 }
+        else if match_ascii_ci(input, pos, "hsid") { 4 }
+        else if match_ascii_ci(input, pos, "ssid") { 4 }
+        else if match_ascii_ci(input, pos, "sid") { 3 }
+        else if match_ascii_ci(input, pos, "signature") { 9 }
+        else if match_ascii_ci(input, pos, "lsig") { 4 }
+        else if match_ascii_ci(input, pos, "expire") { 6 }
+        else if match_ascii_ci(input, pos, "sig") { 3 }
+        else if match_ascii_ci(input, pos, "pot") { 3 }
+        else { 0 }
+    if key_len == 0 {
+        return 0
+    }
+    let sep = pos + key_len
+    if sep >= input.len() {
+        return 0
+    }
+    let b = input.byte(sep)
+    if b == 61 || b == 58 {
+        key_len
+    } else {
+        0
+    }
+}
+
+// Structured redactor for CLI errors, args, and log output.
+// Scrubs cookie headers/keys, SAPISID*, Authorization/Bearer, po_token,
+// and signed query parameters on any host while preserving benign text.
+pub fn redact_secrets(input: str) -> str {
+    if input.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let at_boundary = is_key_boundary_before(input, i)
+
+        if at_boundary {
+            let after_colon = secret_header_colon_after(input, i)
+            if after_colon > 0 {
+                out.push_str(input[i..after_colon])
+                out.push_byte(32)
+                out.push_str(REDACTED_TEXT)
+                i = skip_until_newline(input, after_colon)
+                continue
+            }
+        }
+
+        if at_boundary && match_ascii_ci(input, i, "bearer") {
+            let after_scheme = i + 6
+            if after_scheme < input.len() && is_space_byte(input.byte(after_scheme)) {
+                let val_start = skip_ws(input, after_scheme)
+                out.push_str(input[i..val_start])
+                out.push_str(REDACTED_TEXT)
+                i = skip_until_delim(input, val_start)
+                continue
+            }
+        }
+        if at_boundary && match_ascii_ci(input, i, "sapisidhash") {
+            let after_scheme = i + 11
+            if after_scheme < input.len() && is_space_byte(input.byte(after_scheme)) {
+                let val_start = skip_ws(input, after_scheme)
+                out.push_str(input[i..val_start])
+                out.push_str(REDACTED_TEXT)
+                i = skip_until_delim(input, val_start)
+                continue
+            }
+        }
+
+        if input.byte(i) == 34 {
+            let matched_key: u64 =
+                if match_ascii_ci(input, i, "\"proxy-authorization\"") { 21 }
+                else if match_ascii_ci(input, i, "\"authorization\"") { 15 }
+                else if match_ascii_ci(input, i, "\"set-cookie\"") { 12 }
+                else if match_ascii_ci(input, i, "\"cookie\"") { 8 }
+                else if match_ascii_ci(input, i, "\"po_token\"") { 10 }
+                else if match_ascii_ci(input, i, "\"potoken\"") { 9 }
+                else if match_ascii_ci(input, i, "\"sapisid\"") { 9 }
+                else { 0 }
+            if matched_key > 0 {
+                let after_key = skip_ws(input, i + matched_key)
+                if after_key < input.len() && input.byte(after_key) == 58 {
+                    let after_colon = skip_ws(input, after_key + 1)
+                    if after_colon < input.len() && input.byte(after_colon) == 34 {
+                        out.push_str(input[i..(after_colon + 1)])
+                        out.push_str(REDACTED_TEXT)
+                        out.push_byte(34)
+                        let val_end = skip_json_string_end(input, after_colon + 1)
+                        i = if val_end < input.len() { val_end + 1 } else { val_end }
+                        continue
+                    } else if after_colon < input.len() {
+                        out.push_str(input[i..after_colon])
+                        out.push_str(REDACTED_TEXT)
+                        i = skip_until_delim(input, after_colon)
+                        continue
+                    }
+                }
+            }
+        }
+
+        if at_boundary {
+            if match_ascii_ci(input, i, "__secure-") {
+                let eq = loop (j: u64 = i + 9) {
+                    if j >= input.len() {
+                        break input.len()
+                    }
+                    let b = input.byte(j)
+                    if b == 61 {
+                        break j
+                    }
+                    if is_redact_delim(b) {
+                        break input.len()
+                    }
+                    continue(j + 1)
+                }
+                if eq < input.len() {
+                    out.push_str(input[i..(eq + 1)])
+                    out.push_str(REDACTED_TEXT)
+                    i = skip_until_delim(input, eq + 1)
+                    continue
+                }
+            }
+            let kv_len = secret_kv_key_len(input, i)
+            if kv_len > 0 {
+                let val_start = skip_ws(input, i + kv_len + 1)
+                out.push_str(input[i..val_start])
+                out.push_str(REDACTED_TEXT)
+                i = skip_until_delim(input, val_start)
+                continue
+            }
+        }
+
+        out.push_byte(input.byte(i))
+        i = i + 1
+    }
+    out.to_str() catch { std.Malformed { .. } => REDACTED_TEXT }
+}
+
+pub fn contains_secret_marker(text: str) -> bool {
+    text.contains("SAPISID") || text.contains("sapisid")
+        || text.contains("APISID") || text.contains("apisid")
+        || text.contains("Cookie") || text.contains("cookie")
+        || text.contains("Authorization") || text.contains("authorization")
+        || text.contains("Bearer") || text.contains("bearer")
+        || text.contains("po_token") || text.contains("poToken") || text.contains("potoken")
+        || text.contains("__Secure-") || text.contains("__secure-")
+        || text.contains("signature=") || text.contains("signature:")
+        || text.contains("sig=") || text.contains("pot=")
+        || text.contains("SID=") || text.contains("sid=")
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let hex: str = "0123456789abcdef"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            out.push_byte(hex.byte((b / 16).to_u64()))
+            out.push_byte(hex.byte((b % 16).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+// Formats a frozen JSON response envelope (N35: "schema_version": 1) with secret redaction.
+pub fn format_json_response(ok: bool, code: u8, message: str) -> str {
+    let safe_msg = redact_secrets(message)
+    let out = std.bytes.Bytes.with_capacity(safe_msg.len() + 64)
+    out.push_str("{\"schema_version\": 1, \"ok\": ")
+    if ok {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(", \"exit_code\": ")
+    out.push_u64(code.to_u64())
+    out.push_str(", \"message\": \"")
+    push_json_escaped(mut out, safe_msg)
+    out.push_str("\"}")
+    out.to_str() catch { std.Malformed { .. } => "{\"schema_version\": 1, \"ok\": false, \"exit_code\": 1, \"message\": \"[redacted]\"}" }
+}
+
+pub fn format_parse_error(err: preet_contract.ParseErr) -> str {
+    if contains_secret_marker(err.message) || contains_secret_marker(err.field) {
+        return "error: invalid argument [redacted]"
+    }
+    if err.field == "command" && err.message.contains("=") {
+        return "error: unknown command [redacted]"
+    }
+    let safe_field = redact_secrets(err.field)
+    let safe_message = redact_secrets(err.message)
+    "error [${safe_field}]: ${safe_message}"
+}
+
+pub fn parse_args(args: [str]) -> CliCommand fails { preet_contract.ParseErr } {
+    if args.len() == 0 {
+        return CliCommand.Help
+    }
+    let cmd = args[0]
+    match cmd {
+        "play" => {
+            expect_no_extra_args(args, 1, "play")?
+            CliCommand.Play
+        },
+        "pause" => {
+            expect_no_extra_args(args, 1, "pause")?
+            CliCommand.Pause
+        },
+        "toggle" => {
+            expect_no_extra_args(args, 1, "toggle")?
+            CliCommand.Toggle
+        },
+        "next" => {
+            expect_no_extra_args(args, 1, "next")?
+            CliCommand.Next
+        },
+        "prev" | "previous" => {
+            expect_no_extra_args(args, 1, "prev")?
+            CliCommand.Prev
+        },
+        "seek" | "seek-ms" => {
+            if args.len() < 2 {
+                fail parse_err("seek", "missing position in milliseconds")
+            }
+            expect_no_extra_args(args, 2, "seek")?
+            let pos_ms = parse_u64_strict(args[1], "seek")?
+            CliCommand.SeekMs { pos_ms }
+        },
+        "vol" | "volume" => {
+            if args.len() < 2 {
+                fail parse_err("volume", "missing volume percent (0..=200)")
+            }
+            expect_no_extra_args(args, 2, "volume")?
+            let pct = parse_volume_pct(args[1])?
+            CliCommand.Volume { pct }
+        },
+        "status" => {
+            expect_no_extra_args(args, 1, "status")?
+            CliCommand.Status
+        },
+        "--show-source" => {
+            expect_no_extra_args(args, 1, "show-source")?
+            CliCommand.ShowSource
+        },
+        "-i" => {
+            if args.len() < 2 {
+                fail parse_err("input", "missing offline replay JSON after -i")
+            }
+            expect_no_extra_args(args, 2, "input")?
+            let input = parse_replay_json(args[1])?
+            CliCommand.Replay { input }
+        },
+        "probe" => {
+            expect_no_extra_args(args, 1, "probe")?
+            CliCommand.Probe
+        },
+        "queue" => {
+            if args.len() == 1 {
+                CliCommand.QueueList
+            } else {
+                expect_no_extra_args(args, 2, "queue")?
+                match args[1] {
+                    "list" => CliCommand.QueueList,
+                    "clear" => CliCommand.QueueClear,
+                    _ => fail parse_err("queue", "unknown queue subcommand (expected list or clear)"),
+                }
+            }
+        },
+        "theme" => {
+            if args.len() == 1 {
+                CliCommand.ThemeList
+            } else {
+                match args[1] {
+                    "list" => {
+                        expect_no_extra_args(args, 2, "theme")?
+                        CliCommand.ThemeList
+                    },
+                    "get" => {
+                        expect_no_extra_args(args, 2, "theme")?
+                        CliCommand.ThemeGet
+                    },
+                    "set" => {
+                        if args.len() < 3 {
+                            fail parse_err("theme", "missing theme id")
+                        }
+                        expect_no_extra_args(args, 3, "theme")?
+                        let id = parse_theme_id(args[2])?
+                        CliCommand.ThemeSet { id }
+                    },
+                    "palette" => {
+                        if args.len() < 3 {
+                            fail parse_err("palette", "missing palette id")
+                        }
+                        expect_no_extra_args(args, 3, "palette")?
+                        let id = parse_palette_id_str(args[2])?
+                        CliCommand.ThemePalette { id }
+                    },
+                    _ => fail parse_err("theme", "unknown theme subcommand (expected list, get, set, or palette)"),
+                }
+            }
+        },
+        "version" | "--version" | "-V" => {
+            expect_no_extra_args(args, 1, "version")?
+            CliCommand.Version
+        },
+        "help" | "--help" | "-h" => {
+            expect_no_extra_args(args, 1, "help")?
+            CliCommand.Help
+        },
+        _ => {
+            let message = if contains_secret_marker(cmd) || cmd.contains("=") {
+                "unknown command [redacted]"
+            } else {
+                "unknown command: ${cmd}"
+            }
+            fail parse_err("command", message)
+        },
+    }
+}
+
+pub fn dispatch(cmd: CliCommand) -> str needs { DaemonClient } fails { preet_contract.ParseErr } {
+    DaemonClient.send_command(cmd)?
+}
+
+pub fn format_help() -> str {
+    "preet ${CLI_VERSION} — thin CLI for preetd\n\nCommands:\n  play              Resume playback\n  pause             Pause playback\n  toggle            Toggle play/pause\n  next              Next track\n  prev              Previous track\n  seek <ms>         Seek to position in milliseconds\n  volume <0..200>   Set volume percent (0-200% limiter range)\n  status            Show current player status\n  --show-source     Show resolved playback source metadata\n  -i <json>         Replay captured JSON offline\n  probe             Probe daemon transport and capabilities\n  queue [list]      List queued tracks\n  queue clear       Clear playback queue\n  theme [list]      List built-in and community themes\n  theme get         Show active theme\n  theme set <id>    Set active theme\n  theme palette <p> Override editorial palette\n  version           Show CLI version\n  help              Show this help"
+}
+
+priv fn status_label(status: preet_contract.PlayerStatus) -> str {
+    match status {
+        preet_contract.PlayerStatus.Stopped => "stopped",
+        preet_contract.PlayerStatus.Buffering => "buffering",
+        preet_contract.PlayerStatus.Playing => "playing",
+        preet_contract.PlayerStatus.Paused => "paused",
+        preet_contract.PlayerStatus.Error => "error",
+    }
+}
+
+priv fn repeat_label(mode: preet_contract.RepeatMode) -> str {
+    match mode {
+        preet_contract.RepeatMode.Off => "off",
+        preet_contract.RepeatMode.All => "all",
+        preet_contract.RepeatMode.One => "one",
+    }
+}
+
+pub fn format_status_summary(state: preet_contract.PlayerState, queue_len: u64) -> str {
+    let status = status_label(state.status)
+    let raw_pct = state.requested_volume * 100.0
+    let clamped_pct = if raw_pct < 0.0 {
+        0.0
+    } else if raw_pct > MAX_VOLUME_PCT.to_f32() {
+        MAX_VOLUME_PCT.to_f32()
+    } else {
+        raw_pct
+    }
+    let vol_pct = (clamped_pct + 0.5).to_u64()
+    let mute_suffix = if state.muted { " (muted)" } else { "" }
+    let track_part = match state.current_track_id {
+        .Some(id) => " | track ${id}",
+        .None => "",
+    }
+    let repeat = repeat_label(state.repeat)
+    let shuffle = if state.shuffle { "on" } else { "off" }
+    "status: ${status}${track_part} | volume ${vol_pct}%${mute_suffix} | repeat ${repeat} | shuffle ${shuffle} | queue ${queue_len}"
+}

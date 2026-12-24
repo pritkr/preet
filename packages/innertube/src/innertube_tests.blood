@@ -1,0 +1,388 @@
+namespace preet_innertube;
+
+test "crawler handles missing fields, runs, and durations tolerantly" {
+    let raw = r#"{"title":{"runs":[{"text":"Raag "},{"text":"Bhairav"}]},"duration":"4:28","count":42,"ok":true}"#
+    let bytes = std.bytes.of_str(raw)
+    let ok: bool = try {
+        let root = parse_root(bytes.view_of())?
+        let missing = opt_str(root, "nope")?
+        assert missing.is_none()
+        let fallback = str_or(root, "nope", "default")?
+        assert fallback == "default"
+        let title_node = req_field(root, "title")?
+        let title = text_runs(title_node)?
+        assert title == "Raag Bhairav"
+        let dur = opt_str(root, "duration")?
+        assert parse_duration_ms(dur ?? "") == .Some(268_000)
+        assert parse_duration_ms("1:02:03") == .Some(3_723_000)
+        assert parse_duration_ms("45") == .Some(45_000)
+        assert parse_duration_ms("bad:time") == .None
+        assert parse_duration_ms("") == .None
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert ok
+}
+
+test "crawler fails cleanly with ParseErr on empty and malformed json" {
+    let empty_failed: bool = try {
+        let _ = parse_root(std.bytes.of_str("").view_of())?
+        false
+    } catch {
+        preet_contract.ParseErr { .. } => true,
+    }
+    assert empty_failed
+
+    let bad_failed: bool = try {
+        let _ = parse_root(std.bytes.of_str("{not valid").view_of())?
+        false
+    } catch {
+        preet_contract.ParseErr { .. } => true,
+    }
+    assert bad_failed
+}
+
+priv fn assert_anon_rejects(id: preet_contract.InnerTubeClientId, header_name: str, secret_val: str) {
+    let headers = [HttpHeader { name: header_name.clone(), value: secret_val.clone() }]
+    let rejected: bool = try {
+        let _ = build_envelope(id, "player", "{}", .AnonymousOnly, headers)?
+        false
+    } catch {
+        preet_contract.AuthErr { kind, message } => {
+            kind == .ForbiddenAnonymousClient
+                && !message.contains(secret_val)
+                && message.contains("[REDACTED]")
+        },
+    }
+    assert rejected
+}
+
+test "all 4 anonymous-only clients reject cookies, Authorization, and SAPISID" {
+    let clients = [
+        preet_contract.InnerTubeClientId.VisionOs,
+        preet_contract.InnerTubeClientId.AndroidVr,
+        preet_contract.InnerTubeClientId.Ios,
+        preet_contract.InnerTubeClientId.TvSimply,
+    ]
+    for c in clients {
+        assert_anon_rejects(c, "Cookie", "SID=super_secret_cookie_123")
+        assert_anon_rejects(c, "Authorization", "SAPISIDHASH super_secret_hash")
+        assert_anon_rejects(c, "SAPISID", "super_secret_sapisid")
+        assert_anon_rejects(c, "x-goog-authuser", "0")
+
+        let mode_rejected: bool = try {
+            let _ = build_envelope(c, "player", "{}", .CookiesOrAnonymous, [])?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, .. } => kind == .ForbiddenAnonymousClient,
+        }
+        assert mode_rejected
+    }
+}
+
+test "WebRemix allows cookies when permitted and enforces auth mode" {
+    let ok: bool = try {
+        let cookie_headers = [HttpHeader { name: "Cookie", value: "SAPISID=secret_value" }]
+        let env_ok = build_envelope(.WebRemix, "browse", "{}", .CookiesOrAnonymous, cookie_headers)?
+        let safe_summary = format_envelope_safe(env_ok)
+        assert !safe_summary.contains("secret_value")
+        assert safe_summary.contains("[REDACTED]")
+        true
+    } catch {
+        preet_contract.AuthErr { .. } => false,
+    }
+    assert ok
+
+    let anon_rejected: bool = try {
+        let anon_headers = [HttpHeader { name: "Cookie", value: "SID=abc" }]
+        let _ = build_envelope(.WebRemix, "browse", "{}", .AnonymousOnly, anon_headers)?
+        false
+    } catch {
+        preet_contract.AuthErr { kind, .. } => kind == .ForbiddenAnonymousClient,
+    }
+    assert anon_rejected
+
+    let missing_rejected: bool = try {
+        let _ = build_envelope(.WebRemix, "browse", "{}", .CookiesRequired, [])?
+        false
+    } catch {
+        preet_contract.AuthErr { kind, .. } => kind == .MissingCookies,
+    }
+    assert missing_rejected
+}
+
+test "client matrix cooldown backoff and 3-video canary transitions" {
+    let m = default_matrix()
+    assert pick_next(m, 0, false) == .Some(.WebRemix)
+    assert pick_next(m, 0, true) == .Some(.WebRemix)
+
+    // First failure degrades WebRemix and puts it on 30s cooldown.
+    record_failure(mut m, .WebRemix, 1_000)
+    assert pick_next(m, 1_000, false) == .Some(.Ios)
+    assert pick_next(m, 1_000, true) == .Some(.MWeb)
+
+    let wr = find_entry(m, .WebRemix)
+    assert wr is .Some(e) && e.state == .Degraded && e.cooldown_until_ms == 31_000
+
+    // After cooldown expires, Healthy Ios is still preferred over Degraded WebRemix.
+    assert pick_next(m, 40_000, false) == .Some(.Ios)
+
+    // Canary 2/3 keeps Degraded and sets base cooldown.
+    let st1 = apply_canary(mut m, .WebRemix, 2, 3, 50_000)
+    assert st1 == .Degraded
+
+    // Canary 0/3 disables client.
+    let st2 = apply_canary(mut m, .WebRemix, 0, 3, 60_000)
+    assert st2 == .Disabled
+    assert pick_next(m, 999_999_999, false) == .Some(.Ios)
+
+    // Canary 3/3 restores Healthy and priority 1.
+    let st3 = apply_canary(mut m, .WebRemix, 3, 3, 70_000)
+    assert st3 == .Healthy
+    assert pick_next(m, 70_000, false) == .Some(.WebRemix)
+}
+
+test "browse parser builds Track, ArtistRef, and AlbumRef" {
+    let raw = r#"{"tracks":[{"videoId":"v1","title":{"simpleText":"Kun Faya Kun"},"artists":[{"id":"a1","name":"A. R. Rahman"}],"album":{"browseId":"b1","title":"Rockstar"},"lengthText":"7:53","isExplicit":false}]}"#
+    let ok: bool = try {
+        let tracks = parse_search_tracks(std.bytes.of_str(raw).view_of())?
+        assert tracks.len() == 1
+        assert tracks[0].id == "v1"
+        assert tracks[0].title == "Kun Faya Kun"
+        assert tracks[0].duration_ms == 473_000
+        assert tracks[0].artists.len() == 1
+        assert tracks[0].artists[0].name == "A. R. Rahman"
+        assert tracks[0].album is .Some(alb) && alb.id == "b1" && alb.title == "Rockstar"
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert ok
+
+    let bad = r#"{"tracks":[{"videoId":"v2"}]}"#
+    let failed: bool = try {
+        let _ = parse_search_tracks(std.bytes.of_str(bad).view_of())?
+        false
+    } catch {
+        preet_contract.ParseErr { .. } => true,
+    }
+    assert failed
+}
+
+test "player candidate ranker prefers Opus/AAC audio-only and rejects empty urls" {
+    let raw = r#"{"streamingData":{"adaptiveFormats":[{"itag":251,"url":"","mimeType":"audio/webm; codecs=\"opus\"","bitrate":160000},{"itag":140,"url":"https://example.invalid/aac128","mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":128000},{"itag":250,"url":"https://example.invalid/opus70","mimeType":"audio/webm; codecs=\"opus\"","bitrate":70000},{"itag":251,"url":"https://example.invalid/opus160","mimeType":"audio/webm; codecs=\"opus\"","bitrate":160000}],"formats":[{"itag":18,"url":"https://example.invalid/muxed","mimeType":"video/mp4","bitrate":500000}]}}"#
+    let ok: bool = try {
+        let ranked = parse_player_candidates(std.bytes.of_str(raw).view_of())?
+        assert ranked.len() == 4
+        assert ranked[0].itag == 251
+        assert ranked[0].url == "https://example.invalid/opus160"
+        assert ranked[1].itag == 250
+        assert ranked[2].itag == 140
+        assert ranked[3].itag == 18
+
+        let best = pick_best_audio(ranked.view_of())
+        assert best is .Some(b) && b.codec == .Opus && b.itag == 251
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert ok
+}
+
+test "InnerTubeTransport.Fixture serves player and search offline" {
+    provide { InnerTubeTransport.Fixture } {
+        let ok: bool = try {
+            let p_env = build_envelope(.Ios, "player", "{}", .AnonymousOnly, [])?
+            let p_resp = InnerTubeTransport.post(p_env)?
+            assert p_resp.status == 200
+            let cands = parse_player_candidates(std.bytes.of_str(p_resp.body).view_of())?
+            assert cands.len() == 2
+            assert cands[0].itag == 251
+
+            let s_env = build_envelope(.WebRemix, "search", "{}", .AnonymousOnly, [])?
+            let s_resp = InnerTubeTransport.post(s_env)?
+            assert s_resp.status == 200
+            let tracks = parse_search_tracks(std.bytes.of_str(s_resp.body).view_of())?
+            assert tracks.len() == 1
+            assert tracks[0].title == "Kesariya"
+            true
+        } catch {
+            preet_contract.AuthErr { .. } => false,
+            preet_contract.NetErr { .. } => false,
+            preet_contract.ParseErr { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "brand account headers respect AuthMode and reject CR/LF control bytes" {
+    // AnonymousOnly must NEVER emit X-Goog-AuthUser or X-Goog-PageId.
+    let anon_built = build_brand_account_headers(.AnonymousOnly, .Some("0"), .Some("1234567890"))
+    assert anon_built.is_empty()
+
+    let base_anon: Vec<HttpHeader> = [HttpHeader { name: "Accept", value: "application/json" }]
+    apply_brand_account_headers(mut base_anon, .AnonymousOnly, .Some("0"), .Some("1234567890"))
+    assert base_anon.len() == 1
+    assert base_anon[0].name == "Accept"
+
+    // Signed-in modes emit valid non-empty headers.
+    let signed = build_brand_account_headers(.CookiesOrAnonymous, .Some("1"), .Some("987654321"))
+    assert signed.len() == 2
+    assert signed[0].name == "X-Goog-AuthUser"
+    assert signed[0].value == "1"
+    assert signed[1].name == "X-Goog-PageId"
+    assert signed[1].value == "987654321"
+
+    let req_headers: Vec<HttpHeader> = []
+    apply_brand_account_headers(mut req_headers, .CookiesRequired, .Some("2"), .None)
+    assert req_headers.len() == 1
+    assert req_headers[0].name == "X-Goog-AuthUser"
+    assert req_headers[0].value == "2"
+
+    // Empty and CR/LF/control-byte values are rejected safely.
+    let injected = build_brand_account_headers(
+        .CookiesOrAnonymous,
+        .Some("0\r\nX-Injected: evil"),
+        .Some("123\nbad"),
+    )
+    assert injected.is_empty()
+
+    let ctl = build_brand_account_headers(.CookiesRequired, .Some(""), .Some("abc\tdef"))
+    assert ctl.is_empty()
+}
+
+test "format_envelope_safe redacts signed query params and userinfo on endpoint" {
+    let ep = "https://user:superpass@music.youtube.com/youtubei/v1/player?alt=json&sig=SIG_SECRET&n=N_SECRET&pot=POT_SECRET&expire=1999999999&po_token=PO_SECRET&signature=FULL_SIG&lsig=LSIG_VAL&key=API_KEY_1&api_key=API_KEY_2&sparams=S_VAL#frag"
+    let ok: bool = try {
+        let env = build_envelope(.WebRemix, ep, "{}", .AnonymousOnly, [])?
+        let safe = format_envelope_safe(env)
+        assert !safe.contains("superpass")
+        assert !safe.contains("SIG_SECRET")
+        assert !safe.contains("N_SECRET")
+        assert !safe.contains("POT_SECRET")
+        assert !safe.contains("1999999999")
+        assert !safe.contains("PO_SECRET")
+        assert !safe.contains("FULL_SIG")
+        assert !safe.contains("LSIG_VAL")
+        assert !safe.contains("API_KEY_1")
+        assert !safe.contains("API_KEY_2")
+        assert !safe.contains("S_VAL")
+        assert safe.contains("alt=json")
+        assert safe.contains("sig=[REDACTED]")
+        assert safe.contains("po_token=[REDACTED]")
+        assert safe.contains("key=[REDACTED]")
+        assert safe.contains("api_key=[REDACTED]")
+        assert safe.contains("sparams=[REDACTED]")
+        assert safe.contains("https://[REDACTED]@music.youtube.com/youtubei/v1/player")
+        assert safe.contains("#frag")
+        true
+    } catch {
+        preet_contract.AuthErr { .. } => false,
+    }
+    assert ok
+}
+
+test "redact_header_value covers Bearer, Basic, SAPISIDHASH, po_token, and poToken=" {
+    assert redact_header_value("X-Custom", "Bearer eyJhbGciOiJIUzI1NiJ9.secret") == "[REDACTED]"
+    assert redact_header_value("X-Custom", "bearer\tsecret-token-tab") == "[REDACTED]"
+    assert redact_header_value("X-Custom", "Basic dXNlcjpwYXNz") == "[REDACTED]"
+    assert redact_header_value("X-Custom", "basic\tdXNlcjpwYXNz") == "[REDACTED]"
+    assert redact_header_value("X-Custom", "SAPISIDHASH 1700000000_abcdef") == "[REDACTED]"
+    assert redact_header_value("X-Custom", "po_token:abc123") == "[REDACTED]"
+    assert redact_header_value("X-Custom", "foo=1&poToken=xyz789") == "[REDACTED]"
+    assert redact_header_value("Content-Type", "application/json") == "application/json"
+    assert redact_header_value("X-Note", "basically normal") == "basically normal"
+}
+
+test "parse_duration_ms rejects overflow across 1-, 2-, and 3-part inputs" {
+    // Boundary valid 1-part value right below u64.MAX / 1000.
+    assert parse_duration_ms("18446744073709551") == .Some(18_446_744_073_709_551_000)
+
+    // 1-part overflows: total_secs * 1000 and parse_u64.
+    assert parse_duration_ms("18446744073709552") == .None
+    assert parse_duration_ms("99999999999999999999") == .None
+
+    // 2-part overflows: m * 60, (m * 60) + s, and total_secs * 1000.
+    assert parse_duration_ms("307445734561825861:00") == .None
+    assert parse_duration_ms("307445734561825860:16") == .None
+    assert parse_duration_ms("307445734561826:00") == .None
+
+    // 3-part overflows: h * 3600, m * 60, h_secs + m_secs, + s, and total_secs * 1000.
+    assert parse_duration_ms("5124095576030432:00:00") == .None
+    assert parse_duration_ms("0:307445734561825861:00") == .None
+    assert parse_duration_ms("5124095576030431:60:00") == .None
+    assert parse_duration_ms("5124095576030431:00:16") == .None
+    assert parse_duration_ms("5124095576031:00:00") == .None
+    assert parse_duration_ms("1:02:03:04") == .None
+}
+
+priv fn assert_parse_root_fails(raw: str) {
+    let failed: bool = try {
+        let _ = parse_root(std.bytes.of_str(raw).view_of())?
+        false
+    } catch {
+        preet_contract.ParseErr { .. } => true,
+    }
+    assert failed
+}
+
+test "parse_root rejects trailing garbage and nesting depth over 128" {
+    assert_parse_root_fails("{} garbage")
+    assert_parse_root_fails("{}{}")
+
+    let deep_arr = std.bytes.Bytes.new()
+    for _ in 0..129 {
+        deep_arr.push_byte(91)
+    }
+    for _ in 0..129 {
+        deep_arr.push_byte(93)
+    }
+    let deep_arr_failed: bool = try {
+        let _ = parse_root(deep_arr.view_of())?
+        false
+    } catch {
+        preet_contract.ParseErr { .. } => true,
+    }
+    assert deep_arr_failed
+
+    let deep_obj = std.bytes.Bytes.new()
+    for _ in 0..129 {
+        deep_obj.push_str(r#"{"a":"#)
+    }
+    deep_obj.push_str("1")
+    for _ in 0..129 {
+        deep_obj.push_byte(125)
+    }
+    let deep_obj_failed: bool = try {
+        let _ = parse_root(deep_obj.view_of())?
+        false
+    } catch {
+        preet_contract.ParseErr { .. } => true,
+    }
+    assert deep_obj_failed
+}
+
+test "AnonymousOnly strips Brand Account headers and rejects CR/LF injection" {
+    // build_envelope under AnonymousOnly rejects both X-Goog-AuthUser and X-Goog-PageId.
+    assert_anon_rejects(.WebRemix, "X-Goog-AuthUser", "secret_auth_user_0")
+    assert_anon_rejects(.WebRemix, "X-Goog-PageId", "secret_page_id_999")
+    assert_anon_rejects(.Ios, "X-Goog-PageId", "secret_ios_page_id")
+
+    // build_brand_account_headers and apply_brand_account_headers strip both under AnonymousOnly.
+    assert build_brand_account_headers(.AnonymousOnly, .Some("1"), .Some("111222333")).is_empty()
+    let anon_headers: Vec<HttpHeader> = [HttpHeader { name: "Accept", value: "application/json" }]
+    apply_brand_account_headers(mut anon_headers, .AnonymousOnly, .Some("1"), .Some("111222333"))
+    assert anon_headers.len() == 1
+    assert anon_headers[0].name == "Accept"
+
+    // CR/LF and DEL/NUL injection are rejected for both auth_user and page_id.
+    let bad_values = ["0\rX-Evil: 1", "0\nX-Evil: 1", "0\r\nX-Evil: 1", "0\u{7f}1"]
+    for bad in bad_values {
+        assert build_brand_account_headers(.CookiesOrAnonymous, .Some(bad.clone()), .Some(bad.clone())).is_empty()
+        let hdrs: Vec<HttpHeader> = [HttpHeader { name: "Accept", value: "application/json" }]
+        apply_brand_account_headers(mut hdrs, .CookiesRequired, .Some(bad.clone()), .Some(bad.clone()))
+        assert hdrs.len() == 1
+        assert hdrs[0].name == "Accept"
+    }
+}

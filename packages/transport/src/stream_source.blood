@@ -1,0 +1,81 @@
+namespace preet_transport;
+
+pub const MAX_CHUNK_BYTES: u64 = 1_048_576
+pub const MAX_H2_WINDOW_BYTES: u64 = 65_536
+
+@derive(Copy, Eq)
+pub enum StreamKind {
+    DirectRange,
+    SabrUmp,
+}
+
+@derive(Copy, Eq)
+pub struct ByteRange {
+    pub start: u64,
+    pub end_inclusive: u64,
+}
+
+@derive(Copy, Eq)
+pub struct ChunkMeta {
+    pub range: ByteRange,
+    pub total_len: Option<u64>,
+    pub kind: StreamKind,
+    pub eof: bool,
+}
+
+pub struct TransportErr {
+    pub kind: preet_contract.StreamErrKind,
+    pub http_status: u16,
+    pub message: str,
+}
+
+pub fn transport_err(kind: preet_contract.StreamErrKind, http_status: u16, message: str) -> TransportErr {
+    TransportErr {
+        kind: kind,
+        http_status: http_status,
+        message: message.clone(),
+    }
+}
+
+pub fn to_contract_err(err: TransportErr) -> preet_contract.StreamErr {
+    preet_contract.StreamErr {
+        kind: err.kind,
+        http_status: err.http_status,
+        message: err.message.clone(),
+    }
+}
+
+/// Returns a secret-free label for logging/errors without echoing signed URLs,
+/// PO tokens, cookies, or query parameters.
+pub fn redact_stream_ref(kind: StreamKind, raw_ref: str) -> str {
+    let prefix: str = match kind {
+        .DirectRange => "direct_range",
+        .SabrUmp => "sabr_ump",
+    }
+    if raw_ref.is_empty() {
+        "$prefix:<empty>"
+    } else {
+        "$prefix:<redacted>"
+    }
+}
+
+pub service StreamSource {
+    fn fetch_chunk(range: ByteRange) -> Vec<u8> fails { TransportErr };
+    fn duration_ms() -> Option<u64>;
+    fn close();
+}
+
+pub layer StreamSource.Empty: StreamSource {
+    fn fetch_chunk(range: ByteRange) -> Vec<u8> fails { TransportErr } {
+        if range.end_inclusive < range.start {
+            fail transport_err(.RangeRejected, 0, "invalid byte range")
+        }
+        []
+    }
+
+    fn duration_ms() -> Option<u64> {
+        .None
+    }
+
+    fn close() {}
+}

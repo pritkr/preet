@@ -1,0 +1,198 @@
+namespace preet_local_folders;
+
+pub struct LocalFileEntry {
+    pub rel_path: str,
+    pub size_bytes: u64,
+    pub is_symlink: bool,
+    pub ext: str,
+}
+
+fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn is_path_sep(b: u8) -> bool {
+    b == 47 || b == 92
+}
+
+fn ext_eq_ignore_case(s: str, start: u64, ext_lower: str) -> bool {
+    let ext_len = ext_lower.len()
+    if s.len() - start != ext_len {
+        return false
+    }
+    let i: u64 = 0
+    while i < ext_len {
+        if to_ascii_lower(s.byte(start + i)) != ext_lower.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn last_sep_start(path: str) -> u64 {
+    let n = path.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        if is_path_sep(path.byte(i)) {
+            return i + 1
+        }
+    }
+    0
+}
+
+fn has_hidden_path(path: str) -> bool {
+    let n = path.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        let at_end = i == n
+        let is_sep = !at_end && is_path_sep(path.byte(i))
+        if at_end || is_sep {
+            if i > seg_start && path.byte(seg_start) == 46 {
+                return true
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+fn last_dot_in_segment(path: str, base_start: u64) -> Option<u64> {
+    let i: u64 = path.len()
+    while i > base_start {
+        i -= 1
+        if path.byte(i) == 46 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `path` has a supported audio file extension
+/// (`.flac`, `.mp3`, `.m4a`, `.ogg`, `.opus`, `.wav`), case-insensitively,
+/// and is not inside or named as a hidden dotfile/directory.
+pub fn is_supported_audio_ext(path: str) -> bool {
+    let n = path.len()
+    if n == 0 {
+        return false
+    }
+    // Reject hidden dotfiles and their directories (e.g. ".mp3", "dir/.hidden.flac",
+    // ".thumb/track.mp3").
+    if has_hidden_path(path) {
+        return false
+    }
+    let base_start = last_sep_start(path)
+    if base_start >= n {
+        return false
+    }
+    let .Some(dot_idx) = last_dot_in_segment(path, base_start) else {
+        return false
+    }
+    // Reject dotfiles with no stem (e.g. "dir/.flac").
+    if dot_idx == base_start {
+        return false
+    }
+    ext_eq_ignore_case(path, dot_idx, ".flac")
+        || ext_eq_ignore_case(path, dot_idx, ".mp3")
+        || ext_eq_ignore_case(path, dot_idx, ".m4a")
+        || ext_eq_ignore_case(path, dot_idx, ".ogg")
+        || ext_eq_ignore_case(path, dot_idx, ".opus")
+        || ext_eq_ignore_case(path, dot_idx, ".wav")
+}
+
+/// Returns `true` if `path` contains an embedded NUL byte or any `..` segment.
+pub fn has_path_traversal(path: str) -> bool {
+    let n = path.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        let at_end = i == n
+        if !at_end && path.byte(i) == 0 {
+            return true
+        }
+        let is_sep = !at_end && is_path_sep(path.byte(i))
+        if at_end || is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2 && path.byte(seg_start) == 46 && path.byte(seg_start + 1) == 46 {
+                return true
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+/// Filters `entries` to safe, non-empty, non-symlink, non-hidden audio files
+/// without traversal, deduplicating by `rel_path` while preserving first-seen order.
+pub fn filter_safe_audio_entries(entries: [LocalFileEntry]) -> Vec<LocalFileEntry> {
+    let out: Vec<LocalFileEntry> = []
+    let seen: std.Set<str> = std.Set.new()
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i].clone()
+        let safe = !e.is_symlink
+            && e.size_bytes > 0
+            && !has_path_traversal(e.rel_path)
+            && !has_path_traversal(e.ext)
+            && is_supported_audio_ext(e.rel_path)
+        if safe && seen.insert(e.rel_path.clone()) {
+            out.push(move e)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Derives a display title from `rel_path` by stripping directory prefix and extension.
+/// Safe on empty strings, trailing separators, dotfiles, and UTF-8 names.
+pub fn derive_title_from_path(rel_path: str) -> str {
+    let n = rel_path.len()
+    if n == 0 {
+        return ""
+    }
+    let base_start = last_sep_start(rel_path)
+    if base_start >= n {
+        return ""
+    }
+    match last_dot_in_segment(rel_path, base_start) {
+        .Some(dot_idx) if dot_idx > base_start => rel_path[base_start..dot_idx].clone(),
+        _ => rel_path[base_start..n].clone(),
+    }
+}
+
+pub service FolderReader {
+    fn list_entries(root: str) -> Vec<LocalFileEntry> fails { preet_contract.ParseErr }
+}
+
+pub layer FolderReader.Empty: FolderReader {
+    fn list_entries(_root: str) -> Vec<LocalFileEntry> fails { preet_contract.ParseErr } {
+        []
+    }
+}
+
+/// Scans `root` via `FolderReader`, rejecting empty or traversal roots and
+/// returning only safe, non-empty, supported audio entries.
+pub fn scan_folder(root: str) -> Vec<LocalFileEntry> needs { FolderReader } fails { preet_contract.ParseErr } {
+    if root.trim().is_empty() {
+        fail preet_contract.ParseErr {
+            field: "root",
+            message: "folder root must not be empty",
+        }
+    }
+    if has_path_traversal(root) {
+        fail preet_contract.ParseErr {
+            field: "root",
+            message: "folder root contains path traversal or NUL byte",
+        }
+    }
+    let entries = FolderReader.list_entries(root)?
+    filter_safe_audio_entries(entries.view_of())
+}

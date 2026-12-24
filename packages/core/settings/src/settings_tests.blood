@@ -1,0 +1,446 @@
+namespace preet_settings;
+
+test "default_settings passes validation" {
+    let d = default_settings()
+    assert d.theme_id == "studio"
+    assert d.palette_id == .None
+    assert d.volume_pct == 100
+    assert d.audio_quality == .High
+    assert d.sponsorblock_enabled
+    assert !d.scrobble_enabled
+    assert d.offline_quota_mb == 2048
+    validate_settings(d)?
+}
+
+test "validate_settings accepts all built-in themes and boundary values" {
+    let paper = UserSettings {
+        theme_id: "paper",
+        appearance_dark: false,
+        volume_pct: 0,
+        audio_quality: .Standard,
+        sponsorblock_enabled: false,
+        scrobble_enabled: true,
+        offline_quota_mb: MIN_OFFLINE_QUOTA_MB,
+        reduced_motion: true,
+        reduced_transparency: false,
+    }
+    validate_settings(paper)?
+
+    let nocturne = UserSettings {
+        theme_id: "nocturne",
+        appearance_dark: true,
+        volume_pct: MAX_VOLUME_PCT,
+        audio_quality: .LosslessLocal,
+        sponsorblock_enabled: true,
+        scrobble_enabled: true,
+        offline_quota_mb: MAX_OFFLINE_QUOTA_MB,
+        reduced_motion: false,
+        reduced_transparency: true,
+    }
+    validate_settings(nocturne)?
+
+    let sleeve = UserSettings {
+        theme_id: "sleeve",
+        appearance_dark: true,
+        volume_pct: 150,
+        audio_quality: .High,
+        sponsorblock_enabled: true,
+        scrobble_enabled: false,
+        offline_quota_mb: 1024,
+        reduced_motion: false,
+        reduced_transparency: false,
+    }
+    validate_settings(sleeve)?
+}
+
+test "validate_settings rejects invalid theme_id" {
+    let bad = UserSettings {
+        theme_id: "neon",
+        appearance_dark: true,
+        volume_pct: 100,
+        audio_quality: .High,
+        sponsorblock_enabled: true,
+        scrobble_enabled: false,
+        offline_quota_mb: 2048,
+        reduced_motion: false,
+        reduced_transparency: false,
+    }
+    let rejected = try {
+        validate_settings(bad)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "theme_id"
+    }
+    assert rejected
+}
+
+test "validate_settings rejects volume_pct above 200" {
+    let bad = UserSettings {
+        theme_id: "studio",
+        appearance_dark: false,
+        volume_pct: 201,
+        audio_quality: .High,
+        sponsorblock_enabled: true,
+        scrobble_enabled: false,
+        offline_quota_mb: 2048,
+        reduced_motion: false,
+        reduced_transparency: false,
+    }
+    let rejected = try {
+        validate_settings(bad)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "volume_pct"
+    }
+    assert rejected
+}
+
+test "validate_settings rejects offline_quota_mb outside 64..=102400" {
+    let too_low = UserSettings {
+        theme_id: "studio",
+        appearance_dark: false,
+        volume_pct: 100,
+        audio_quality: .High,
+        sponsorblock_enabled: true,
+        scrobble_enabled: false,
+        offline_quota_mb: 32,
+        reduced_motion: false,
+        reduced_transparency: false,
+    }
+    let low_rejected = try {
+        validate_settings(too_low)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "offline_quota_mb"
+    }
+    assert low_rejected
+
+    let too_high = UserSettings {
+        theme_id: "studio",
+        appearance_dark: false,
+        volume_pct: 100,
+        audio_quality: .High,
+        sponsorblock_enabled: true,
+        scrobble_enabled: false,
+        offline_quota_mb: 200_000,
+        reduced_motion: false,
+        reduced_transparency: false,
+    }
+    let high_rejected = try {
+        validate_settings(too_high)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "offline_quota_mb"
+    }
+    assert high_rejected
+}
+
+test "update_settings round-trips valid state and leaves store unchanged on error" {
+    provide { SettingsStore.InMemory } {
+        let initial = SettingsStore.load()
+        assert initial.theme_id == "studio"
+        assert initial.volume_pct == 100
+
+        let next = UserSettings {
+            theme_id: "nocturne",
+            appearance_dark: true,
+            volume_pct: 145,
+            audio_quality: .LosslessLocal,
+            sponsorblock_enabled: false,
+            scrobble_enabled: true,
+            offline_quota_mb: 4096,
+            reduced_motion: true,
+            reduced_transparency: true,
+        }
+        update_settings(next)?
+
+        let loaded = SettingsStore.load()
+        assert loaded.theme_id == "nocturne"
+        assert loaded.appearance_dark
+        assert loaded.volume_pct == 145
+        assert loaded.audio_quality == .LosslessLocal
+        assert !loaded.sponsorblock_enabled
+        assert loaded.scrobble_enabled
+        assert loaded.offline_quota_mb == 4096
+        assert loaded.reduced_motion
+        assert loaded.reduced_transparency
+
+        let invalid = UserSettings {
+            theme_id: "studio",
+            appearance_dark: false,
+            volume_pct: 201,
+            audio_quality: .Standard,
+            sponsorblock_enabled: true,
+            scrobble_enabled: false,
+            offline_quota_mb: 2048,
+            reduced_motion: false,
+            reduced_transparency: false,
+        }
+        let rejected = try {
+            update_settings(invalid)?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "volume_pct"
+        }
+        assert rejected
+
+        let after_err = SettingsStore.load()
+        assert after_err.theme_id == "nocturne"
+        assert after_err.volume_pct == 145
+        assert after_err.offline_quota_mb == 4096
+    }
+}
+
+test "select_theme and select_palette_override sync SettingsStore and ThemeRegistry" {
+    provide {
+        SettingsStore.InMemory,
+        preet_theme_store.ThemeRegistry.InMemory,
+    } {
+        select_theme("dynamic-bg")?
+        assert SettingsStore.load().theme_id == "dynamic-bg"
+        assert preet_theme_store.ThemeRegistry.active_id() == "dynamic-bg"
+
+        select_palette_override(.Atlantic)?
+        let ov = preet_theme_store.ThemeRegistry.load_overrides("dynamic-bg")
+        match ov {
+            .Some(loaded) => assert loaded.palette_id == .Some(.Atlantic),
+            .None => assert false,
+        }
+
+        let rejected = try {
+            select_theme("does-not-exist")?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "id",
+        }
+        assert rejected
+        assert SettingsStore.load().theme_id == "dynamic-bg"
+    }
+}
+
+test "validate_theme_id accepts known themes and rejects unknown or unsafe IDs" {
+    validate_theme_id("studio")?
+    validate_theme_id("paper")?
+    validate_theme_id("nocturne")?
+    validate_theme_id("sleeve")?
+    validate_theme_id("everforest-dark")?
+
+    for bad in ["neon", "", "../studio", "Studio", "studio theme"] {
+        let rejected = try {
+            validate_theme_id(bad)?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "theme_id",
+        }
+        assert rejected
+    }
+}
+
+test "parse_palette_id and validate_palette_id accept all editorial palettes and reject unknown" {
+    assert parse_palette_id("terracotta")? == .Terracotta
+    assert parse_palette_id("atlantic")? == .Atlantic
+    assert parse_palette_id("olive")? == .Olive
+    assert parse_palette_id("garnet")? == .Garnet
+    assert parse_palette_id("cobalt")? == .Cobalt
+    assert parse_palette_id("graphite")? == .Graphite
+
+    for slug in ["terracotta", "atlantic", "olive", "garnet", "cobalt", "graphite"] {
+        validate_palette_id(slug)?
+    }
+
+    let rejected = try {
+        validate_palette_id("neon-slop")?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "palette_id",
+    }
+    assert rejected
+}
+
+test "validate_settings accepts every explicit palette override" {
+    let palettes = [
+        preet_palette.EditorialPaletteId.Terracotta,
+        preet_palette.EditorialPaletteId.Atlantic,
+        preet_palette.EditorialPaletteId.Olive,
+        preet_palette.EditorialPaletteId.Garnet,
+        preet_palette.EditorialPaletteId.Cobalt,
+        preet_palette.EditorialPaletteId.Graphite,
+    ]
+    for id in palettes {
+        let s = UserSettings {
+            theme_id: "studio",
+            palette_id: .Some(id),
+            appearance_dark: false,
+            volume_pct: 100,
+            audio_quality: .High,
+            sponsorblock_enabled: true,
+            scrobble_enabled: false,
+            offline_quota_mb: 2048,
+            reduced_motion: false,
+            reduced_transparency: false,
+        }
+        validate_settings(s)?
+    }
+}
+
+test "update_settings round-trips palette_id and syncs into loaded settings" {
+    provide { SettingsStore.InMemory } {
+        let next = UserSettings {
+            theme_id: "nocturne",
+            palette_id: .Some(.Cobalt),
+            appearance_dark: true,
+            volume_pct: 120,
+            audio_quality: .High,
+            sponsorblock_enabled: true,
+            scrobble_enabled: false,
+            offline_quota_mb: 2048,
+            reduced_motion: true,
+            reduced_transparency: false,
+        }
+        update_settings(next)?
+        assert SettingsStore.load().palette_id == .Some(.Cobalt)
+    }
+}
+
+test "select_palette_override persists palette in settings and clear_palette_override removes it" {
+    provide {
+        SettingsStore.InMemory,
+        preet_theme_store.ThemeRegistry.InMemory,
+    } {
+        select_palette_override(.Garnet)?
+        assert SettingsStore.load().palette_id == .Some(.Garnet)
+        match preet_theme_store.ThemeRegistry.load_overrides("studio") {
+            .Some(o) => assert o.palette_id == .Some(.Garnet),
+            .None => assert false,
+        }
+
+        clear_palette_override()?
+        assert SettingsStore.load().palette_id == .None
+        match preet_theme_store.ThemeRegistry.load_overrides("studio") {
+            .Some(o) => assert o.palette_id == .None,
+            .None => assert false,
+        }
+        assert SettingsStore.load().theme_id == "studio"
+    }
+}
+
+test "select_theme carries the target theme's stored palette override into settings" {
+    provide {
+        SettingsStore.InMemory,
+        preet_theme_store.ThemeRegistry.InMemory,
+    } {
+        select_theme("studio")?
+        select_palette_override(.Olive)?
+        assert SettingsStore.load().palette_id == .Some(.Olive)
+
+        select_theme("paper")?
+        assert SettingsStore.load().theme_id == "paper"
+        assert SettingsStore.load().palette_id == .None
+
+        select_theme("studio")?
+        assert SettingsStore.load().palette_id == .Some(.Olive)
+    }
+}
+
+test "reset_appearance_settings resets only appearance and theme fields" {
+    let configured = UserSettings {
+        theme_id: "dynamic-bg",
+        palette_id: .Some(.Atlantic),
+        appearance_dark: true,
+        volume_pct: 145,
+        audio_quality: .LosslessLocal,
+        sponsorblock_enabled: false,
+        scrobble_enabled: true,
+        offline_quota_mb: 4096,
+        reduced_motion: true,
+        reduced_transparency: true,
+    }
+    let reset = reset_appearance_settings(configured)
+    assert reset.theme_id == "studio"
+    assert reset.palette_id == .None
+    assert !reset.appearance_dark
+    assert !reset.reduced_motion
+    assert !reset.reduced_transparency
+    assert reset.volume_pct == 145
+    assert reset.audio_quality == .LosslessLocal
+    assert !reset.sponsorblock_enabled
+    assert reset.scrobble_enabled
+    assert reset.offline_quota_mb == 4096
+    validate_settings(reset)?
+}
+
+test "reset_appearance restores defaults and resets registry state safely" {
+    provide {
+        SettingsStore.InMemory,
+        preet_theme_store.ThemeRegistry.InMemory,
+    } {
+        let configured = UserSettings {
+            theme_id: "studio",
+            palette_id: .None,
+            appearance_dark: true,
+            volume_pct: 145,
+            audio_quality: .LosslessLocal,
+            sponsorblock_enabled: false,
+            scrobble_enabled: true,
+            offline_quota_mb: 4096,
+            reduced_motion: true,
+            reduced_transparency: true,
+        }
+        update_settings(configured)?
+        select_theme("nocturne")?
+        select_palette_override(.Cobalt)?
+        assert SettingsStore.load().theme_id == "nocturne"
+        assert SettingsStore.load().palette_id == .Some(.Cobalt)
+        assert preet_theme_store.ThemeRegistry.active_id() == "nocturne"
+
+        reset_appearance()?
+        let loaded = SettingsStore.load()
+        assert loaded.theme_id == "studio"
+        assert loaded.palette_id == .None
+        assert !loaded.appearance_dark
+        assert !loaded.reduced_motion
+        assert !loaded.reduced_transparency
+        assert loaded.volume_pct == 145
+        assert loaded.audio_quality == .LosslessLocal
+        assert !loaded.sponsorblock_enabled
+        assert loaded.scrobble_enabled
+        assert loaded.offline_quota_mb == 4096
+        assert preet_theme_store.ThemeRegistry.active_id() == "studio"
+        match preet_theme_store.ThemeRegistry.load_overrides("studio") {
+            .Some(o) => assert o.palette_id == .None,
+            .None => assert false,
+        }
+    }
+}
+
+test "reset_settings restores validated defaults after mutations" {
+    provide { SettingsStore.InMemory } {
+        let configured = UserSettings {
+            theme_id: "nocturne",
+            palette_id: .Some(.Graphite),
+            appearance_dark: true,
+            volume_pct: 180,
+            audio_quality: .Standard,
+            sponsorblock_enabled: false,
+            scrobble_enabled: true,
+            offline_quota_mb: 512,
+            reduced_motion: true,
+            reduced_transparency: true,
+        }
+        update_settings(configured)?
+        reset_settings()
+        let loaded = SettingsStore.load()
+        let defaults = default_settings()
+        assert loaded.theme_id == defaults.theme_id
+        assert loaded.palette_id == defaults.palette_id
+        assert loaded.appearance_dark == defaults.appearance_dark
+        assert loaded.volume_pct == defaults.volume_pct
+        assert loaded.audio_quality == defaults.audio_quality
+        assert loaded.sponsorblock_enabled == defaults.sponsorblock_enabled
+        assert loaded.scrobble_enabled == defaults.scrobble_enabled
+        assert loaded.offline_quota_mb == defaults.offline_quota_mb
+        assert loaded.reduced_motion == defaults.reduced_motion
+        assert loaded.reduced_transparency == defaults.reduced_transparency
+        validate_settings(loaded)?
+    }
+}

@@ -1,0 +1,316 @@
+namespace preet_http;
+
+// HTTP/2 header list limit raised from default 16 KiB to 64 KiB
+// to handle large YouTube Music / InnerTube response headers.
+pub const SETTINGS_MAX_HEADER_LIST_SIZE: u32 = 65536
+
+// Minimum TLS protocol version permitted for any request.
+// TLS 1.2-only servers fail cleanly with NetErrKind.TlsUnsupported (never downgraded).
+pub const MIN_TLS_VERSION_MAJOR: u8 = 1
+pub const MIN_TLS_VERSION_MINOR: u8 = 3
+
+@derive(Copy, Eq)
+pub enum HttpMethod {
+    Get,
+    Post,
+    Head,
+    Put,
+    Delete,
+}
+
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct HttpRequest {
+    pub method: HttpMethod,
+    pub url: str,
+    pub headers: Vec<HttpHeader>,
+    pub body: Vec<u8>,
+    pub carries_credentials: bool,
+    pub timeout_ms: u32 = 15000,
+    pub max_header_list_size: u32 = SETTINGS_MAX_HEADER_LIST_SIZE,
+    pub accept_encoding: str = "gzip, deflate",
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<HttpHeader>,
+    pub body: Vec<u8>,
+    pub final_url: str,
+    pub backend_used: preet_contract.TlsBackend,
+    // Defaults to 0.0 so a backend that omits negotiated TLS version fails closed
+    // in Http.TlsGate.send -> validate_tls_version instead of assuming TLS 1.3.
+    pub tls_version_major: u8 = 0,
+    pub tls_version_minor: u8 = 0,
+}
+
+// Fail-closed TLS verification policy.
+// INVARIANT: No "allow insecure certs" field exists anywhere in Preet.
+// `blood_tls_verified` defaults to false; cookie-bearing requests are
+// hard-blocked on BloodTls and auto-promoted to PlatformTls until the
+// negative-cert fixture matrix passes with 0 false_accept.
+@derive(Copy, Eq)
+pub struct TlsPolicy {
+    pub blood_tls_verified: bool = false,
+    pub preferred_backend: preet_contract.TlsBackend = .PlatformTls,
+}
+
+pub fn TlsPolicy.default_fail_closed() -> TlsPolicy {
+    TlsPolicy {
+        blood_tls_verified: false,
+        preferred_backend: preet_contract.TlsBackend.PlatformTls,
+    }
+}
+
+pub fn TlsPolicy.with_preferred(preferred: preet_contract.TlsBackend) -> TlsPolicy {
+    TlsPolicy {
+        blood_tls_verified: false,
+        preferred_backend: preferred,
+    }
+}
+
+pub fn TlsPolicy.with_verified_blood_tls(preferred: preet_contract.TlsBackend) -> TlsPolicy {
+    TlsPolicy {
+        blood_tls_verified: true,
+        preferred_backend: preferred,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TlsDecisionKind {
+    Allow,
+    PromotedToPlatformTls,
+}
+
+@derive(Copy, Eq)
+pub struct TlsDecision {
+    pub kind: TlsDecisionKind,
+    pub backend: preet_contract.TlsBackend,
+}
+
+// Select the TLS backend for an outgoing request under fail-closed rules.
+// If `carries_credentials` is true and `blood_tls_verified` is false,
+// BloodTls is NEVER used — the request is auto-promoted to PlatformTls.
+pub fn select_tls_backend(policy: TlsPolicy, carries_credentials: bool) -> TlsDecision {
+    if carries_credentials && !policy.blood_tls_verified {
+        return TlsDecision {
+            kind: TlsDecisionKind.PromotedToPlatformTls,
+            backend: preet_contract.TlsBackend.PlatformTls,
+        }
+    }
+    TlsDecision {
+        kind: TlsDecisionKind.Allow,
+        backend: policy.preferred_backend,
+    }
+}
+
+// Strict gate check used when a caller explicitly requests a specific backend.
+// Returns NetErr(TlsRejected) if cookie-bearing traffic tries to force BloodTls
+// while `blood_tls_verified` is false.
+pub fn validate_explicit_backend(
+    policy: TlsPolicy,
+    requested: preet_contract.TlsBackend,
+    carries_credentials: bool,
+) -> preet_contract.TlsBackend fails { preet_contract.NetErr } {
+    if carries_credentials && requested == preet_contract.TlsBackend.BloodTls && !policy.blood_tls_verified {
+        fail preet_contract.NetErr {
+            kind: preet_contract.NetErrKind.TlsRejected,
+            status: 0,
+            message: "BloodTls blocked for cookie-bearing request until negative-cert suite passes (0 false_accept)",
+        }
+    }
+    requested
+}
+
+// Enforce TLS 1.3 minimum without silent downgrade.
+// Missing/zeroed TLS version (0.0) also fails closed with TlsUnsupported.
+pub fn validate_tls_version(major: u8, minor: u8) fails { preet_contract.NetErr } {
+    if major == 0 && minor == 0 {
+        fail preet_contract.NetErr {
+            kind: preet_contract.NetErrKind.TlsUnsupported,
+            status: 0,
+            message: "TLS version missing from transport response; failing closed (TLS 1.3 required)",
+        }
+    }
+    if major < MIN_TLS_VERSION_MAJOR || (major == MIN_TLS_VERSION_MAJOR && minor < MIN_TLS_VERSION_MINOR) {
+        fail preet_contract.NetErr {
+            kind: preet_contract.NetErrKind.TlsUnsupported,
+            status: 0,
+            message: "TLS 1.3 required; peer negotiated an unsupported older protocol",
+        }
+    }
+}
+
+// Remote config may ONLY narrow AuthMode permissions, never widen them.
+pub fn narrow_auth_mode(
+    client: preet_contract.InnerTubeClientId,
+    requested: preet_contract.AuthMode,
+) -> preet_contract.AuthMode {
+    let cap = preet_contract.max_allowed_auth_mode(client)
+    match cap {
+        .AnonymousOnly => preet_contract.AuthMode.AnonymousOnly,
+        .CookiesOrAnonymous => match requested {
+            .AnonymousOnly => preet_contract.AuthMode.AnonymousOnly,
+            .CookiesOrAnonymous => preet_contract.AuthMode.CookiesOrAnonymous,
+            .CookiesRequired => preet_contract.AuthMode.CookiesOrAnonymous,
+        },
+        .CookiesRequired => requested,
+    }
+}
+
+// Guard whether cookies/Authorization headers may be attached for a client.
+pub fn client_allows_cookies(
+    client: preet_contract.InnerTubeClientId,
+    requested: preet_contract.AuthMode,
+) -> bool {
+    narrow_auth_mode(client, requested) != preet_contract.AuthMode.AnonymousOnly
+}
+
+pub fn require_cookie_permission(
+    client: preet_contract.InnerTubeClientId,
+    requested: preet_contract.AuthMode,
+    has_credentials: bool,
+) fails { preet_contract.AuthErr } {
+    let effective = narrow_auth_mode(client, requested)
+    if has_credentials && effective == preet_contract.AuthMode.AnonymousOnly {
+        fail preet_contract.AuthErr {
+            kind: preet_contract.AuthErrKind.ForbiddenAnonymousClient,
+            message: "Credentials forbidden for anonymous-only InnerTube client",
+        }
+    }
+}
+
+// ASCII lowercase helper (no locale dependence).
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+// Case-insensitive check for credential-bearing HTTP headers.
+pub fn is_credential_header(name: str) -> bool {
+    let lower = to_ascii_lower(name.trim())
+    lower == "cookie"
+        || lower == "set-cookie"
+        || lower == "authorization"
+        || lower == "proxy-authorization"
+        || lower == "sapisid"
+        || lower == "x-goog-authuser"
+        || lower == "x-goog-pageid"
+        || lower == "x-goog-visitor-id"
+        || lower == "x-youtube-client-auth"
+        || lower == "x-goog-signature"
+}
+
+// Normalize an origin by ASCII-lowercasing, trimming, and stripping default ports
+// (:443 for https://, :80 for http://). Trap-free on malformed inputs.
+priv fn normalize_origin(origin: str) -> str {
+    let lower = to_ascii_lower(origin.trim())
+    if lower.starts_with("https://") {
+        let auth = lower[8..lower.len()]
+        if auth.len() > 4 && !auth.contains("/") && !auth.contains("?") && !auth.contains("#") && auth.ends_with(":443") {
+            return lower[0..(lower.len() - 4)].clone()
+        }
+    } else if lower.starts_with("http://") {
+        let auth = lower[7..lower.len()]
+        if auth.len() > 3 && !auth.contains("/") && !auth.contains("?") && !auth.contains("#") && auth.ends_with(":80") {
+            return lower[0..(lower.len() - 3)].clone()
+        }
+    }
+    lower
+}
+
+// Strip credential headers when a redirect crosses origins.
+pub fn strip_headers_for_cross_origin_redirect(
+    headers: Vec<HttpHeader>,
+    from_origin: str,
+    to_origin: str,
+) -> Vec<HttpHeader> {
+    if normalize_origin(from_origin) == normalize_origin(to_origin) {
+        return headers.clone()
+    }
+    let out: Vec<HttpHeader> = []
+    for h in headers {
+        if !is_credential_header(h.name) {
+            out.push(HttpHeader {
+                name: h.name.clone(),
+                value: h.value.clone(),
+            })
+        }
+    }
+    out
+}
+
+// Extract lowercase "scheme://host[:port]" origin from a URL.
+// Returns "" on malformed URL so callers fail closed (treat as cross-origin).
+pub fn extract_origin(url: str) -> str {
+    let scheme_end = url.find("://") catch { NotFound => return "" }
+    let scheme = to_ascii_lower(url[0..scheme_end].clone())
+    let after_scheme = scheme_end + 3
+    if after_scheme >= url.len() {
+        return ""
+    }
+    let rest = url[after_scheme..url.len()]
+    let end = loop (i: u64 = 0) {
+        if i >= rest.len() {
+            break i
+        }
+        let b = rest.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            break i
+        }
+        continue(i + 1)
+    }
+    if end == 0 {
+        return ""
+    }
+    let authority = to_ascii_lower(rest[0..end].clone())
+    let out = std.bytes.Bytes.with_capacity(scheme.len() + 3 + authority.len())
+    out.push_str(scheme)
+    out.push_str("://")
+    out.push_str(authority)
+    out.to_str() catch { std.Malformed { .. } => return "" }
+}
+
+// Detect whether an outgoing request carries credential headers.
+pub fn request_carries_credentials(req: HttpRequest) -> bool {
+    if req.carries_credentials {
+        return true
+    }
+    for h in req.headers {
+        if is_credential_header(h.name) && !h.value.trim().is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// Effectful HTTP transport implemented by PlatformTls FFI and BloodTls layers.
+pub service Http {
+    fn send(req: HttpRequest, policy: TlsPolicy) -> HttpResponse fails { preet_contract.NetErr };
+}
+
+/// Wrapping middleware layer enforcing fail-closed TLS policy:
+/// cookie-bearing requests are promoted to PlatformTls whenever BloodTls is unverified.
+/// Stack above any concrete Http layer with: `provide { base_http, Http.TlsGate } { ... }`.
+pub layer Http.TlsGate: Http needs { Http } {
+    fn send(req: HttpRequest, policy: TlsPolicy) -> HttpResponse fails { preet_contract.NetErr } {
+        let decision = select_tls_backend(policy, request_carries_credentials(req))
+        let effective = TlsPolicy {
+            blood_tls_verified: policy.blood_tls_verified,
+            preferred_backend: decision.backend,
+        }
+        let resp = Http.send(req, effective)?
+        validate_tls_version(resp.tls_version_major, resp.tls_version_minor)?
+        resp
+    }
+}

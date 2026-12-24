@@ -1,0 +1,33 @@
+namespace preet_contract;
+
+pub struct HelloRequest {
+    pub supported_versions: Vec<u32>,
+    pub client_kind: ClientKind,
+    pub known_epoch: Option<u64>,
+    pub last_sequence: Option<u64>,
+    pub subscribe_audio_levels: bool,
+}
+
+pub enum Command {
+    Play,
+    Pause,
+    TogglePlayPause,
+    Stop,
+    Next,
+    Previous,
+    SeekMs { position_ms: u64 },
+    SetVolume { volume: f32 },
+    SetMuted { muted: bool },
+    SetRepeat { mode: RepeatMode },
+    SetShuffle { enabled: bool },
+    MutateQueue { mutation: QueueMutation },
+    SubscribeAudioLevels { enabled: bool },
+    RequestResource { resource_revision: u64, offset: u64, max_bytes: u32 },
+    AcquireVideoLease { video_id: str },
+    ReleaseVideoLease { lease_id: u64 },
+}
+
+pub struct CommandEnvelope {
+    pub request_id: u64,
+    pub command: Command,
+}

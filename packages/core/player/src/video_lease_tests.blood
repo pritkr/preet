@@ -1,0 +1,514 @@
+namespace preet_player;
+
+priv fn anonymous_request(conn_id: u64, queue_rev: u64) -> VideoLeaseRequest {
+    VideoLeaseRequest {
+        conn_id,
+        auth_mode: preet_contract.AuthMode.AnonymousOnly,
+        prior: .Playing { queue_rev },
+    }
+}
+
+priv fn granted_lease(conn_id: u64, queue_rev: u64) -> VideoPresentationLease fails { VideoLeaseErr } {
+    let lease = VideoPresentationLease.new()
+    let _ = request_lease(mut lease, anonymous_request(conn_id, queue_rev))?
+    let _ = mark_backend_ready(mut lease)?
+    let _ = confirm_audio_relinquished(mut lease)?
+    lease
+}
+
+test "lease lifecycle prepares backend before audio relinquish and grants cleanly" {
+    let lease = VideoPresentationLease.new()
+    assert lease.state == .Idle
+    assert lease.holder_conn_id == 0
+    assert lease.lease_gen == 0
+    assert !lease.prior_was_playing
+    assert lease.prior_queue_rev == 0
+    assert !lease.restore_cancelled
+    assert !lease.audio_relinquished
+    assert !lease.backend_ready
+
+    let requested = request_lease(mut lease, anonymous_request(10, 7))?
+    assert requested == .Requesting
+    assert lease.state == .Requesting
+    assert lease.holder_conn_id == 10
+    assert lease.lease_gen == 1
+    assert lease.prior_was_playing
+    assert lease.prior_queue_rev == 7
+    assert !lease.restore_cancelled
+    assert !lease.audio_relinquished
+    assert !lease.backend_ready
+
+    // Cannot pause/relinquish music before the video backend is ready.
+    let premature = try {
+        let _ = confirm_audio_relinquished(mut lease)?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.BackendNotReady,
+    }
+    assert premature
+    assert lease.state == .Requesting
+    assert !lease.audio_relinquished
+
+    // Backend ready alone does not grant the lease.
+    let after_backend = mark_backend_ready(mut lease)?
+    assert after_backend == .Requesting
+    assert lease.backend_ready
+    assert !lease.audio_relinquished
+    assert lease.state == .Requesting
+
+    // Both conditions now hold: grant cleanly with zero overlapping audio.
+    let granted = confirm_audio_relinquished(mut lease)?
+    assert granted == .Granted
+    assert lease.state == .Granted
+    assert lease.backend_ready
+    assert lease.audio_relinquished
+
+    // Wrong holder cannot close a granted lease.
+    let wrong_close = try {
+        let _ = close_lease(mut lease, 99)?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.NotHolder,
+    }
+    assert wrong_close
+    assert lease.state == .Granted
+    assert lease.holder_conn_id == 10
+
+    let closed = close_lease(mut lease, 10)?
+    assert closed == .Closed
+    assert lease.state == .Closed
+    assert lease.holder_conn_id == 0
+    assert !lease.backend_ready
+    assert !lease.audio_relinquished
+    assert should_restore_music_on_close(lease, 7)
+    assert !should_restore_music_on_close(lease, 8)
+    assert !should_restore_music_on_close(lease, 0)
+
+    // A closed lease can begin a fresh request with a new generation.
+    let next_req = VideoLeaseRequest {
+        conn_id: 11,
+        auth_mode: preet_contract.AuthMode.AnonymousOnly,
+        prior: .NotPlaying,
+    }
+    let restarted = request_lease(mut lease, next_req)?
+    assert restarted == .Requesting
+    assert lease.state == .Requesting
+    assert lease.holder_conn_id == 11
+    assert lease.lease_gen == 2
+    assert !lease.prior_was_playing
+    assert lease.prior_queue_rev == 0
+}
+
+test "concurrent second client is rejected with OwnedElsewhere and explicit handoff is required" {
+    let lease = granted_lease(10, 5)?
+    assert lease.state == .Granted
+    assert lease.lease_gen == 1
+
+    let rejected = request_lease(mut lease, anonymous_request(20, 9))?
+    assert rejected == .OwnedElsewhere
+    assert lease.state == .OwnedElsewhere
+    assert lease.holder_conn_id == 10
+    assert lease.lease_gen == 1
+    assert lease.prior_queue_rev == 5
+
+    // Repeated conflicting requests remain rejected; second client cannot close.
+    let rejected_again = request_lease(mut lease, anonymous_request(20, 9))?
+    assert rejected_again == .OwnedElsewhere
+    assert lease.state == .OwnedElsewhere
+
+    let stolen_close = try {
+        let _ = close_lease(mut lease, 20)?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.NotHolder,
+    }
+    assert stolen_close
+    assert lease.state == .OwnedElsewhere
+    assert lease.holder_conn_id == 10
+
+    // Non-holder disconnect cannot revoke the existing owner's claim.
+    let after_other_drop = on_client_disconnect(mut lease, 20)
+    assert after_other_drop == .OwnedElsewhere
+    assert lease.state == .OwnedElsewhere
+    assert lease.holder_conn_id == 10
+
+    // Explicit handoff must come from the current holder and confirm old audio stopped.
+    let wrong_source = try {
+        let _ = handoff_lease(mut lease, VideoHandoffRequest {
+            from_conn_id: 20,
+            new_conn_id: 30,
+            auth_mode: preet_contract.AuthMode.AnonymousOnly,
+            prior: .Playing { queue_rev: 9 },
+            old_audio: .Released,
+        })?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.NotHolder,
+    }
+    assert wrong_source
+    assert lease.state == .OwnedElsewhere
+    assert lease.holder_conn_id == 10
+
+    let unconfirmed = try {
+        let _ = handoff_lease(mut lease, VideoHandoffRequest {
+            from_conn_id: 10,
+            new_conn_id: 20,
+            auth_mode: preet_contract.AuthMode.AnonymousOnly,
+            prior: .Playing { queue_rev: 9 },
+            old_audio: .StillAudible,
+        })?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.HandoffNotConfirmed,
+    }
+    assert unconfirmed
+    assert lease.state == .OwnedElsewhere
+    assert lease.holder_conn_id == 10
+    assert lease.lease_gen == 1
+
+    // Approved handoff revokes the old holder and starts a new Requesting lease.
+    let handoff_state = handoff_lease(mut lease, VideoHandoffRequest {
+        from_conn_id: 10,
+        new_conn_id: 20,
+        auth_mode: preet_contract.AuthMode.AnonymousOnly,
+        prior: .Playing { queue_rev: 9 },
+        old_audio: .Released,
+    })?
+    assert handoff_state == .Requesting
+    assert lease.state == .Requesting
+    assert lease.holder_conn_id == 20
+    assert lease.lease_gen == 2
+    assert lease.prior_queue_rev == 9
+    assert lease.audio_relinquished
+    assert !lease.backend_ready
+
+    // Old holder can no longer close or disturb the new lease.
+    let old_holder_close = try {
+        let _ = close_lease(mut lease, 10)?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.NotHolder,
+    }
+    assert old_holder_close
+    assert on_client_disconnect(mut lease, 10) == .Requesting
+    assert lease.holder_conn_id == 20
+
+    // New holder's backend must still become ready before grant.
+    let granted = mark_backend_ready(mut lease)?
+    assert granted == .Granted
+    assert lease.state == .Granted
+    assert lease.holder_conn_id == 20
+    assert should_restore_music_on_close(lease, 9)
+    assert !should_restore_music_on_close(lease, 5)
+}
+
+test "conflicting request during Requesting does not steal pending owner" {
+    let lease = VideoPresentationLease.new()
+    let _ = request_lease(mut lease, anonymous_request(10, 3))?
+    assert lease.state == .Requesting
+
+    let conflict = request_lease(mut lease, anonymous_request(20, 4))?
+    assert conflict == .OwnedElsewhere
+    assert lease.state == .OwnedElsewhere
+    assert lease.holder_conn_id == 10
+    assert lease.lease_gen == 1
+
+    // Original pending holder can still finish preparation without being granted early.
+    let ready = mark_backend_ready(mut lease)?
+    assert ready == .OwnedElsewhere
+    assert lease.backend_ready
+    assert !lease.audio_relinquished
+    let granted = confirm_audio_relinquished(mut lease)?
+    assert granted == .Granted
+    assert lease.holder_conn_id == 10
+    assert lease.prior_queue_rev == 3
+}
+
+test "N25 EOF disconnect auto-revokes holder and settles to Idle in one step" {
+    let lease = granted_lease(10, 5)?
+    assert lease.state == .Granted
+
+    // Non-holder drop leaves the lease untouched.
+    let other = on_client_disconnect(mut lease, 99)
+    assert other == .Granted
+    assert lease.state == .Granted
+    assert lease.holder_conn_id == 10
+
+    // Holder drop revokes and settles Idle in one call.
+    let dropped = on_client_disconnect(mut lease, 10)
+    assert dropped == .Idle
+    assert lease.state == .Idle
+    assert lease.holder_conn_id == 0
+    assert !lease.backend_ready
+    assert !lease.audio_relinquished
+    assert lease.lease_gen == 1
+    assert lease.prior_was_playing
+    assert lease.prior_queue_rev == 5
+    assert should_restore_music_on_close(lease, 5)
+
+    // Explicit revoke path exposes Revoked, then settles Revoked -> Idle in one step.
+    let _ = request_lease(mut lease, anonymous_request(30, 6))?
+    assert lease.state == .Requesting
+    assert revoke_holder(mut lease, 31) == .Requesting
+    assert revoke_holder(mut lease, 30) == .Revoked
+    assert lease.state == .Revoked
+    assert lease.holder_conn_id == 0
+    assert lease.lease_gen == 2
+    assert settle_revoked(mut lease) == .Idle
+    assert lease.state == .Idle
+    assert settle_revoked(mut lease) == .Idle
+
+    // Requesting holder drop also revokes immediately.
+    let _ = request_lease(mut lease, anonymous_request(40, 7))?
+    assert lease.state == .Requesting
+    let pending_drop = on_client_disconnect(mut lease, 40)
+    assert pending_drop == .Idle
+    assert lease.state == .Idle
+    assert lease.lease_gen == 3
+
+    // New request from Idle works after settlement.
+    let _ = request_lease(mut lease, anonymous_request(50, 8))?
+    assert lease.state == .Requesting
+    assert lease.holder_conn_id == 50
+    assert lease.lease_gen == 4
+}
+
+test "N26 restore music honors prior intent, queue revision, and cancellation" {
+    let restored = granted_lease(10, 42)?
+    let closed = close_lease(mut restored, 10)?
+    assert closed == .Closed
+    assert should_restore_music_on_close(restored, 42)
+    assert !should_restore_music_on_close(restored, 43)
+    assert !should_restore_music_on_close(restored, 0)
+
+    // Prior was not playing: never restore.
+    let silent = VideoPresentationLease.new()
+    let silent_req = VideoLeaseRequest {
+        conn_id: 11,
+        auth_mode: preet_contract.AuthMode.AnonymousOnly,
+        prior: .NotPlaying,
+    }
+    let _ = request_lease(mut silent, silent_req)?
+    let _ = close_lease(mut silent, 11)?
+    assert !should_restore_music_on_close(silent, 0)
+    assert !should_restore_music_on_close(silent, 5)
+
+    // Explicit cancellation blocks restoration even with matching revision.
+    let cancelled = granted_lease(12, 42)?
+    cancel_restore(mut cancelled)
+    assert cancelled.restore_cancelled
+    let _ = close_lease(mut cancelled, 12)?
+    assert !should_restore_music_on_close(cancelled, 42)
+
+    // Every newer playback event cancels stale restoration.
+    let changes: [PlaybackIntentChange] = [
+        PlaybackIntentChange.Pause,
+        PlaybackIntentChange.Stop,
+        PlaybackIntentChange.QueueReplaced,
+        PlaybackIntentChange.SessionSwitch,
+    ]
+    for change in changes {
+        let lease = granted_lease(20, 77)?
+        on_playback_intent_change(mut lease, change)
+        assert lease.restore_cancelled
+        let _ = close_lease(mut lease, 20)?
+        assert !should_restore_music_on_close(lease, 77)
+    }
+
+    // Queue replacement with a changed revision also blocks via revision fence.
+    let replaced = granted_lease(13, 50)?
+    on_playback_intent_change(mut replaced, .QueueReplaced)
+    let _ = close_lease(mut replaced, 13)?
+    assert !should_restore_music_on_close(replaced, 51)
+
+    // A fresh request resets restore_cancelled for the new intent.
+    let fresh = granted_lease(14, 60)?
+    cancel_restore(mut fresh)
+    assert !should_restore_music_on_close(fresh, 60)
+    let _ = close_lease(mut fresh, 14)?
+    let _ = request_lease(mut fresh, anonymous_request(15, 61))?
+    assert !fresh.restore_cancelled
+    let _ = mark_backend_ready(mut fresh)?
+    let _ = confirm_audio_relinquished(mut fresh)?
+    let _ = close_lease(mut fresh, 15)?
+    assert should_restore_music_on_close(fresh, 61)
+    assert !should_restore_music_on_close(fresh, 60)
+}
+
+test "Watch lease enforces AuthMode AnonymousOnly on request and handoff" {
+    let lease = VideoPresentationLease.new()
+
+    let cookies_or_anonymous = try {
+        let _ = request_lease(mut lease, VideoLeaseRequest {
+            conn_id: 10,
+            auth_mode: preet_contract.AuthMode.CookiesOrAnonymous,
+            prior: .Playing { queue_rev: 1 },
+        })?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.NonAnonymousAuth,
+    }
+    assert cookies_or_anonymous
+    assert lease.state == .Idle
+    assert lease.lease_gen == 0
+    assert lease.holder_conn_id == 0
+
+    let cookies_required = try {
+        let _ = request_lease(mut lease, VideoLeaseRequest {
+            conn_id: 10,
+            auth_mode: preet_contract.AuthMode.CookiesRequired,
+            prior: .Playing { queue_rev: 1 },
+        })?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.NonAnonymousAuth,
+    }
+    assert cookies_required
+    assert lease.state == .Idle
+    assert lease.lease_gen == 0
+
+    // AnonymousOnly succeeds.
+    let _ = request_lease(mut lease, anonymous_request(10, 2))?
+    assert lease.state == .Requesting
+    assert lease.lease_gen == 1
+
+    let active = granted_lease(20, 3)?
+    let _ = request_lease(mut active, anonymous_request(21, 4))?
+    assert active.state == .OwnedElsewhere
+
+    let bad_handoff = try {
+        let _ = handoff_lease(mut active, VideoHandoffRequest {
+            from_conn_id: 20,
+            new_conn_id: 21,
+            auth_mode: preet_contract.AuthMode.CookiesOrAnonymous,
+            prior: .Playing { queue_rev: 4 },
+            old_audio: .Released,
+        })?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.NonAnonymousAuth,
+    }
+    assert bad_handoff
+    assert active.state == .OwnedElsewhere
+    assert active.holder_conn_id == 20
+    assert active.lease_gen == 1
+
+    let good_handoff = handoff_lease(mut active, VideoHandoffRequest {
+        from_conn_id: 20,
+        new_conn_id: 21,
+        auth_mode: preet_contract.AuthMode.AnonymousOnly,
+        prior: .Playing { queue_rev: 4 },
+        old_audio: .Released,
+    })?
+    assert good_handoff == .Requesting
+    assert active.holder_conn_id == 21
+    assert active.lease_gen == 2
+}
+
+test "failure recovery is bounded and invalid transitions return typed errors" {
+    let lease = VideoPresentationLease.new()
+
+    let invalid_backend = try {
+        let _ = mark_backend_ready(mut lease)?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.InvalidState,
+    }
+    assert invalid_backend
+    assert lease.state == .Idle
+
+    let invalid_confirm = try {
+        let _ = confirm_audio_relinquished(mut lease)?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.InvalidState,
+    }
+    assert invalid_confirm
+
+    let invalid_fail = try {
+        let _ = fail_preparation(mut lease)?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.InvalidState,
+    }
+    assert invalid_fail
+
+    let invalid_close = try {
+        let _ = close_lease(mut lease, 10)?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.InvalidState,
+    }
+    assert invalid_close
+    assert settle_revoked(mut lease) == .Idle
+
+    let _ = request_lease(mut lease, anonymous_request(10, 5))?
+    assert lease.state == .Requesting
+    let failed = fail_preparation(mut lease)?
+    assert failed == .Failed
+    assert lease.state == .Failed
+    assert lease.holder_conn_id == 0
+    assert !lease.backend_ready
+    assert !lease.audio_relinquished
+    assert lease.prior_was_playing
+    assert lease.prior_queue_rev == 5
+
+    let failed_backend = try {
+        let _ = mark_backend_ready(mut lease)?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.InvalidState,
+    }
+    assert failed_backend
+    assert lease.state == .Failed
+
+    // Failed may retry with a new generation.
+    let retried = request_lease(mut lease, anonymous_request(11, 6))?
+    assert retried == .Requesting
+    assert lease.state == .Requesting
+    assert lease.lease_gen == 2
+    assert lease.holder_conn_id == 11
+    assert lease.prior_queue_rev == 6
+
+    let _ = mark_backend_ready(mut lease)?
+    let _ = confirm_audio_relinquished(mut lease)?
+    assert lease.state == .Granted
+
+    // Handoff on a Granted lease is invalid; no stealing without OwnedElsewhere.
+    let direct_handoff = try {
+        let _ = handoff_lease(mut lease, VideoHandoffRequest {
+            from_conn_id: 11,
+            new_conn_id: 12,
+            auth_mode: preet_contract.AuthMode.AnonymousOnly,
+            prior: .Playing { queue_rev: 7 },
+            old_audio: .Released,
+        })?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.InvalidState,
+    }
+    assert direct_handoff
+    assert lease.state == .Granted
+
+    // Generation exhaustion fails closed without mutating state.
+    let saturated = VideoPresentationLease {
+        state: .Idle,
+        holder_conn_id: 0,
+        lease_gen: std.u64.MAX,
+        prior_was_playing: false,
+        prior_queue_rev: 0,
+        restore_cancelled: false,
+        audio_relinquished: false,
+        backend_ready: false,
+    }
+    let exhausted = try {
+        let _ = request_lease(mut saturated, anonymous_request(13, 8))?
+        false
+    } catch {
+        VideoLeaseErr { kind, .. } => kind == VideoLeaseErrKind.GenerationExhausted,
+    }
+    assert exhausted
+    assert saturated.state == .Idle
+    assert saturated.holder_conn_id == 0
+    assert saturated.lease_gen == std.u64.MAX
+}

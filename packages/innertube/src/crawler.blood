@@ -1,0 +1,211 @@
+namespace preet_innertube;
+
+pub fn bad_to_parse(field: str, err: std.json.Bad) -> preet_contract.ParseErr {
+    preet_contract.ParseErr {
+        field: field.clone(),
+        message: err.format(),
+    }
+}
+
+pub fn parse_root(bytes: [u8]) -> std.json.Cursor fails { preet_contract.ParseErr } {
+    if bytes.len() == 0 {
+        fail preet_contract.ParseErr {
+            field: "$",
+            message: "empty json payload",
+        }
+    }
+    let c = std.json.Cursor.new(bytes)
+    let probe = std.json.Cursor.new(bytes)
+    probe.skip_value() catch {
+        std.json.Bad { .. } => fail preet_contract.ParseErr {
+            field: "$",
+            message: "malformed json root",
+        }
+    }
+    if !probe.at_end() {
+        fail preet_contract.ParseErr {
+            field: "$",
+            message: "trailing bytes after json root",
+        }
+    }
+    c
+}
+
+pub fn opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { preet_contract.ParseErr } {
+    c.opt_field(key) catch {
+        std.json.Bad { .. } => fail preet_contract.ParseErr {
+            field: key.clone(),
+            message: "invalid json field",
+        }
+    }
+}
+
+pub fn req_field(c: std.json.Cursor, key: str) -> std.json.Cursor fails { preet_contract.ParseErr } {
+    c.field(key) catch {
+        std.json.Bad { .. } => fail preet_contract.ParseErr {
+            field: key.clone(),
+            message: "missing or invalid json field",
+        }
+    }
+}
+
+pub fn req_str(c: std.json.Cursor, key: str) -> str fails { preet_contract.ParseErr } {
+    let f = req_field(c, key)?
+    f.as_str() catch {
+        std.json.Bad { .. } => fail preet_contract.ParseErr {
+            field: key.clone(),
+            message: "expected string field",
+        }
+    }
+}
+
+pub fn opt_str(c: std.json.Cursor, key: str) -> Option<str> fails { preet_contract.ParseErr } {
+    c.opt_str(key) catch {
+        std.json.Bad { .. } => fail preet_contract.ParseErr {
+            field: key.clone(),
+            message: "expected optional string field",
+        }
+    }
+}
+
+pub fn str_or(c: std.json.Cursor, key: str, fallback: str) -> str fails { preet_contract.ParseErr } {
+    c.str_or(key, fallback) catch {
+        std.json.Bad { .. } => fail preet_contract.ParseErr {
+            field: key.clone(),
+            message: "expected string field",
+        }
+    }
+}
+
+pub fn opt_u64(c: std.json.Cursor, key: str) -> Option<u64> fails { preet_contract.ParseErr } {
+    c.opt_u64(key) catch {
+        std.json.Bad { .. } => fail preet_contract.ParseErr {
+            field: key.clone(),
+            message: "expected optional u64 field",
+        }
+    }
+}
+
+pub fn u64_or(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { preet_contract.ParseErr } {
+    c.u64_or(key, fallback) catch {
+        std.json.Bad { .. } => fail preet_contract.ParseErr {
+            field: key.clone(),
+            message: "expected u64 field",
+        }
+    }
+}
+
+pub fn opt_bool(c: std.json.Cursor, key: str) -> Option<bool> fails { preet_contract.ParseErr } {
+    c.opt_bool(key) catch {
+        std.json.Bad { .. } => fail preet_contract.ParseErr {
+            field: key.clone(),
+            message: "expected optional bool field",
+        }
+    }
+}
+
+pub fn bool_or(c: std.json.Cursor, key: str, fallback: bool) -> bool fails { preet_contract.ParseErr } {
+    c.bool_or(key, fallback) catch {
+        std.json.Bad { .. } => fail preet_contract.ParseErr {
+            field: key.clone(),
+            message: "expected bool field",
+        }
+    }
+}
+
+pub fn as_str_opt(c: std.json.Cursor) -> Option<str> {
+    let s = c.as_str() catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(s)
+}
+
+pub fn as_u64_opt(c: std.json.Cursor) -> Option<u64> {
+    let v = c.as_u64() catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(v)
+}
+
+pub fn next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { preet_contract.ParseErr } {
+    c.next_elem() catch {
+        std.json.Bad { .. } => fail preet_contract.ParseErr {
+            field: "[]",
+            message: "invalid array element",
+        }
+    }
+}
+
+pub fn field_path(root: std.json.Cursor, keys: [str]) -> Option<std.json.Cursor> fails { preet_contract.ParseErr } {
+    let cur = root
+    for i in 0..keys.len() {
+        match opt_field(cur, keys[i])? {
+            .Some(next) => cur = next,
+            .None => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+// Reads either a plain string, `{ simpleText: "..." }`, or `{ runs: [{ text: "..." }] }`.
+pub fn text_runs(c: std.json.Cursor) -> str fails { preet_contract.ParseErr } {
+    if as_str_opt(c) is .Some(plain) {
+        return plain
+    }
+    if opt_str(c, "simpleText")? is .Some(simple) {
+        return simple
+    }
+    let out = ""
+    if opt_field(c, "runs")? is .Some(runs) {
+        loop (it = runs) {
+            let step = it.next_elem() catch {
+                std.json.Bad { .. } => fail preet_contract.ParseErr {
+                    field: "runs",
+                    message: "invalid runs array",
+                }
+            }
+            match step {
+                .Some(elem) => {
+                    if opt_str(elem, "text")? is .Some(part) {
+                        out.push(part)
+                    }
+                    continue(it)
+                },
+                .None => break,
+            }
+        }
+    }
+    out
+}
+
+// Parses "SS", "MM:SS", or "HH:MM:SS" into milliseconds without trapping.
+pub fn parse_duration_ms(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parts = trimmed.split(":")
+    let ms: u64 = try {
+        let total_secs: u64 = if parts.len() == 1 {
+            std.num.parse_u64(parts[0])?
+        } else if parts.len() == 2 {
+            let m = std.num.parse_u64(parts[0])?
+            let s = std.num.parse_u64(parts[1])?
+            std.u64.checked_add(std.u64.checked_mul(m, 60)?, s)?
+        } else if parts.len() == 3 {
+            let h = std.num.parse_u64(parts[0])?
+            let m = std.num.parse_u64(parts[1])?
+            let s = std.num.parse_u64(parts[2])?
+            let h_secs = std.u64.checked_mul(h, 3600)?
+            let m_secs = std.u64.checked_mul(m, 60)?
+            std.u64.checked_add(std.u64.checked_add(h_secs, m_secs)?, s)?
+        } else {
+            return .None
+        }
+        std.u64.checked_mul(total_secs, 1000)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(ms)
+}

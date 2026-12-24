@@ -1,0 +1,174 @@
+namespace preet_potoken;
+
+@derive(Copy, Eq)
+pub enum PoScope {
+    Gvs,
+    Player,
+    Subs,
+}
+
+pub struct PoKey {
+    pub scope: PoScope,
+    pub client: preet_contract.InnerTubeClientId,
+    pub identity_hash: u64,
+    pub video_id: Option<str>,
+}
+
+pub struct PoTokenEntry {
+    pub key: PoKey,
+    pub token: str,
+    pub expires_ms: u64,
+}
+
+pub struct PoTokenCache {
+    priv entries: Vec<PoTokenEntry>,
+}
+
+priv fn video_id_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .None => match b {
+            .None => true,
+            .Some(_) => false,
+        },
+        .Some(sa) => match b {
+            .None => false,
+            .Some(sb) => sa == sb,
+        },
+    }
+}
+
+priv fn key_eq(a: PoKey, b: PoKey) -> bool {
+    a.scope == b.scope
+        && a.client == b.client
+        && a.identity_hash == b.identity_hash
+        && video_id_eq(a.video_id, b.video_id)
+}
+
+priv fn clone_video_id(video_id: Option<str>) -> Option<str> {
+    match video_id {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+priv fn clone_key(key: PoKey) -> PoKey {
+    PoKey {
+        scope: key.scope,
+        client: key.client,
+        identity_hash: key.identity_hash,
+        video_id: clone_video_id(key.video_id),
+    }
+}
+
+pub fn redact_token(token: str) -> str {
+    if token.is_empty() {
+        ""
+    } else {
+        "[REDACTED]"
+    }
+}
+
+pub fn new_cache() -> PoTokenCache {
+    PoTokenCache { entries: [] }
+}
+
+pub fn cache_len(cache: PoTokenCache) -> u64 {
+    cache.entries.len()
+}
+
+pub fn get_valid(cache: PoTokenCache, key: PoKey, now_ms: u64) -> Option<str> {
+    for i in 0..cache.entries.len() {
+        match cache.entries.get_view(i) {
+            .Some(entry) => {
+                if key_eq(entry.key, key) && entry.expires_ms > now_ms {
+                    return .Some(entry.token.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    .None
+}
+
+pub fn insert(mut cache: PoTokenCache, move key: PoKey, token: str, expires_ms: u64) {
+    if token.trim().is_empty() {
+        return
+    }
+    let kept: Vec<PoTokenEntry> = []
+    let old: Vec<PoTokenEntry> = std.mem.replace(mut cache.entries, move kept)
+    for entry in move old {
+        if !key_eq(entry.key, key) {
+            cache.entries.push(move entry)
+        }
+    }
+    cache.entries.push(PoTokenEntry {
+        key: move key,
+        token: token.clone(),
+        expires_ms: expires_ms,
+    })
+}
+
+pub fn invalidate_it(mut cache: PoTokenCache, key: PoKey) -> bool {
+    let kept: Vec<PoTokenEntry> = []
+    let old: Vec<PoTokenEntry> = std.mem.replace(mut cache.entries, move kept)
+    let removed: bool = false
+    for entry in move old {
+        if key_eq(entry.key, key) {
+            removed = true
+        } else {
+            cache.entries.push(move entry)
+        }
+    }
+    removed
+}
+
+pub fn prune_expired(mut cache: PoTokenCache, now_ms: u64) -> u64 {
+    let kept: Vec<PoTokenEntry> = []
+    let old: Vec<PoTokenEntry> = std.mem.replace(mut cache.entries, move kept)
+    let pruned: u64 = 0
+    for entry in move old {
+        if entry.expires_ms <= now_ms {
+            pruned += 1
+        } else {
+            cache.entries.push(move entry)
+        }
+    }
+    pruned
+}
+
+pub service TokenMinter {
+    fn mint(key: PoKey, now_ms: u64) -> PoTokenEntry fails { preet_contract.AuthErr };
+}
+
+pub layer TokenMinter.Unavailable: TokenMinter {
+    fn mint(_key: PoKey, _now_ms: u64) -> PoTokenEntry fails { preet_contract.AuthErr } {
+        fail preet_contract.AuthErr {
+            kind: .VaultUnavailable,
+            message: "PO token minter unavailable",
+        }
+    }
+}
+
+pub fn get_or_mint(mut cache: PoTokenCache, key: PoKey, now_ms: u64) -> str needs { TokenMinter } fails { preet_contract.AuthErr } {
+    if get_valid(cache, key, now_ms) is .Some(cached) {
+        return cached
+    }
+    let minted: PoTokenEntry = TokenMinter.mint(key, now_ms)?
+    if !key_eq(minted.key, key) {
+        fail preet_contract.AuthErr {
+            kind: .VaultUnavailable,
+            message: "minted PO token key mismatch",
+        }
+    }
+    let token: str = minted.token.clone()
+    if token.trim().is_empty() {
+        fail preet_contract.AuthErr {
+            kind: .VaultUnavailable,
+            message: "minted PO token is empty",
+        }
+    }
+    if minted.expires_ms > now_ms {
+        insert(mut cache, move clone_key(key), token, minted.expires_ms)
+    }
+    token
+}

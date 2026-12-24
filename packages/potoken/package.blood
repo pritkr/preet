@@ -1,0 +1,8 @@
+Package {
+    name: "preet_potoken"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "preet_contract", source: .Path { path: "../contract" } }
+    ]
+    caps: []
+}

@@ -1,0 +1,132 @@
+namespace preet_services;
+
+pub service Clock {
+    fn now_ms() -> u64;
+}
+
+pub layer Clock.Fixed(at_ms: u64): Clock {
+    fn now_ms() -> u64 { at_ms }
+}
+
+pub struct DbRecord {
+    pub key: str,
+    pub value: Vec<u8>,
+}
+
+pub service Db {
+    fn get(table: str, key: str) -> Option<Vec<u8>> fails { preet_contract.DbErr };
+    fn put(table: str, key: str, value: [u8]) -> () fails { preet_contract.DbErr };
+    fn delete(table: str, key: str) -> bool fails { preet_contract.DbErr };
+    fn list_prefix(table: str, prefix: str) -> Vec<DbRecord> fails { preet_contract.DbErr };
+}
+
+struct MemRecord {
+    table: str,
+    key: str,
+    value: Vec<u8>,
+}
+
+struct DbState {
+    records: Vec<MemRecord>,
+}
+
+priv fn empty_db() -> DbState {
+    DbState { records: [] }
+}
+
+priv fn invalid_key(table: str, key: str) -> bool {
+    table.is_empty() || key.is_empty()
+}
+
+priv fn find_record(records: Vec<MemRecord>, table: str, key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < records.len() {
+        let matched: bool = match records.get_view(i) {
+            .Some(r) => r.table == table && r.key == key,
+            .None => false,
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub layer Db.Memory: Db {
+    let state: std.sync.Shared<std.sync.Mutex<DbState>> =
+        std.sync.Shared.new_mutex<DbState>(empty_db())
+
+    fn get(table: str, key: str) -> Option<Vec<u8>> fails { preet_contract.DbErr } {
+        if invalid_key(table, key) {
+            fail preet_contract.DbErr { code: 1, message: "table and key must be non-empty" }
+        }
+        let out: Option<Vec<u8>> = .None
+        std.sync.Shared.with_mutex<DbState, ()>(state) { mut st => {
+            let idx = find_record(st.records, table, key)
+            if idx is .Some(i) {
+                match st.records.get_view(i) {
+                    .Some(r) => out = .Some(r.value.clone()),
+                    .None => (),
+                }
+            }
+        }}
+        out
+    }
+
+    fn put(table: str, key: str, value: [u8]) -> () fails { preet_contract.DbErr } {
+        if invalid_key(table, key) {
+            fail preet_contract.DbErr { code: 1, message: "table and key must be non-empty" }
+        }
+        let stored: Vec<u8> = []
+        stored.push_bytes(value)
+        std.sync.Shared.with_mutex<DbState, ()>(state) { mut st => {
+            let idx = find_record(st.records, table, key)
+            if idx is .Some(i) {
+                let _ = st.records.try_remove(i)
+            }
+            st.records.push(MemRecord { table: table.clone(), key: key.clone(), value: stored })
+        }}
+    }
+
+    fn delete(table: str, key: str) -> bool fails { preet_contract.DbErr } {
+        if invalid_key(table, key) {
+            fail preet_contract.DbErr { code: 1, message: "table and key must be non-empty" }
+        }
+        let removed: bool = false
+        std.sync.Shared.with_mutex<DbState, ()>(state) { mut st => {
+            let idx = find_record(st.records, table, key)
+            if idx is .Some(i) {
+                match st.records.try_remove(i) {
+                    .Some(_) => removed = true,
+                    .None => (),
+                }
+            }
+        }}
+        removed
+    }
+
+    fn list_prefix(table: str, prefix: str) -> Vec<DbRecord> fails { preet_contract.DbErr } {
+        if table.is_empty() {
+            fail preet_contract.DbErr { code: 1, message: "table must be non-empty" }
+        }
+        let out: Vec<DbRecord> = []
+        std.sync.Shared.with_mutex<DbState, ()>(state) { mut st => {
+            let i: u64 = 0
+            while i < st.records.len() {
+                let matched: bool = match st.records.get_view(i) {
+                    .Some(r) => r.table == table && r.key.starts_with(prefix),
+                    .None => false,
+                }
+                if matched {
+                    match st.records.get_view(i) {
+                        .Some(r) => out.push(DbRecord { key: r.key.clone(), value: r.value.clone() }),
+                        .None => (),
+                    }
+                }
+                i += 1
+            }
+        }}
+        out
+    }
+}

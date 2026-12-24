@@ -1,0 +1,11 @@
+Package {
+    name: "preet_runtime"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "preet_contract", source: .Path { path: "../contract" } }
+    ]
+    caps: []
+    ffi: Ffi {
+        symbols: ["preet_*"]
+    }
+}

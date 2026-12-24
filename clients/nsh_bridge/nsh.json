@@ -1,0 +1,12 @@
+{
+  "name": "Preet",
+  "id": "dev.preet.music",
+  "version": "0.1.0",
+  "build": 1,
+  "appearance": "system",
+  "theme": "theme.json",
+  "android": {
+    "abi": "arm64-v8a",
+    "minSdk": 28
+  }
+}

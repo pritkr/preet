@@ -1,0 +1,198 @@
+{
+  "version": 1,
+  "description": "Curated declarative community themes inspired by ytm-rs and Aeri. Pure data only; no CSS/JS/HTML execution.",
+  "themes": [
+    {
+      "id": "dynamic-bg",
+      "name": "Dynamic BG",
+      "author": "ytm-community",
+      "version": "1.2.0",
+      "description": "Album-reactive Kawarp backdrop with restrained frosted glass across dark and light modes.",
+      "downloads": 18420,
+      "appearance": "system",
+      "has_dark": true,
+      "has_light": true,
+      "palette_id": "cobalt",
+      "browse": {
+        "bg_mode": "AccentGradient",
+        "mix": 0.22
+      },
+      "immersive": {
+        "bg_mode": "Kawarp",
+        "mix": 0.84,
+        "zoom": 1.38,
+        "warp": 0.12,
+        "sat": 1.15,
+        "blur_sigma": 0.0,
+        "pulse": 0.025,
+        "crossfade_ms": 900,
+        "dither": 0.72
+      },
+      "glass": {
+        "enabled": true,
+        "strength": 0.85,
+        "tint": 0.66
+      }
+    },
+    {
+      "id": "grayspin",
+      "name": "Grayspin",
+      "author": "aeri-themes",
+      "version": "1.0.4",
+      "description": "Monochrome graphite shell inspired by spinning vinyl in low studio light.",
+      "downloads": 12950,
+      "appearance": "dark",
+      "has_dark": true,
+      "has_light": false,
+      "palette_id": "graphite",
+      "browse": {
+        "bg_mode": "Solid",
+        "mix": 0.0
+      },
+      "immersive": {
+        "bg_mode": "CoverStatic",
+        "mix": 0.45,
+        "zoom": 1.04,
+        "warp": 0.0,
+        "sat": 0.18,
+        "blur_sigma": 12.0,
+        "pulse": 0.0,
+        "crossfade_ms": 600,
+        "dither": 0.45
+      },
+      "glass": {
+        "enabled": true,
+        "strength": 0.55,
+        "tint": 0.84
+      }
+    },
+    {
+      "id": "annie",
+      "name": "Annie",
+      "author": "aeri-themes",
+      "version": "2.1.0",
+      "description": "Warm garnet rose accents with crisp full-bleed cover framing and balanced frost.",
+      "downloads": 15310,
+      "appearance": "dark",
+      "has_dark": true,
+      "has_light": true,
+      "palette_id": "garnet",
+      "browse": {
+        "bg_mode": "CoverStatic",
+        "mix": 0.14
+      },
+      "immersive": {
+        "bg_mode": "CoverFullbleed",
+        "mix": 0.70,
+        "zoom": 1.12,
+        "warp": 0.04,
+        "sat": 1.08,
+        "blur_sigma": 4.0,
+        "pulse": 0.018,
+        "crossfade_ms": 750,
+        "dither": 0.55
+      },
+      "glass": {
+        "enabled": true,
+        "strength": 0.78,
+        "tint": 0.72
+      }
+    },
+    {
+      "id": "frotia",
+      "name": "Frotia",
+      "author": "ytm-community",
+      "version": "1.4.2",
+      "description": "Crisp coastal daylight surface with airy atlantic accents and frosted chrome.",
+      "downloads": 9840,
+      "appearance": "light",
+      "has_dark": false,
+      "has_light": true,
+      "palette_id": "atlantic",
+      "browse": {
+        "bg_mode": "AccentGradient",
+        "mix": 0.16
+      },
+      "immersive": {
+        "bg_mode": "AccentGradient",
+        "mix": 0.42,
+        "zoom": 1.0,
+        "warp": 0.0,
+        "sat": 0.92,
+        "blur_sigma": 8.0,
+        "pulse": 0.0,
+        "crossfade_ms": 650,
+        "dither": 0.35
+      },
+      "glass": {
+        "enabled": true,
+        "strength": 0.70,
+        "tint": 0.88
+      }
+    },
+    {
+      "id": "everforest-dark",
+      "name": "Everforest Dark",
+      "author": "sainnhe-port",
+      "version": "1.1.0",
+      "description": "Calm forest-olive palette tuned for late-night listening and solid ink contrast.",
+      "downloads": 14180,
+      "appearance": "dark",
+      "has_dark": true,
+      "has_light": false,
+      "palette_id": "olive",
+      "browse": {
+        "bg_mode": "Solid",
+        "mix": 0.0
+      },
+      "immersive": {
+        "bg_mode": "Kawarp",
+        "mix": 0.56,
+        "zoom": 1.24,
+        "warp": 0.075,
+        "sat": 0.88,
+        "blur_sigma": 2.0,
+        "pulse": 0.012,
+        "crossfade_ms": 800,
+        "dither": 0.60
+      },
+      "glass": {
+        "enabled": true,
+        "strength": 0.62,
+        "tint": 0.82
+      }
+    },
+    {
+      "id": "daylight-paper",
+      "name": "Daylight Paper",
+      "author": "preet-community",
+      "version": "1.0.0",
+      "description": "Warm parchment light theme with editorial terracotta accents and opaque reading surfaces.",
+      "downloads": 7630,
+      "appearance": "light",
+      "has_dark": false,
+      "has_light": true,
+      "palette_id": "terracotta",
+      "browse": {
+        "bg_mode": "Solid",
+        "mix": 0.0
+      },
+      "immersive": {
+        "bg_mode": "CoverStatic",
+        "mix": 0.28,
+        "zoom": 1.0,
+        "warp": 0.0,
+        "sat": 0.80,
+        "blur_sigma": 6.0,
+        "pulse": 0.0,
+        "crossfade_ms": 500,
+        "dither": 0.25
+      },
+      "glass": {
+        "enabled": false,
+        "strength": 0.0,
+        "tint": 0.96
+      }
+    }
+  ]
+}

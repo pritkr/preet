@@ -1,0 +1,10 @@
+Package {
+    name: "preet_theme_store"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "preet_contract", source: .Path { path: "../../contract" } },
+        Dep { name: "preet_theme", source: .Path { path: "../theme" } },
+        Dep { name: "preet_palette", source: .Path { path: "../palette" } },
+    ]
+    caps: []
+}

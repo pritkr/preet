@@ -1,0 +1,8 @@
+Package {
+    name: "preet_cli"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "preet_contract", source: .Path { path: "../../packages/contract" } }
+    ]
+}

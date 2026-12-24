@@ -1,0 +1,632 @@
+namespace preet_updater;
+
+priv fn state_at(phase: UpdatePhase) -> UpdateState {
+    let base = initial_state(default_settings(), 10, 1)
+    UpdateState {
+        settings: base.settings,
+        phase,
+        current_version_code: base.current_version_code,
+        current_protocol_major: base.current_protocol_major,
+        attempts: base.attempts,
+        blocked_version_code: base.blocked_version_code,
+        target_version_code: base.target_version_code,
+        target_protocol_major: base.target_protocol_major,
+        recovery_verified: base.recovery_verified,
+    }
+}
+
+priv fn valid_manifest(version_code: u64, protocol_major: u32) -> ManifestInfo {
+    ManifestInfo {
+        version: "2.0.0",
+        version_code,
+        channel: .Stable,
+        platform: "macos-arm64",
+        protocol_major,
+        signature_verified: true,
+        sha256_verified: true,
+    }
+}
+
+priv fn manifest_rejection_kind(
+    manifest: ManifestInfo,
+    current_version_code: u64,
+    blocked_version_code: Option<u64>,
+) -> UpdateErrKind {
+    try {
+        validate_manifest(manifest, current_version_code, blocked_version_code, "macos-arm64")?
+        .InvalidTransition
+    } catch {
+        UpdateErr { kind, .. } => kind,
+    }
+}
+
+priv fn offline_healthy_probe() -> HealthProbe {
+    HealthProbe {
+        uds_bind_ok: true,
+        sqlite_quick_check_ok: true,
+        host_registry_ok: true,
+        network_online: false,
+    }
+}
+
+priv fn online_healthy_probe() -> HealthProbe {
+    HealthProbe {
+        uds_bind_ok: true,
+        sqlite_quick_check_ok: true,
+        host_registry_ok: true,
+        network_online: true,
+    }
+}
+
+test "default settings are Stable and Auto with six-hour cadence" {
+    let s = default_settings()
+    assert(s.channel == .Stable)
+    assert(s.policy == .Auto)
+    assert(CHECK_INTERVAL_MS == 21_600_000)
+    assert(HEALTH_PROBE_TIMEOUT_MS == 5_000)
+    assert(ROLLBACK_ATTEMPT_THRESHOLD == 2)
+    assert(scheduled_checks_per_day(s) == 4)
+}
+
+test "switching to ManualOnly preserves channel and silences scheduling" {
+    let nightly = set_channel(default_settings(), .Nightly)
+    assert(nightly.channel == .Nightly)
+    assert(nightly.policy == .Auto)
+
+    let manual = set_policy(nightly, .ManualOnly)
+    assert(manual.channel == .Nightly)
+    assert(manual.policy == .ManualOnly)
+    assert(scheduled_checks_per_day(manual) == 0)
+    assert(!should_schedule_check(manual, .None, 0))
+    assert(!should_schedule_check(manual, .Some(0), CHECK_INTERVAL_MS))
+    assert(!should_schedule_check(manual, .Some(0), CHECK_INTERVAL_MS * 100))
+
+    let stable_manual = set_channel(manual, .Stable)
+    assert(stable_manual.channel == .Stable)
+    assert(stable_manual.policy == .ManualOnly)
+    assert(!should_schedule_check(stable_manual, .None, 1_000_000))
+
+    let auto = set_policy(stable_manual, .Auto)
+    assert(auto.channel == .Stable)
+    assert(auto.policy == .Auto)
+    assert(scheduled_checks_per_day(auto) == 4)
+    assert(should_schedule_check(auto, .None, 0))
+    assert(!should_schedule_check(auto, .Some(1_000), 1_000 + CHECK_INTERVAL_MS - 1))
+    assert(should_schedule_check(auto, .Some(1_000), 1_000 + CHECK_INTERVAL_MS))
+    assert(!should_schedule_check(auto, .Some(5_000), 4_999))
+}
+
+test "allowed transition matrix covers every phase pair" {
+    let phases: Vec<UpdatePhase> = [
+        .Idle,
+        .Checking,
+        .Current,
+        .Downloading,
+        .Verifying,
+        .Staged,
+        .RestartRequested,
+        .Checkpointing,
+        .Activating,
+        .HealthCheck,
+        .Committed,
+        .RolledBack,
+        .VerificationFailed,
+        .InstallationFailed,
+        .Offline,
+    ]
+    assert(phases.len() == 15)
+    let allowed_count: u32 = 0
+    for from in phases {
+        for to in phases {
+            if allowed_transition(from, to) {
+                allowed_count = allowed_count + 1
+                let next = transition(state_at(from), to)?
+                assert(next.phase == to)
+            } else {
+                let kind: Option<UpdateErrKind> = try {
+                    let _ = transition(state_at(from), to)?
+                    .None
+                } catch {
+                    UpdateErr { kind, .. } => .Some(kind),
+                }
+                assert(kind == .Some(.InvalidTransition))
+            }
+        }
+    }
+    assert(allowed_count == 36)
+}
+
+test "apply_event drives every event to its target phase" {
+    assert(apply_event(state_at(.Idle), .StartCheck)?.phase == .Checking)
+    assert(apply_event(state_at(.Checking), .UpToDate)?.phase == .Current)
+    assert(apply_event(state_at(.Checking), .UpdateAvailable)?.phase == .Downloading)
+    assert(apply_event(state_at(.Downloading), .DownloadFinished)?.phase == .Verifying)
+    assert(apply_event(state_at(.Verifying), .VerificationPassed)?.phase == .Staged)
+    assert(apply_event(state_at(.Verifying), .VerificationFailed)?.phase == .VerificationFailed)
+    assert(apply_event(state_at(.Staged), .RequestRestart)?.phase == .RestartRequested)
+    assert(apply_event(state_at(.RestartRequested), .BeginCheckpoint)?.phase == .Checkpointing)
+    assert(apply_event(state_at(.Checkpointing), .CheckpointFlushed)?.phase == .Activating)
+    assert(apply_event(state_at(.Activating), .ActivationCompleted)?.phase == .HealthCheck)
+    assert(apply_event(state_at(.Activating), .InstallFailed)?.phase == .InstallationFailed)
+    assert(apply_event(state_at(.InstallationFailed), .RollbackCompleted)?.phase == .RolledBack)
+    assert(apply_event(state_at(.Checking), .GoOffline)?.phase == .Offline)
+    assert(apply_event(state_at(.RestartRequested), .CancelRestart)?.phase == .Staged)
+    assert(apply_event(state_at(.Committed), .Reset)?.phase == .Idle)
+
+    let events: Vec<UpdateEvent> = [
+        .StartCheck,
+        .UpToDate,
+        .UpdateAvailable,
+        .DownloadFinished,
+        .VerificationPassed,
+        .VerificationFailed,
+        .RequestRestart,
+        .BeginCheckpoint,
+        .CheckpointFlushed,
+        .ActivationCompleted,
+        .InstallFailed,
+        .RollbackCompleted,
+        .GoOffline,
+        .Reset,
+        .CancelRestart,
+    ]
+    let targets: Vec<UpdatePhase> = [
+        .Checking,
+        .Current,
+        .Downloading,
+        .Verifying,
+        .Staged,
+        .VerificationFailed,
+        .RestartRequested,
+        .Checkpointing,
+        .Activating,
+        .HealthCheck,
+        .InstallationFailed,
+        .RolledBack,
+        .Offline,
+        .Idle,
+        .Staged,
+    ]
+    for i in 0..events.len() {
+        assert(event_target_phase(events[i]) == targets[i])
+    }
+
+    let kind: Option<UpdateErrKind> = try {
+        let _ = apply_event(state_at(.Idle), .RequestRestart)?
+        .None
+    } catch {
+        UpdateErr { kind, .. } => .Some(kind),
+    }
+    assert(kind == .Some(.InvalidTransition))
+}
+
+test "validate_manifest enforces signature, SHA-256, platform, anti-downgrade, and block list" {
+    validate_manifest(valid_manifest(11, 1), 10, .None, "macos-arm64")?
+
+    let bad_sig = ManifestInfo {
+        version: "2.0.0",
+        version_code: 11,
+        channel: .Stable,
+        platform: "macos-arm64",
+        protocol_major: 1,
+        signature_verified: false,
+        sha256_verified: true,
+    }
+    assert(manifest_rejection_kind(bad_sig, 10, .None) == .BadSignature)
+
+    let bad_sha = ManifestInfo {
+        version: "2.0.0",
+        version_code: 11,
+        channel: .Stable,
+        platform: "macos-arm64",
+        protocol_major: 1,
+        signature_verified: true,
+        sha256_verified: false,
+    }
+    assert(manifest_rejection_kind(bad_sha, 10, .None) == .BadSha256)
+
+    let wrong_platform = ManifestInfo {
+        version: "2.0.0",
+        version_code: 11,
+        channel: .Stable,
+        platform: "linux-x86_64",
+        protocol_major: 1,
+        signature_verified: true,
+        sha256_verified: true,
+    }
+    assert(manifest_rejection_kind(wrong_platform, 10, .None) == .PlatformMismatch)
+
+    assert(manifest_rejection_kind(valid_manifest(10, 1), 10, .None) == .DowngradeRejected)
+    assert(manifest_rejection_kind(valid_manifest(9, 1), 10, .None) == .DowngradeRejected)
+    assert(manifest_rejection_kind(valid_manifest(11, 1), 10, .Some(11)) == .BlockedVersion)
+    assert(manifest_rejection_kind(valid_manifest(12, 1), 10, .Some(11)) == .InvalidTransition)
+}
+
+test "accept_update requires Checking, validates manifest, and records target" {
+    let next = accept_update(state_at(.Checking), valid_manifest(11, 2), "macos-arm64")?
+    assert(next.phase == .Downloading)
+    assert(next.target_version_code == .Some(11))
+    assert(next.target_protocol_major == .Some(2))
+    assert(next.current_version_code == 10)
+    assert(next.attempts == 0)
+
+    let wrong_phase: Option<UpdateErrKind> = try {
+        let _ = accept_update(state_at(.Idle), valid_manifest(11, 2), "macos-arm64")?
+        .None
+    } catch {
+        UpdateErr { kind, .. } => .Some(kind),
+    }
+    assert(wrong_phase == .Some(.InvalidTransition))
+
+    let rejected: Option<UpdateErrKind> = try {
+        let _ = accept_update(state_at(.Checking), valid_manifest(10, 2), "macos-arm64")?
+        .None
+    } catch {
+        UpdateErr { kind, .. } => .Some(kind),
+    }
+    assert(rejected == .Some(.DowngradeRejected))
+}
+
+test "playback protection never restarts mid-song unless user forced" {
+    let paused_bg = PlaybackContext { is_playing: false, user_forced: false }
+    let playing_bg = PlaybackContext { is_playing: true, user_forced: false }
+    let playing_forced = PlaybackContext { is_playing: true, user_forced: true }
+    let paused_forced = PlaybackContext { is_playing: false, user_forced: true }
+
+    assert(can_activate_immediately(.Staged, paused_bg))
+    assert(!can_activate_immediately(.Staged, playing_bg))
+    assert(can_activate_immediately(.Staged, playing_forced))
+    assert(can_activate_immediately(.Staged, paused_forced))
+    assert(can_activate_immediately(.RestartRequested, paused_bg))
+    assert(!can_activate_immediately(.RestartRequested, playing_bg))
+    assert(can_activate_immediately(.RestartRequested, playing_forced))
+
+    let non_ready: Vec<UpdatePhase> = [
+        .Idle,
+        .Checking,
+        .Current,
+        .Downloading,
+        .Verifying,
+        .Checkpointing,
+        .Activating,
+        .HealthCheck,
+        .Committed,
+        .RolledBack,
+        .VerificationFailed,
+        .InstallationFailed,
+        .Offline,
+    ]
+    for phase in non_ready {
+        assert(!is_ready_for_activation(phase))
+        assert(!can_activate_immediately(phase, paused_bg))
+        assert(!can_activate_immediately(phase, playing_forced))
+    }
+}
+
+test "UI-only update with same protocol_major keeps daemon running" {
+    assert(plan_restart(1, 1, .ClientOnly) == .ClientOnly)
+    assert(plan_restart(1, 2, .ClientOnly) == .CoordinatedDaemon)
+    assert(plan_restart(2, 1, .ClientOnly) == .CoordinatedDaemon)
+    assert(plan_restart(1, 1, .Daemon) == .CoordinatedDaemon)
+    assert(plan_restart(3, 3, .Daemon) == .CoordinatedDaemon)
+}
+
+test "health probe passes offline and fails only on local readiness" {
+    assert(health_probe_passed(offline_healthy_probe()))
+    assert(health_probe_passed(online_healthy_probe()))
+
+    let no_uds = HealthProbe {
+        uds_bind_ok: false,
+        sqlite_quick_check_ok: true,
+        host_registry_ok: true,
+        network_online: true,
+    }
+    assert(!health_probe_passed(no_uds))
+
+    let bad_db = HealthProbe {
+        uds_bind_ok: true,
+        sqlite_quick_check_ok: false,
+        host_registry_ok: true,
+        network_online: true,
+    }
+    assert(!health_probe_passed(bad_db))
+
+    let no_registry = HealthProbe {
+        uds_bind_ok: true,
+        sqlite_quick_check_ok: true,
+        host_registry_ok: false,
+        network_online: true,
+    }
+    assert(!health_probe_passed(no_registry))
+}
+
+test "healthy offline probe commits update and advances version metadata" {
+    let base = state_at(.HealthCheck)
+    let ready = UpdateState {
+        settings: base.settings,
+        phase: base.phase,
+        current_version_code: 10,
+        current_protocol_major: 1,
+        attempts: 1,
+        blocked_version_code: .None,
+        target_version_code: .Some(11),
+        target_protocol_major: .Some(2),
+        recovery_verified: false,
+    }
+    let committed = evaluate_health_probe(ready, offline_healthy_probe())?
+    assert(committed.phase == .Committed)
+    assert(committed.current_version_code == 11)
+    assert(committed.current_protocol_major == 2)
+    assert(committed.attempts == 0)
+    assert(committed.blocked_version_code == .None)
+    assert(committed.target_version_code == .None)
+    assert(committed.target_protocol_major == .None)
+
+    let kind: Option<UpdateErrKind> = try {
+        let _ = evaluate_health_probe(state_at(.Idle), offline_healthy_probe())?
+        .None
+    } catch {
+        UpdateErr { kind, .. } => .Some(kind),
+    }
+    assert(kind == .Some(.InvalidTransition))
+}
+
+test "failed probe rolls back at two attempts and blocks the bad version" {
+    let base = state_at(.HealthCheck)
+    let ready = UpdateState {
+        settings: base.settings,
+        phase: base.phase,
+        current_version_code: 10,
+        current_protocol_major: 1,
+        attempts: 0,
+        blocked_version_code: .None,
+        target_version_code: .Some(12),
+        target_protocol_major: .Some(2),
+        recovery_verified: false,
+    }
+    let failing = HealthProbe {
+        uds_bind_ok: true,
+        sqlite_quick_check_ok: false,
+        host_registry_ok: true,
+        network_online: false,
+    }
+    let first = evaluate_health_probe(ready, failing)?
+    assert(first.phase == .HealthCheck)
+    assert(first.attempts == 1)
+    assert(first.blocked_version_code == .None)
+    assert(!first.recovery_verified)
+
+    let second = evaluate_health_probe(first, failing)?
+    assert(second.phase == .RolledBack)
+    assert(second.attempts == 2)
+    assert(second.blocked_version_code == .Some(12))
+    assert(second.current_version_code == 10)
+    assert(second.current_protocol_major == 1)
+    assert(!second.recovery_verified)
+
+    // Trusted rollback is internal; the bad version cannot be re-downloaded.
+    let loop_kind = manifest_rejection_kind(
+        valid_manifest(12, 2),
+        second.current_version_code,
+        second.blocked_version_code,
+    )
+    assert(loop_kind == .BlockedVersion)
+
+    let pending = rollback_notice("1.4.0", recovery_status(second))
+    assert(pending.contains("1.4.0"))
+    assert(!pending.contains("intact"))
+
+    let recovered = mark_recovery_verified(second, offline_healthy_probe())?
+    assert(recovered.recovery_verified)
+    assert(recovered.phase == .RolledBack)
+    let verified = rollback_notice("1.4.0", recovery_status(recovered))
+    assert(verified.contains("1.4.0"))
+    assert(verified.contains("library and queue are intact"))
+
+    let wrong_phase: Option<UpdateErrKind> = try {
+        let _ = mark_recovery_verified(state_at(.Committed), offline_healthy_probe())?
+        .None
+    } catch {
+        UpdateErr { kind, .. } => .Some(kind),
+    }
+    assert(wrong_phase == .Some(.InvalidTransition))
+}
+
+test "rollback notice asserts intact library and queue only when verified" {
+    let pending_msg = rollback_notice("1.2.3", .Pending)
+    assert(pending_msg.starts_with("Preet returned to version 1.2.3"))
+    assert(!pending_msg.contains("intact"))
+
+    let verified_msg = rollback_notice("1.2.3", .Verified)
+    let expected = "Preet returned to version 1.2.3 because the update couldn't start. Your library and queue are intact."
+    assert(verified_msg == expected)
+}
+
+test "reset clears per-cycle state while preserving settings and block list" {
+    let base = state_at(.RolledBack)
+    let blocked = UpdateState {
+        settings: base.settings,
+        phase: base.phase,
+        current_version_code: base.current_version_code,
+        current_protocol_major: base.current_protocol_major,
+        attempts: 2,
+        blocked_version_code: .Some(12),
+        target_version_code: .Some(12),
+        target_protocol_major: .Some(2),
+        recovery_verified: true,
+    }
+    let idle = apply_event(blocked, .Reset)?
+    assert(idle.phase == .Idle)
+    assert(idle.attempts == 0)
+    assert(idle.target_version_code == .None)
+    assert(idle.target_protocol_major == .None)
+    assert(!idle.recovery_verified)
+    assert(idle.blocked_version_code == .Some(12))
+    assert(idle.settings == blocked.settings)
+}
+
+test "ManualOnly schedules zero checks across multi-year jumps and u64 MAX timestamps" {
+    let manual_auto_base = set_policy(default_settings(), .ManualOnly)
+    let manual_nightly = set_policy(set_channel(default_settings(), .Nightly), .ManualOnly)
+    let manual_auto: UpdateSettings = UpdateSettings {
+        channel: .Stable,
+        policy: .ManualOnly,
+    }
+    let manuals: Vec<UpdateSettings> = [manual_auto, manual_nightly]
+    let ten_years_ms: u64 = 315_360_000_000
+    let timestamps: Vec<u64> = [
+        0,
+        CHECK_INTERVAL_MS,
+        ten_years_ms,
+        ten_years_ms * 10,
+        std.u64.MAX - CHECK_INTERVAL_MS,
+        std.u64.MAX - 1,
+        std.u64.MAX,
+    ]
+    for settings in manuals {
+        assert(scheduled_checks_per_day(settings) == 0)
+        assert(!should_schedule_check(settings, .None, std.u64.MAX))
+        for last in timestamps {
+            for now in timestamps {
+                assert(!should_schedule_check(settings, .Some(last), now))
+            }
+        }
+    }
+
+    // Auto still detects due checks next to u64::MAX without overflowing.
+    let auto = set_policy(manual_auto_base, .Auto)
+    assert(should_schedule_check(
+        auto,
+        .Some(std.u64.MAX - CHECK_INTERVAL_MS),
+        std.u64.MAX,
+    ))
+    assert(!should_schedule_check(
+        auto,
+        .Some(std.u64.MAX - CHECK_INTERVAL_MS + 1),
+        std.u64.MAX,
+    ))
+    assert(!should_schedule_check(auto, .Some(std.u64.MAX), std.u64.MAX))
+    assert(should_schedule_check(
+        auto,
+        .Some(std.u64.MAX - CHECK_INTERVAL_MS),
+        std.u64.MAX - 1,
+    ) == false)
+    // Wall-clock rollback from u64::MAX never triggers a check storm.
+    assert(!should_schedule_check(auto, .Some(std.u64.MAX), 0))
+}
+
+test "blocked_version_code survives repeated Reset cycles and only allows higher codes" {
+    let base = state_at(.RolledBack)
+    let rolled_back = UpdateState {
+        settings: base.settings,
+        phase: base.phase,
+        current_version_code: 10,
+        current_protocol_major: 1,
+        attempts: 2,
+        blocked_version_code: .Some(12),
+        target_version_code: .Some(12),
+        target_protocol_major: .Some(2),
+        recovery_verified: true,
+    }
+    let idle = apply_event(rolled_back, .Reset)?
+    assert(idle.phase == .Idle)
+    assert(idle.blocked_version_code == .Some(12))
+
+    let cycles: Vec<UpdatePhase> = [.Checking, .VerificationFailed, .RolledBack, .InstallationFailed]
+    for phase in cycles {
+        let reset_source = UpdateState {
+            settings: idle.settings,
+            phase,
+            current_version_code: idle.current_version_code,
+            current_protocol_major: idle.current_protocol_major,
+            attempts: 1,
+            blocked_version_code: idle.blocked_version_code,
+            target_version_code: .Some(12),
+            target_protocol_major: .Some(2),
+            recovery_verified: true,
+        }
+        let next = apply_event(reset_source, .Reset)?
+        assert(next.phase == .Idle)
+        assert(next.attempts == 0)
+        assert(next.blocked_version_code == .Some(12))
+        assert(next.target_version_code == .None)
+        assert(next.target_protocol_major == .None)
+        assert(!next.recovery_verified)
+        assert(next.current_version_code == 10)
+        assert(next.settings == idle.settings)
+    }
+
+    // Re-download of the blocked code is rejected in every cycle.
+    let recheck_cycle: Vec<u64> = [0, 1, 2, 3]
+    for _ in recheck_cycle {
+        let checking_again = apply_event(idle, .StartCheck)?
+        let rejected: Option<UpdateErrKind> = try {
+            let _ = accept_update(checking_again, valid_manifest(12, 2), "macos-arm64")?
+            .None
+        } catch {
+            UpdateErr { kind, .. } => .Some(kind),
+        }
+        assert(rejected == .Some(.BlockedVersion))
+        assert(manifest_rejection_kind(valid_manifest(12, 2), 10, idle.blocked_version_code) == .BlockedVersion)
+        assert(manifest_rejection_kind(valid_manifest(11, 2), 10, idle.blocked_version_code) == .InvalidTransition)
+        assert(manifest_rejection_kind(valid_manifest(13, 2), 10, idle.blocked_version_code) == .InvalidTransition)
+        let back_to_idle = apply_event(checking_again, .Reset)?
+        assert(back_to_idle.blocked_version_code == .Some(12))
+        assert(back_to_idle.phase == .Idle)
+    }
+
+    // A higher version code is accepted; the block clears only on commit.
+    let checking_again = apply_event(idle, .StartCheck)?
+    let accepted = accept_update(checking_again, valid_manifest(13, 2), "macos-arm64")?
+    assert(accepted.phase == .Downloading)
+    assert(accepted.target_version_code == .Some(13))
+    assert(accepted.blocked_version_code == .Some(12))
+    let verifying = apply_event(accepted, .DownloadFinished)?
+    let staged = apply_event(verifying, .VerificationPassed)?
+    let restart = apply_event(staged, .RequestRestart)?
+    let checkpointing = apply_event(restart, .BeginCheckpoint)?
+    let activating = apply_event(checkpointing, .CheckpointFlushed)?
+    let health = apply_event(activating, .ActivationCompleted)?
+    let committed = evaluate_health_probe(health, offline_healthy_probe())?
+    assert(committed.phase == .Committed)
+    assert(committed.current_version_code == 13)
+    assert(committed.blocked_version_code == .None)
+}
+
+test "plan_restart matrix covers every scope and protocol_major comparison" {
+    let scopes: Vec<UpdateScope> = [.ClientOnly, .Daemon]
+    let pairs: Vec<(u32, u32, bool)> = [
+        (0, 0, true),
+        (1, 1, true),
+        (2, 2, true),
+        (std.u32.MAX, std.u32.MAX, true),
+        (0, 1, false),
+        (1, 0, false),
+        (1, 2, false),
+        (2, 1, false),
+        (std.u32.MAX - 1, std.u32.MAX, false),
+        (std.u32.MAX, 0, false),
+    ]
+    assert(scopes.len() * pairs.len() == 20)
+    for scope in scopes {
+        for pair in pairs {
+            let current = pair.0
+            let target = pair.1
+            let same = pair.2
+            let plan = plan_restart(current, target, scope)
+            match scope {
+                .ClientOnly => {
+                    if same {
+                        assert(current == target)
+                        assert(plan == .ClientOnly)
+                    } else {
+                        assert(current != target)
+                        assert(plan == .CoordinatedDaemon)
+                    }
+                },
+                .Daemon => assert(plan == .CoordinatedDaemon),
+            }
+        }
+    }
+}
+

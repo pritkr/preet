@@ -1,0 +1,334 @@
+namespace preet_settings;
+
+// Non-secret user preferences store. Zero secrets (cookies, SAPISID, PO tokens,
+// API keys) may ever be stored here.
+
+pub const MAX_VOLUME_PCT: u16 = 200
+pub const MIN_OFFLINE_QUOTA_MB: u32 = 64
+pub const MAX_OFFLINE_QUOTA_MB: u32 = 102_400
+
+@derive(Copy, Eq, Show)
+pub enum AudioQuality {
+    Standard,
+    High,
+    LosslessLocal,
+}
+
+pub struct UserSettings {
+    pub theme_id: str,
+    /// Optional editorial palette override; `.None` uses the active theme's default palette.
+    pub palette_id: Option<preet_palette.EditorialPaletteId> = .None,
+    pub appearance_dark: bool,
+    pub volume_pct: u16,
+    pub audio_quality: AudioQuality,
+    pub sponsorblock_enabled: bool,
+    pub scrobble_enabled: bool,
+    pub offline_quota_mb: u32,
+    pub reduced_motion: bool,
+    pub reduced_transparency: bool,
+}
+
+pub fn clone_settings(s: UserSettings) -> UserSettings {
+    UserSettings {
+        theme_id: s.theme_id.clone(),
+        palette_id: s.palette_id,
+        appearance_dark: s.appearance_dark,
+        volume_pct: s.volume_pct,
+        audio_quality: s.audio_quality,
+        sponsorblock_enabled: s.sponsorblock_enabled,
+        scrobble_enabled: s.scrobble_enabled,
+        offline_quota_mb: s.offline_quota_mb,
+        reduced_motion: s.reduced_motion,
+        reduced_transparency: s.reduced_transparency,
+    }
+}
+
+/// Default settings aligned with the built-in `studio` theme and safe playback limits.
+pub fn default_settings() -> UserSettings {
+    UserSettings {
+        theme_id: "studio",
+        palette_id: .None,
+        appearance_dark: false,
+        volume_pct: 100,
+        audio_quality: .High,
+        sponsorblock_enabled: true,
+        scrobble_enabled: false,
+        offline_quota_mb: 2048,
+        reduced_motion: false,
+        reduced_transparency: false,
+    }
+}
+
+priv fn is_known_theme_id(id: str) -> bool {
+    let valid_syntax = try {
+        preet_theme_store.validate_theme_id(id)?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    if !valid_syntax {
+        return false
+    }
+    for m in preet_theme_store.builtin_manifests() {
+        if m.id == id {
+            return true
+        }
+    }
+    for m in preet_theme_store.community_manifests() {
+        if m.id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a known built-in or community theme ID, reporting failures under `theme_id`.
+pub fn validate_theme_id(id: str) -> () fails { preet_contract.ParseErr } {
+    if !is_known_theme_id(id) {
+        fail preet_contract.ParseErr {
+            field: "theme_id",
+            message: "theme_id must match a built-in or community theme",
+        }
+    }
+}
+
+/// Parses a persisted editorial palette ID slug into its typed enum.
+pub fn parse_palette_id(raw: str) -> preet_palette.EditorialPaletteId fails { preet_contract.ParseErr } {
+    preet_theme_store.parse_palette_id(raw)?
+}
+
+/// Validates a persisted editorial palette ID slug.
+pub fn validate_palette_id(raw: str) -> () fails { preet_contract.ParseErr } {
+    let _ = preet_theme_store.parse_palette_id(raw)?
+}
+
+/// Validates user settings against supported theme IDs, palette overrides, and bounded playback/storage limits.
+pub fn validate_settings(s: UserSettings) -> () fails { preet_contract.ParseErr } {
+    validate_theme_id(s.theme_id)?
+    match s.palette_id {
+        .Some(id) => {
+            // Every enum variant is a supported editorial palette; keep an explicit
+            // check so future variants cannot be accepted before palette data exists.
+            let palette = preet_palette.editorial_palette(id)
+            if palette.id != id {
+                fail preet_contract.ParseErr {
+                    field: "palette_id",
+                    message: "palette_id is not a supported editorial palette",
+                }
+            }
+        },
+        .None => (),
+    }
+    if s.volume_pct > MAX_VOLUME_PCT {
+        fail preet_contract.ParseErr {
+            field: "volume_pct",
+            message: "volume_pct must be within 0..=200",
+        }
+    }
+    if s.offline_quota_mb < MIN_OFFLINE_QUOTA_MB || s.offline_quota_mb > MAX_OFFLINE_QUOTA_MB {
+        fail preet_contract.ParseErr {
+            field: "offline_quota_mb",
+            message: "offline_quota_mb must be within 64..=102400",
+        }
+    }
+}
+
+/// Effectful backing store for non-secret user settings.
+pub service SettingsStore {
+    fn load() -> UserSettings;
+    fn save(s: UserSettings) -> ();
+}
+
+/// In-memory SettingsStore initialized with `default_settings()`.
+pub layer SettingsStore.InMemory: SettingsStore {
+    let state: std.sync.Shared<std.sync.Mutex<UserSettings>> =
+        std.sync.Shared.new_mutex<UserSettings>(default_settings())
+
+    fn load() -> UserSettings {
+        std.sync.Shared.with_mutex<UserSettings, UserSettings>(state) { mut cur => {
+            clone_settings(cur)
+        }}
+    }
+
+    fn save(s: UserSettings) -> () {
+        std.sync.Shared.with_mutex<UserSettings, ()>(state) { mut cur => {
+            cur = clone_settings(s)
+        }}
+    }
+}
+
+/// Validates settings before persisting them to the active SettingsStore layer.
+pub fn update_settings(s: UserSettings) -> () needs { SettingsStore } fails { preet_contract.ParseErr } {
+    validate_settings(s)?
+    SettingsStore.save(s)
+}
+
+/// Selects an active theme in `ThemeRegistry` and persists `theme_id` in `SettingsStore`.
+pub fn select_theme(
+    id: str,
+) -> () needs { SettingsStore, preet_theme_store.ThemeRegistry } fails { preet_contract.ParseErr } {
+    preet_theme_store.ThemeRegistry.set_active(id)?
+    let cur = SettingsStore.load()
+    let palette_id: Option<preet_palette.EditorialPaletteId> =
+        match preet_theme_store.ThemeRegistry.load_overrides(id) {
+            .Some(o) => o.palette_id,
+            .None => Option.None,
+        }
+    let next = UserSettings {
+        theme_id: id.clone(),
+        palette_id: palette_id,
+        appearance_dark: cur.appearance_dark,
+        volume_pct: cur.volume_pct,
+        audio_quality: cur.audio_quality,
+        sponsorblock_enabled: cur.sponsorblock_enabled,
+        scrobble_enabled: cur.scrobble_enabled,
+        offline_quota_mb: cur.offline_quota_mb,
+        reduced_motion: cur.reduced_motion,
+        reduced_transparency: cur.reduced_transparency,
+    }
+    SettingsStore.save(next)
+}
+
+/// Persists a validated `palette_id` override on the currently active theme and in settings.
+pub fn select_palette_override(
+    palette_id: preet_palette.EditorialPaletteId,
+) -> () needs { SettingsStore, preet_theme_store.ThemeRegistry } fails { preet_contract.ParseErr } {
+    let active = preet_theme_store.ThemeRegistry.active_id()
+    let existing = preet_theme_store.ThemeRegistry.load_overrides(active)
+    let next = match existing {
+        .Some(o) => preet_theme_store.ThemeOverrides {
+            appearance: o.appearance,
+            browse_bg_mode: o.browse_bg_mode,
+            immersive_bg_mode: o.immersive_bg_mode,
+            mix: o.mix,
+            zoom: o.zoom,
+            warp: o.warp,
+            sat: o.sat,
+            blur_sigma: o.blur_sigma,
+            pulse: o.pulse,
+            crossfade_ms: o.crossfade_ms,
+            glass_enabled: o.glass_enabled,
+            glass_tint: o.glass_tint,
+            glass_strength: o.glass_strength,
+            palette_id: .Some(palette_id),
+        },
+        .None => {
+            let empty = preet_theme_store.empty_overrides()
+            preet_theme_store.ThemeOverrides {
+                appearance: empty.appearance,
+                browse_bg_mode: empty.browse_bg_mode,
+                immersive_bg_mode: empty.immersive_bg_mode,
+                mix: empty.mix,
+                zoom: empty.zoom,
+                warp: empty.warp,
+                sat: empty.sat,
+                blur_sigma: empty.blur_sigma,
+                pulse: empty.pulse,
+                crossfade_ms: empty.crossfade_ms,
+                glass_enabled: empty.glass_enabled,
+                glass_tint: empty.glass_tint,
+                glass_strength: empty.glass_strength,
+                palette_id: .Some(palette_id),
+            }
+        },
+    }
+    let cur = SettingsStore.load()
+    let updated = UserSettings {
+        theme_id: cur.theme_id.clone(),
+        palette_id: .Some(palette_id),
+        appearance_dark: cur.appearance_dark,
+        volume_pct: cur.volume_pct,
+        audio_quality: cur.audio_quality,
+        sponsorblock_enabled: cur.sponsorblock_enabled,
+        scrobble_enabled: cur.scrobble_enabled,
+        offline_quota_mb: cur.offline_quota_mb,
+        reduced_motion: cur.reduced_motion,
+        reduced_transparency: cur.reduced_transparency,
+    }
+    validate_settings(updated)?
+    preet_theme_store.ThemeRegistry.save_overrides(active, next)?
+    SettingsStore.save(updated)
+}
+
+/// Clears any palette override on the active theme and in settings, keeping other preferences.
+pub fn clear_palette_override() -> () needs {
+    SettingsStore,
+    preet_theme_store.ThemeRegistry,
+} fails { preet_contract.ParseErr } {
+    let active = preet_theme_store.ThemeRegistry.active_id()
+    match preet_theme_store.ThemeRegistry.load_overrides(active) {
+        .Some(o) => {
+            let next = preet_theme_store.ThemeOverrides {
+                appearance: o.appearance,
+                browse_bg_mode: o.browse_bg_mode,
+                immersive_bg_mode: o.immersive_bg_mode,
+                mix: o.mix,
+                zoom: o.zoom,
+                warp: o.warp,
+                sat: o.sat,
+                blur_sigma: o.blur_sigma,
+                pulse: o.pulse,
+                crossfade_ms: o.crossfade_ms,
+                glass_enabled: o.glass_enabled,
+                glass_tint: o.glass_tint,
+                glass_strength: o.glass_strength,
+                palette_id: .None,
+            }
+            preet_theme_store.ThemeRegistry.save_overrides(active, next)?
+        },
+        .None => (),
+    }
+    let cur = SettingsStore.load()
+    let updated = UserSettings {
+        theme_id: cur.theme_id.clone(),
+        palette_id: .None,
+        appearance_dark: cur.appearance_dark,
+        volume_pct: cur.volume_pct,
+        audio_quality: cur.audio_quality,
+        sponsorblock_enabled: cur.sponsorblock_enabled,
+        scrobble_enabled: cur.scrobble_enabled,
+        offline_quota_mb: cur.offline_quota_mb,
+        reduced_motion: cur.reduced_motion,
+        reduced_transparency: cur.reduced_transparency,
+    }
+    validate_settings(updated)?
+    SettingsStore.save(updated)
+}
+
+/// Returns settings with theme and appearance fields reset to defaults while
+/// preserving playback, feature, and storage preferences.
+pub fn reset_appearance_settings(s: UserSettings) -> UserSettings {
+    let d = default_settings()
+    UserSettings {
+        theme_id: d.theme_id.clone(),
+        palette_id: d.palette_id,
+        appearance_dark: d.appearance_dark,
+        volume_pct: s.volume_pct,
+        audio_quality: s.audio_quality,
+        sponsorblock_enabled: s.sponsorblock_enabled,
+        scrobble_enabled: s.scrobble_enabled,
+        offline_quota_mb: s.offline_quota_mb,
+        reduced_motion: d.reduced_motion,
+        reduced_transparency: d.reduced_transparency,
+    }
+}
+
+/// Resets only theme and appearance preferences in both settings and the active theme registry.
+pub fn reset_appearance() -> () needs {
+    SettingsStore,
+    preet_theme_store.ThemeRegistry,
+} fails { preet_contract.ParseErr } {
+    let cur = SettingsStore.load()
+    let next = reset_appearance_settings(cur)
+    validate_settings(next)?
+    preet_theme_store.ThemeRegistry.set_active(next.theme_id)?
+    preet_theme_store.ThemeRegistry.save_overrides(next.theme_id, preet_theme_store.empty_overrides())?
+    SettingsStore.save(next)
+}
+
+/// Resets persisted user settings to validated defaults.
+pub fn reset_settings() -> () needs { SettingsStore } {
+    let defaults = default_settings()
+    // Defaults are validated by tests and by construction; persist a fresh copy.
+    SettingsStore.save(defaults)
+}

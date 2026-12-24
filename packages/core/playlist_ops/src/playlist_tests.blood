@@ -1,0 +1,514 @@
+namespace preet_playlist_ops;
+
+priv fn mk_item(id: str, title: str, artist: str, album: str, duration_ms: u64) -> PlaylistItem {
+    PlaylistItem {
+        track_id: id.clone(),
+        title: title.clone(),
+        artist: artist.clone(),
+        album: album.clone(),
+        duration_ms: duration_ms,
+    }
+}
+
+
+priv fn copy_item(item: PlaylistItem) -> PlaylistItem {
+    PlaylistItem {
+        track_id: item.track_id.clone(),
+        title: item.title.clone(),
+        artist: item.artist.clone(),
+        album: item.album.clone(),
+        duration_ms: item.duration_ms,
+    }
+}
+
+/// Canonical merge semantics: concatenate in order, then keep first occurrence.
+priv fn merge_items(a: [PlaylistItem], b: [PlaylistItem]) -> Vec<PlaylistItem> {
+    let combined: Vec<PlaylistItem> = Vec.with_capacity(a.len() + b.len())
+    for item in a {
+        combined.push(copy_item(item))
+    }
+    for item in b {
+        combined.push(copy_item(item))
+    }
+    dedupe_by_track_id(combined)
+}
+
+test "dedupe_by_track_id preserves first-seen order" {
+    let items: Vec<PlaylistItem> = [
+        mk_item("a", "First A", "Artist 1", "Album 1", 1000),
+        mk_item("b", "First B", "Artist 2", "Album 2", 2000),
+        mk_item("a", "Duplicate A", "Artist 9", "Album 9", 9999),
+        mk_item("c", "First C", "Artist 3", "Album 3", 3000),
+        mk_item("b", "Duplicate B", "Artist 8", "Album 8", 8888),
+    ]
+    let deduped = dedupe_by_track_id(items)
+    assert(deduped.len() == 3)
+    assert(deduped[0].track_id == "a")
+    assert(deduped[0].title == "First A")
+    assert(deduped[1].track_id == "b")
+    assert(deduped[1].title == "First B")
+    assert(deduped[2].track_id == "c")
+    assert(deduped[2].title == "First C")
+}
+
+test "filter_by_query handles empty, ASCII case-insensitive fields, and Devanagari" {
+    let items: Vec<PlaylistItem> = [
+        mk_item("1", "Midnight Raga", "Ravi Shankar", "Evening ragas", 240000),
+        mk_item("2", "केसरिया", "Arijit Singh", "ब्रह्मास्त्र", 268000),
+        mk_item("3", "Dawn Chant", "Anoushka", "Morning LIGHT", 180000),
+    ]
+
+    let all_empty = filter_by_query(items, "")
+    assert(all_empty.len() == 3)
+    let all_ws = filter_by_query(items, "   \t ")
+    assert(all_ws.len() == 3)
+
+    let by_title = filter_by_query(items, "  midnight ")
+    assert(by_title.len() == 1)
+    assert(by_title[0].track_id == "1")
+
+    let by_artist = filter_by_query(items, "ARIJIT")
+    assert(by_artist.len() == 1)
+    assert(by_artist[0].track_id == "2")
+
+    let by_album = filter_by_query(items, "light")
+    assert(by_album.len() == 1)
+    assert(by_album[0].track_id == "3")
+
+    let by_devanagari_title = filter_by_query(items, "केसरिया")
+    assert(by_devanagari_title.len() == 1)
+    assert(by_devanagari_title[0].track_id == "2")
+
+    let by_devanagari_album = filter_by_query(items, "ब्रह्मास्त्र")
+    assert(by_devanagari_album.len() == 1)
+    assert(by_devanagari_album[0].track_id == "2")
+
+    let none = filter_by_query(items, "no-such-track")
+    assert(none.len() == 0)
+}
+
+test "total_duration_ms sums normally and saturates at u64 MAX" {
+    let empty: Vec<PlaylistItem> = []
+    assert(total_duration_ms(empty) == 0)
+
+    let normal: Vec<PlaylistItem> = [
+        mk_item("1", "A", "X", "Y", 120000),
+        mk_item("2", "B", "X", "Y", 45000),
+    ]
+    assert(total_duration_ms(normal) == 165000)
+
+    let overflowing: Vec<PlaylistItem> = [
+        mk_item("1", "A", "X", "Y", std.u64.MAX - 10),
+        mk_item("2", "B", "X", "Y", 50),
+        mk_item("3", "C", "X", "Y", 999),
+    ]
+    assert(total_duration_ms(overflowing) == std.u64.MAX)
+}
+
+test "validate_playlist_name accepts valid names and rejects invalid ones" {
+    let ok = validate_playlist_name("  Evening Classics  ") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            "unexpected error"
+        }
+    }
+    assert(ok == "Evening Classics")
+
+    let exact_128 = ""
+    for _i in 0..128 {
+        exact_128.push("a")
+    }
+    let ok_128 = validate_playlist_name(exact_128) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            "unexpected error"
+        }
+    }
+    assert(ok_128.len() == 128)
+
+    let empty_err = false
+    let _e1 = validate_playlist_name("   \t ") catch {
+        preet_contract.ParseErr { .. } => {
+            empty_err = true
+            ""
+        }
+    }
+    assert(empty_err)
+
+    let too_long = ""
+    for _i in 0..129 {
+        too_long.push("a")
+    }
+    let long_err = false
+    let _e2 = validate_playlist_name(too_long) catch {
+        preet_contract.ParseErr { .. } => {
+            long_err = true
+            ""
+        }
+    }
+    assert(long_err)
+
+    let nl_err = false
+    let _e3 = validate_playlist_name("Bad\nName") catch {
+        preet_contract.ParseErr { .. } => {
+            nl_err = true
+            ""
+        }
+    }
+    assert(nl_err)
+
+    let cr_err = false
+    let _e4 = validate_playlist_name("Bad\rName") catch {
+        preet_contract.ParseErr { .. } => {
+            cr_err = true
+            ""
+        }
+    }
+    assert(cr_err)
+
+    let nul_err = false
+    let _e5 = validate_playlist_name("Bad\0Name") catch {
+        preet_contract.ParseErr { .. } => {
+            nul_err = true
+            ""
+        }
+    }
+    assert(nul_err)
+}
+
+test "move_item reorders forward, backward, no-op, and rejects out-of-bounds" {
+    let items: Vec<PlaylistItem> = [
+        mk_item("a", "A", "X", "Y", 1),
+        mk_item("b", "B", "X", "Y", 2),
+        mk_item("c", "C", "X", "Y", 3),
+        mk_item("d", "D", "X", "Y", 4),
+    ]
+
+    let fwd = move_item(items, 1, 3) catch {
+        preet_contract.ParseErr { .. } => []
+    }
+    assert(fwd.len() == 4)
+    assert(fwd[0].track_id == "a")
+    assert(fwd[1].track_id == "c")
+    assert(fwd[2].track_id == "d")
+    assert(fwd[3].track_id == "b")
+
+    let bwd = move_item(items, 3, 1) catch {
+        preet_contract.ParseErr { .. } => []
+    }
+    assert(bwd.len() == 4)
+    assert(bwd[0].track_id == "a")
+    assert(bwd[1].track_id == "d")
+    assert(bwd[2].track_id == "b")
+    assert(bwd[3].track_id == "c")
+
+    let same = move_item(items, 2, 2) catch {
+        preet_contract.ParseErr { .. } => []
+    }
+    assert(same.len() == 4)
+    assert(same[0].track_id == "a")
+    assert(same[2].track_id == "c")
+    assert(same[3].track_id == "d")
+
+    let oob_from = false
+    let _m1 = move_item(items, 4, 0) catch {
+        preet_contract.ParseErr { .. } => {
+            oob_from = true
+            []
+        }
+    }
+    assert(oob_from)
+
+    let oob_to = false
+    let _m2 = move_item(items, 0, 4) catch {
+        preet_contract.ParseErr { .. } => {
+            oob_to = true
+            []
+        }
+    }
+    assert(oob_to)
+}
+
+test "move_item returns typed ParseErr for every out-of-bounds index without trapping" {
+    let items: Vec<PlaylistItem> = [
+        mk_item("a", "A", "X", "Y", 1),
+        mk_item("b", "B", "X", "Y", 2),
+        mk_item("c", "C", "X", "Y", 3),
+    ]
+
+    let from_field = ""
+    let from_msg = ""
+    let _r1: Vec<PlaylistItem> = move_item(items, 3, 0) catch {
+        preet_contract.ParseErr { field, message } => {
+            from_field = field
+            from_msg = message
+            []
+        }
+    }
+    assert(from_field == "from_idx")
+    assert(from_msg == "source index out of bounds")
+
+    let to_field = ""
+    let to_msg = ""
+    let _r2: Vec<PlaylistItem> = move_item(items, 0, 3) catch {
+        preet_contract.ParseErr { field, message } => {
+            to_field = field
+            to_msg = message
+            []
+        }
+    }
+    assert(to_field == "to_idx")
+    assert(to_msg == "target index out of bounds")
+
+    // Both indices invalid: source index is validated first.
+    let both_field = ""
+    let _r3: Vec<PlaylistItem> = move_item(items, 5, 9) catch {
+        preet_contract.ParseErr { field, message } => {
+            both_field = field
+            []
+        }
+    }
+    assert(both_field == "from_idx")
+
+    // Max u64 values must fail, never wrap or index.
+    let max_from_field = ""
+    let _r4: Vec<PlaylistItem> = move_item(items, std.u64.MAX, 0) catch {
+        preet_contract.ParseErr { field, message } => {
+            max_from_field = field
+            []
+        }
+    }
+    assert(max_from_field == "from_idx")
+
+    let max_to_field = ""
+    let _r5: Vec<PlaylistItem> = move_item(items, 0, std.u64.MAX) catch {
+        preet_contract.ParseErr { field, message } => {
+            max_to_field = field
+            []
+        }
+    }
+    assert(max_to_field == "to_idx")
+
+    // Empty playlist: even (0, 0) is out of bounds.
+    let empty: Vec<PlaylistItem> = []
+    let empty_00 = ""
+    let _r6: Vec<PlaylistItem> = move_item(empty, 0, 0) catch {
+        preet_contract.ParseErr { field, message } => {
+            empty_00 = field
+            []
+        }
+    }
+    assert(empty_00 == "from_idx")
+
+    let empty_max = ""
+    let _r7: Vec<PlaylistItem> = move_item(empty, std.u64.MAX, std.u64.MAX) catch {
+        preet_contract.ParseErr { field, message } => {
+            empty_max = field
+            []
+        }
+    }
+    assert(empty_max == "from_idx")
+
+    // Boundary moves inside range still succeed and remain a permutation.
+    let first_to_last: Vec<PlaylistItem> = move_item(items, 0, 2) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            []
+        }
+    }
+    assert(first_to_last.len() == 3)
+    assert(first_to_last[0].track_id == "b")
+    assert(first_to_last[1].track_id == "c")
+    assert(first_to_last[2].track_id == "a")
+
+    let last_to_first: Vec<PlaylistItem> = move_item(items, 2, 0) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            []
+        }
+    }
+    assert(last_to_first.len() == 3)
+    assert(last_to_first[0].track_id == "c")
+    assert(last_to_first[1].track_id == "a")
+    assert(last_to_first[2].track_id == "b")
+}
+
+test "dedupe_by_track_id handles empty, unique, repeated, unicode, and is idempotent" {
+    let empty: Vec<PlaylistItem> = []
+    assert(dedupe_by_track_id(empty).len() == 0)
+
+    let unique: Vec<PlaylistItem> = [
+        mk_item("u1", "U1", "X", "Y", 10),
+        mk_item("u2", "U2", "X", "Y", 20),
+        mk_item("u3", "U3", "X", "Y", 30),
+    ]
+    let deduped_unique = dedupe_by_track_id(unique)
+    assert(deduped_unique.len() == 3)
+    assert(deduped_unique[0].track_id == "u1")
+    assert(deduped_unique[1].track_id == "u2")
+    assert(deduped_unique[2].track_id == "u3")
+
+    let repeated: Vec<PlaylistItem> = [
+        mk_item("same", "First", "Artist 1", "Album 1", 111),
+        mk_item("same", "Second", "Artist 2", "Album 2", 222),
+        mk_item("same", "Third", "Artist 3", "Album 3", 333),
+    ]
+    let deduped_repeated = dedupe_by_track_id(repeated)
+    assert(deduped_repeated.len() == 1)
+    assert(deduped_repeated[0].title == "First")
+    assert(deduped_repeated[0].artist == "Artist 1")
+    assert(deduped_repeated[0].album == "Album 1")
+    assert(deduped_repeated[0].duration_ms == 111)
+
+    // Unicode ids dedupe exactly; ids differing only by ASCII case stay distinct.
+    let mixed: Vec<PlaylistItem> = [
+        mk_item("गाना", "पहला", "X", "Y", 1),
+        mk_item("A", "Upper", "X", "Y", 2),
+        mk_item("गाना", "दूसरा", "X", "Y", 3),
+        mk_item("a", "Lower", "X", "Y", 4),
+        mk_item("A", "Upper Duplicate", "X", "Y", 5),
+    ]
+    let deduped_mixed = dedupe_by_track_id(mixed)
+    assert(deduped_mixed.len() == 3)
+    assert(deduped_mixed[0].track_id == "गाना")
+    assert(deduped_mixed[0].title == "पहला")
+    assert(deduped_mixed[1].track_id == "A")
+    assert(deduped_mixed[1].title == "Upper")
+    assert(deduped_mixed[2].track_id == "a")
+    assert(deduped_mixed[2].title == "Lower")
+
+    // Source input is not mutated.
+    assert(mixed.len() == 5)
+
+    // Idempotence: deduping an already-deduped list preserves order and length.
+    let again = dedupe_by_track_id(deduped_mixed.view_of())
+    assert(again.len() == 3)
+    assert(again[0].track_id == "गाना")
+    assert(again[1].track_id == "A")
+    assert(again[2].track_id == "a")
+}
+
+test "empty playlist operations are total and merge with empty is identity" {
+    let empty: Vec<PlaylistItem> = []
+    assert(dedupe_by_track_id(empty).len() == 0)
+    assert(filter_by_query(empty, "").len() == 0)
+    assert(filter_by_query(empty, "raag").len() == 0)
+    assert(total_duration_ms(empty) == 0)
+
+    let merged_empty = merge_items(empty, empty)
+    assert(merged_empty.len() == 0)
+    assert(total_duration_ms(merged_empty.view_of()) == 0)
+
+    let empty_name = false
+    let _e = validate_playlist_name("") catch {
+        preet_contract.ParseErr { field, message } => {
+            assert(field == "name")
+            assert(message == "playlist name must not be empty")
+            empty_name = true
+            ""
+        }
+    }
+    assert(empty_name)
+
+    let items: Vec<PlaylistItem> = [
+        mk_item("1", "One", "X", "Y", 100),
+        mk_item("2", "Two", "X", "Y", 200),
+    ]
+    let left = merge_items(empty, items)
+    assert(left.len() == 2)
+    assert(left[0].track_id == "1")
+    assert(left[1].track_id == "2")
+    assert(total_duration_ms(left.view_of()) == 300)
+
+    let right = merge_items(items, empty)
+    assert(right.len() == 2)
+    assert(right[0].track_id == "1")
+    assert(right[1].track_id == "2")
+    assert(total_duration_ms(right.view_of()) == 300)
+}
+
+test "merge invariants: first-occurrence order, deduplication, and duration accounting" {
+    let a: Vec<PlaylistItem> = [
+        mk_item("1", "A1", "X", "Y", 100),
+        mk_item("2", "A2", "X", "Y", 200),
+        mk_item("3", "A3", "X", "Y", 300),
+    ]
+    let b: Vec<PlaylistItem> = [
+        mk_item("2", "B2", "X", "Y", 999),
+        mk_item("4", "B4", "X", "Y", 400),
+        mk_item("1", "B1", "X", "Y", 888),
+        mk_item("5", "B5", "X", "Y", 500),
+    ]
+
+    let merged = merge_items(a, b)
+    assert(merged.len() == 5)
+    assert(merged[0].track_id == "1")
+    assert(merged[1].track_id == "2")
+    assert(merged[2].track_id == "3")
+    assert(merged[3].track_id == "4")
+    assert(merged[4].track_id == "5")
+
+    // Overlapping ids keep the first occurrence's metadata and duration.
+    assert(merged[0].title == "A1")
+    assert(merged[0].duration_ms == 100)
+    assert(merged[1].title == "A2")
+    assert(merged[1].duration_ms == 200)
+
+    // Output contains no duplicate track_id.
+    let seen = Set.new<str>()
+    for item in merged {
+        assert(seen.insert(item.track_id.clone()))
+    }
+
+    // Duration excludes the duplicate B2 (999) and B1 (888).
+    assert(total_duration_ms(merged.view_of()) == 1500)
+    assert(total_duration_ms(merged.view_of()) < total_duration_ms(a) + total_duration_ms(b))
+    assert(total_duration_ms(a) == 600)
+    assert(total_duration_ms(b) == 2787)
+
+    // Idempotence: merging the already-merged list with b changes nothing.
+    let again = merge_items(merged, b)
+    assert(again.len() == 5)
+    assert(again[0].track_id == "1")
+    assert(again[1].track_id == "2")
+    assert(again[2].track_id == "3")
+    assert(again[3].track_id == "4")
+    assert(again[4].track_id == "5")
+    assert(total_duration_ms(again.view_of()) == 1500)
+
+    // Associativity: merge(merge(a, b), c) == merge(a, merge(b, c)).
+    let c: Vec<PlaylistItem> = [
+        mk_item("5", "C5", "X", "Y", 50),
+        mk_item("6", "C6", "X", "Y", 600),
+    ]
+    let left_assoc = merge_items(merged, c)
+    let bc = merge_items(b, c)
+    let right_assoc = merge_items(a, bc)
+    assert(left_assoc.len() == 6)
+    assert(right_assoc.len() == 6)
+    assert(left_assoc[0].track_id == "1")
+    assert(left_assoc[1].track_id == "2")
+    assert(left_assoc[2].track_id == "3")
+    assert(left_assoc[3].track_id == "4")
+    assert(left_assoc[4].track_id == "5")
+    assert(left_assoc[5].track_id == "6")
+    assert(right_assoc[0].track_id == "1")
+    assert(right_assoc[1].track_id == "2")
+    assert(right_assoc[2].track_id == "3")
+    assert(right_assoc[3].track_id == "4")
+    assert(right_assoc[4].track_id == "5")
+    assert(right_assoc[5].track_id == "6")
+    // First occurrence c5 comes from b's B5 (500) in both association orders.
+    assert(left_assoc[4].title == "B5")
+    assert(right_assoc[4].title == "B5")
+    assert(total_duration_ms(left_assoc.view_of()) == 2100)
+    assert(total_duration_ms(right_assoc.view_of()) == 2100)
+
+    // Disjoint merge duration equals the sum of both inputs.
+    let disjoint_a: Vec<PlaylistItem> = [mk_item("da", "DA", "X", "Y", 40)]
+    let disjoint_b: Vec<PlaylistItem> = [mk_item("db", "DB", "X", "Y", 60)]
+    let disjoint = merge_items(disjoint_a, disjoint_b)
+    assert(disjoint.len() == 2)
+    assert(total_duration_ms(disjoint.view_of()) == 100)
+    assert(total_duration_ms(disjoint.view_of()) == total_duration_ms(disjoint_a) + total_duration_ms(disjoint_b))
+}

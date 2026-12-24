@@ -19,7 +19,7 @@
 | **Visual System** | **Astra's anti-slop editorial + `Kawarp` design system**: `SchemeRamp = [foundation, ambient_primary, ambient_secondary, active_ink]` + separate `accent_vivid` + **100% opacity solid `InkRamp`** (worst-case **4.67–9.12:1 dark / 5.21–12.80:1 light** — fixing `Raag`'s 1.56–3.76:1 bug!), `active_word`/`lit_words` (**`lit_chars` rejected** for Indic/Devanagari safety), `AmbientSeeds`, **Tier A→E rendering ladder** (Blood UI starts at **Tier B 96×54 texture** since `v.canvas` caps at 128 tris!), frosted glass ONLY on chrome panels (**zero blur in virtual lists**), opaque fallbacks, **adaptive grids + `Show all`** replacing horizontal desktop carousels. |
 | **Music-Video Watch** | Strictly `AuthMode::AnonymousOnly`, minimal Watch/captions/chapters only (NO Shorts/comments/storyboards). Native engine (`Media3` on Android; opt-in `libmpv` or external player on desktop) + **`VideoPresentationLease`** on `raagd` (one active video/audio owner). **Zero** `media_stage.rs` remux hack. |
 | **Hard Cuts** | Listen Together + `room-relay`, LAN cast/DLNA/AirPlay, Stream Deck, `ytmapi-rs`/`rustypipe`/`HybridMusicProvider`, `lyrics_enrich.rs` phrase tables, `ATR` watchtime reporter, web preview/`nsh_preview`/fixtures, iOS host. |
-| **Kept Features (~80%)** | Full YTM + minimal YT watch, logged-in primary (cookie/WebView + paste; **dead TV OAuth hidden until live client passes canary**), SponsorBlock, RYD, OPML/NewPipe import, multi-source synced lyrics (YTM → LRCLIB → Better Lyrics), offline `.part` resumable downloads + quota + tags, local folders + sidecar `.lrc`, ListenBrainz/Last.fm/Discord RPC, signed auto-updater, 0–200% boost, gorgeous dynamic bg + glass UI. |
+| **Kept Features (~80%)** | Full YTM + minimal YT watch, logged-in primary (cookie/WebView + paste; **dead TV OAuth hidden until live client passes canary**), SponsorBlock, RYD, OPML/NewPipe import, multi-source synced lyrics (YTM → LRCLIB → Better Lyrics), offline `.part` resumable downloads + quota + tags, local folders + sidecar `.lrc`, signed auto-updater, 0–200% boost, gorgeous dynamic bg + glass UI. |
 | **Build Order** | **4 concurrent vertical tracks (P0→P5)** with **Dual Milestones A (Local Flagship) & B (Provider Viability)** running in parallel so neither UI polish nor InnerTube viability blocks the other. |
 
 ---
@@ -90,7 +90,7 @@ raag-slim/
 │   │   ├── opml.blood                  # OPML / NewPipe import with preview + dedupe
 │   │   ├── offline.blood               # .part resumable downloads, quota, tags
 │   │   ├── local.blood                 # Local folder scanner + tags + sidecar .lrc
-│   │   ├── integrations.blood          # ListenBrainz, Last.fm, Discord RPC (opt-in)
+│   │   ├── local_folders.blood         # Local folders + sidecar `.lrc`
 │   │   ├── updates.blood               # Ed25519-signed updater manifest + verification
 │   │   └── db_schema.blood             # bsqlite WAL + FTS5 (no WITH RECURSIVE/RIGHT JOIN/ATTACH)
 │   ├── audio_rt/                       # Shared RT-safe C shim (Desktop + Android!)
@@ -281,7 +281,7 @@ Negative certificate fixtures executed against pinned Blood `=0.0.21` on every O
 Parallel screen/feature workers (all consuming frozen `ui/` components): Home & Explore (adaptive grids + `Show all`), Search (IME-safe, 180 ms debounce), Library & Local Folders (durable SAF), Offline Downloads (`.part` resume + quota + tags), Multi-source Lyrics (YTM → LRCLIB → Better Lyrics), SponsorBlock (Undo skip) & RYD, Account/Settings/Integrations, **TUI** (commands, chords, F1 help, F12 redacted logs), Android Media3 lifecycle hardening, `raagd` recovery & perf.
 
 ### P4 — Extended Features & Remaining Clients
-Minimal anonymous-only music-video Watch (`VideoPresentationLease`, Media3 Android / opt-in `libmpv` desktop), captions & chapters, OPML/NewPipe import preview, ListenBrainz/Last.fm/Discord RPC, Ed25519 signed updater, thin CLI (`--show-source`, `-i <json>`, `probe`), per-OS Blood UI graduation checks.
+Minimal anonymous-only music-video Watch (`VideoPresentationLease`, Media3 Android / opt-in `libmpv` desktop), captions & chapters, OPML/NewPipe import preview, Ed25519 signed updater, thin CLI (`--show-source`, `-i <json>`, `probe`), per-OS Blood UI graduation checks.
 
 ### P5 — Release Hardening & Canary
 TLS negative-cert re-run, auth isolation audit, DB interrupted-write recovery, physical Android 2-week soak (monitor `android:process=":core"` threshold), 14 golden visual scenes, cold-start/thermal/a11y verification, nightly 3-video canary CI, signed packaging.

@@ -1,0 +1,104 @@
+namespace preet_contract;
+
+pub const MAX_VOLUME: f32 = 2.0
+pub const UNITY_VOLUME: f32 = 1.0
+pub const LIMITER_CEILING_DBTP: f32 = -1.0
+pub const LIMITER_CEILING_LINEAR: f32 = 0.89125094
+
+@derive(Copy, Eq)
+pub struct VolumeSplit {
+    pub player_gain: f32,
+    pub dsp_pre_gain: f32,
+    pub applied_volume: f32,
+}
+
+pub fn split_volume(requested: f32, backend_max: f32) -> VolumeSplit {
+    let cap = if backend_max < 0.0 {
+        0.0
+    } else if backend_max > MAX_VOLUME {
+        MAX_VOLUME
+    } else {
+        backend_max
+    }
+    let v = if requested < 0.0 {
+        0.0
+    } else if requested > cap {
+        cap
+    } else {
+        requested
+    }
+    let player_gain = if v > UNITY_VOLUME { UNITY_VOLUME } else { v }
+    let dsp_pre_gain = if v > UNITY_VOLUME { v } else { UNITY_VOLUME }
+    VolumeSplit {
+        player_gain,
+        dsp_pre_gain,
+        applied_volume: v,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+@derive(Copy, Eq)
+pub enum PlayerStatus {
+    Stopped,
+    Buffering,
+    Playing,
+    Paused,
+    Error,
+}
+
+pub struct PlayerState {
+    pub status: PlayerStatus,
+    pub current_item_id: Option<u64>,
+    pub current_track_id: Option<str>,
+    pub media_generation: u64,
+    pub discontinuity_id: u64,
+    pub requested_volume: f32,
+    pub backend_max_volume: f32,
+    pub muted: bool,
+    pub repeat: RepeatMode,
+    pub shuffle: bool,
+    pub duration_ms: u64,
+    pub error_message: Option<str>,
+}
+
+// Presentation latency is measured once at AudioOut (limiter lookahead + output buffer)
+// and compensated exactly once here. Clients MUST NOT re-subtract latency.
+@derive(Copy)
+pub struct PlaybackAnchor {
+    pub epoch: u64,
+    pub sequence: u64,
+    pub media_generation: u64,
+    pub discontinuity_id: u64,
+    pub position_ms: u64,
+    pub wall_time_ms: u64,
+    pub presentation_latency_ms: u32,
+    pub rate: f32,
+    pub playing: bool,
+}
+
+test "split_volume clamps and splits at unity" {
+    let s0 = split_volume(0.5, 2.0)
+    assert s0.player_gain == 0.5
+    assert s0.dsp_pre_gain == 1.0
+    assert s0.applied_volume == 0.5
+
+    let s1 = split_volume(1.75, 2.0)
+    assert s1.player_gain == 1.0
+    assert s1.dsp_pre_gain == 1.75
+    assert s1.applied_volume == 1.75
+
+    let s2 = split_volume(1.8, 1.0)
+    assert s2.player_gain == 1.0
+    assert s2.dsp_pre_gain == 1.0
+    assert s2.applied_volume == 1.0
+
+    let s3 = split_volume(5.0, 2.0)
+    assert s3.applied_volume == 2.0
+    assert s3.dsp_pre_gain == 2.0
+}

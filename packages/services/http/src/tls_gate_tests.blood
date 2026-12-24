@@ -1,0 +1,669 @@
+namespace preet_http;
+
+test "h2 max header list size raised to 64 KiB" {
+    assert SETTINGS_MAX_HEADER_LIST_SIZE == 65536
+    let req = HttpRequest {
+        method: HttpMethod.Get,
+        url: "https://music.youtube.com/",
+        headers: [],
+        body: [],
+        carries_credentials: false,
+    }
+    assert req.max_header_list_size == 65536
+}
+
+test "tls policy fails closed by default and promotes PlatformTls for cookies" {
+    let policy = TlsPolicy.default_fail_closed()
+    assert policy.blood_tls_verified == false
+
+    // Cookie-bearing request MUST promote to PlatformTls even if BloodTls is preferred.
+    let blood_pref = TlsPolicy.with_preferred(preet_contract.TlsBackend.BloodTls)
+    let d_cookie = select_tls_backend(blood_pref, true)
+    assert d_cookie.kind == TlsDecisionKind.PromotedToPlatformTls
+    assert d_cookie.backend == preet_contract.TlsBackend.PlatformTls
+
+    // Anonymous request may use preferred BloodTls.
+    let d_anon = select_tls_backend(blood_pref, false)
+    assert d_anon.kind == TlsDecisionKind.Allow
+    assert d_anon.backend == preet_contract.TlsBackend.BloodTls
+
+    // Once BloodTls passes negative-cert matrix (0 false_accept), it may be used.
+    let verified = TlsPolicy.with_verified_blood_tls(preet_contract.TlsBackend.BloodTls)
+    let d_verified = select_tls_backend(verified, true)
+    assert d_verified.kind == TlsDecisionKind.Allow
+    assert d_verified.backend == preet_contract.TlsBackend.BloodTls
+}
+
+test "explicit BloodTls request rejected for cookie-bearing traffic when unverified" {
+    let policy = TlsPolicy.default_fail_closed()
+    let rejected = try {
+        let _ = validate_explicit_backend(policy, preet_contract.TlsBackend.BloodTls, true)?
+        false
+    } catch {
+        preet_contract.NetErr { kind, .. } => kind == preet_contract.NetErrKind.TlsRejected
+    }
+    assert rejected
+
+    let allowed = try {
+        let b = validate_explicit_backend(policy, preet_contract.TlsBackend.PlatformTls, true)?
+        b == preet_contract.TlsBackend.PlatformTls
+    } catch {
+        preet_contract.NetErr { .. } => false
+    }
+    assert allowed
+}
+
+test "tls 1.2-only and missing/zeroed peer return TlsUnsupported without downgrade" {
+    let rejected_12 = try {
+        validate_tls_version(1, 2)?
+        false
+    } catch {
+        preet_contract.NetErr { kind, .. } => kind == preet_contract.NetErrKind.TlsUnsupported
+    }
+    assert rejected_12
+
+    let rejected_missing = try {
+        validate_tls_version(0, 0)?
+        false
+    } catch {
+        preet_contract.NetErr { kind, .. } => kind == preet_contract.NetErrKind.TlsUnsupported
+    }
+    assert rejected_missing
+
+    let ok = try {
+        validate_tls_version(1, 3)?
+        true
+    } catch {
+        preet_contract.NetErr { .. } => false
+    }
+    assert ok
+}
+
+test "cross-origin redirect strips credential headers" {
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "Cookie", value: "SID=secret; SAPISID=secret2" },
+        HttpHeader { name: "Authorization", value: "SAPISIDHASH 123_abc" },
+        HttpHeader { name: "Accept-Language", value: "en-US" },
+    ]
+    let from = extract_origin("https://music.youtube.com/youtubei/v1/browse")
+    let to = extract_origin("https://rr1---sn.googlevideo.com/videoplayback?sig=x")
+    assert from == "https://music.youtube.com"
+    assert to == "https://rr1---sn.googlevideo.com"
+
+    let stripped = strip_headers_for_cross_origin_redirect(headers, from, to)
+    assert stripped.len() == 1
+    assert stripped[0].name == "Accept-Language"
+
+    let same = strip_headers_for_cross_origin_redirect(headers, from, "https://music.youtube.com")
+    assert same.len() == 3
+}
+
+test "AuthMode isolation narrows only and blocks anonymous-only clients" {
+    // Anonymous-only clients can NEVER be widened to accept cookies.
+    assert narrow_auth_mode(preet_contract.InnerTubeClientId.VisionOs, preet_contract.AuthMode.CookiesRequired) == preet_contract.AuthMode.AnonymousOnly
+    assert narrow_auth_mode(preet_contract.InnerTubeClientId.AndroidVr, preet_contract.AuthMode.CookiesOrAnonymous) == preet_contract.AuthMode.AnonymousOnly
+    assert narrow_auth_mode(preet_contract.InnerTubeClientId.Ios, preet_contract.AuthMode.CookiesRequired) == preet_contract.AuthMode.AnonymousOnly
+    assert narrow_auth_mode(preet_contract.InnerTubeClientId.TvSimply, preet_contract.AuthMode.CookiesOrAnonymous) == preet_contract.AuthMode.AnonymousOnly
+    assert !client_allows_cookies(preet_contract.InnerTubeClientId.VisionOs, preet_contract.AuthMode.CookiesRequired)
+
+    // WebRemix can be narrowed to AnonymousOnly, never widened to CookiesRequired.
+    assert narrow_auth_mode(preet_contract.InnerTubeClientId.WebRemix, preet_contract.AuthMode.AnonymousOnly) == preet_contract.AuthMode.AnonymousOnly
+    assert narrow_auth_mode(preet_contract.InnerTubeClientId.WebRemix, preet_contract.AuthMode.CookiesRequired) == preet_contract.AuthMode.CookiesOrAnonymous
+    assert client_allows_cookies(preet_contract.InnerTubeClientId.WebRemix, preet_contract.AuthMode.CookiesOrAnonymous)
+
+    let blocked = try {
+        require_cookie_permission(preet_contract.InnerTubeClientId.VisionOs, preet_contract.AuthMode.CookiesOrAnonymous, true)?
+        false
+    } catch {
+        preet_contract.AuthErr { kind, .. } => kind == preet_contract.AuthErrKind.ForbiddenAnonymousClient
+    }
+    assert blocked
+}
+
+test "rfc6265 cookie scoping separates music.youtube.com and www.youtube.com" {
+    let store = CookieStore.new()
+    let now: i64 = 1700000000
+
+    assert set_cookie_header(mut store, "music.youtube.com", "/", true, "YTM_ONLY=1; Path=/; Secure; HttpOnly; SameSite=Lax", now)
+    assert set_cookie_header(mut store, "www.youtube.com", "/", true, "WWW_ONLY=2; Path=/; Secure", now)
+    assert set_cookie_header(mut store, "music.youtube.com", "/", true, "SAPISID=abc; Domain=.youtube.com; Path=/; Secure", now)
+    assert set_cookie_header(mut store, "music.youtube.com", "/", true, "SID=xyz; Domain=.youtube.com; Path=/; Secure; HttpOnly", now)
+
+    let ytm_hdr = build_cookie_header(store, "music.youtube.com", "/", true, false, now)
+    assert ytm_hdr.contains("YTM_ONLY=1")
+    assert !ytm_hdr.contains("WWW_ONLY=2")
+    assert ytm_hdr.contains("SAPISID=abc")
+    assert ytm_hdr.contains("SID=xyz")
+
+    let www_hdr = build_cookie_header(store, "www.youtube.com", "/", true, false, now)
+    assert www_hdr.contains("WWW_ONLY=2")
+    assert !www_hdr.contains("YTM_ONLY=1")
+    assert www_hdr.contains("SAPISID=abc")
+
+    // Secure cookies MUST NOT be sent over plain HTTP.
+    let http_hdr = build_cookie_header(store, "music.youtube.com", "/", false, false, now)
+    assert http_hdr.is_empty()
+
+    // SameSite=Lax MUST NOT be sent on cross-site request.
+    let cross_hdr = build_cookie_header(store, "music.youtube.com", "/", true, true, now)
+    assert !cross_hdr.contains("YTM_ONLY=1")
+
+    // Canonical session validator requires BOTH SAPISID-family and SID-family.
+    assert has_valid_session(store, "music.youtube.com", now)
+    assert has_valid_session(store, "www.youtube.com", now)
+}
+
+test "rfc6265 Max-Age=0 deletes cookie and invalidates session" {
+    let store = CookieStore.new()
+    let now: i64 = 1700000000
+
+    assert set_cookie_header(mut store, "music.youtube.com", "/", true, "SAPISID=abc; Domain=.youtube.com; Path=/; Secure", now)
+    assert set_cookie_header(mut store, "music.youtube.com", "/", true, "SID=xyz; Domain=.youtube.com; Path=/; Secure", now)
+    assert has_valid_session(store, "music.youtube.com", now)
+
+    // Max-Age=0 overrides future Expires and deletes immediately.
+    assert set_cookie_header(mut store, "music.youtube.com", "/", true, "SAPISID=gone; Domain=.youtube.com; Path=/; Secure; Expires=Wed, 21 Oct 2099 07:28:00 GMT; Max-Age=0", now)
+    assert find_cookie_value(store, "music.youtube.com", "/", "SAPISID", now).is_none()
+    assert !has_valid_session(store, "music.youtube.com", now)
+}
+
+test "canonical SAPISIDHASH format and SHA-1 vector" {
+    // RFC 3174 / FIPS 180-4 test vector for "abc".
+    assert sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+
+    let h = format_sapisidhash("test_sapisid", "https://music.youtube.com", 1700000000)
+    assert h == "SAPISIDHASH 1700000000_34f6546f99ec18cec46e50e842f2dab45b9d2d7d"
+    assert !h.contains("SAPISID1PHASH")
+    assert !h.contains("SAPISID3PHASH")
+
+    let h1p = format_sapisid1phash("test_sapisid1p", "https://music.youtube.com", 1700000000)
+    assert h1p == "SAPISID1PHASH 1700000000_2af6c1c6a414166417f1f07429b2765faa9c59c5"
+}
+
+test "secret redactor scrubs cookies, auth headers, bearer, po_token, and signed params" {
+    let raw = "Cookie: SID=abc123; SAPISID=def456; __Secure-3PSID=ghi789; __Secure-1PAPISID=jkl012"
+    let r = redact_secrets(raw)
+    assert !r.contains("abc123")
+    assert !r.contains("def456")
+    assert !r.contains("ghi789")
+    assert !r.contains("jkl012")
+    assert r.contains("SID=[REDACTED]")
+    assert r.contains("SAPISID=[REDACTED]")
+    assert r.contains("__Secure-3PSID=[REDACTED]")
+
+    let j = redact_secrets("{\"Authorization\": \"Bearer eyJhbGciOiJIUzI1NiJ9\", \"po_token\": \"MnB123\", \"ok\": \"yes\"}")
+    assert !j.contains("eyJhbGciOiJIUzI1NiJ9")
+    assert !j.contains("MnB123")
+    assert j.contains("\"ok\": \"yes\"")
+
+    let url = redact_secrets("https://example.com/media?sig=SEC1&n=THROT&pot=POT1&expire=999999&itag=251")
+    assert !url.contains("SEC1")
+    assert !url.contains("THROT")
+    assert !url.contains("POT1")
+    assert !url.contains("999999")
+    assert url.contains("itag=251")
+
+    assert redact_header("Authorization", "SAPISIDHASH 123_abc") == "[REDACTED]"
+    assert redact_header("Set-Cookie", "SID=secret") == "[REDACTED]"
+    assert redact_header("Content-Type", "application/json") == "application/json"
+}
+
+layer Http.EchoBackend: Http {
+    fn send(req: HttpRequest, policy: TlsPolicy) -> HttpResponse fails { preet_contract.NetErr } {
+        HttpResponse {
+            status: 200,
+            headers: [],
+            body: [],
+            final_url: req.url.clone(),
+            backend_used: policy.preferred_backend,
+            tls_version_major: 1,
+            tls_version_minor: 3,
+        }
+    }
+}
+
+test "Http.TlsGate wrapping layer promotes cookie-bearing requests to PlatformTls" {
+    let cookie_req = HttpRequest {
+        method: .Get,
+        url: "https://music.youtube.com/",
+        headers: [HttpHeader { name: "Cookie", value: "SAPISID=abc" }],
+        body: [],
+        carries_credentials: false,
+    }
+    let anon_req = HttpRequest {
+        method: .Get,
+        url: "https://music.youtube.com/",
+        headers: [],
+        body: [],
+        carries_credentials: false,
+    }
+    let blood_pref = TlsPolicy.with_preferred(.BloodTls)
+
+    provide { Http.EchoBackend, Http.TlsGate } {
+        let cookie_resp = Http.send(cookie_req, blood_pref)?
+        assert cookie_resp.backend_used == .PlatformTls
+
+        let anon_resp = Http.send(anon_req, blood_pref)?
+        assert anon_resp.backend_used == .BloodTls
+    }
+}
+
+test "adversarial redaction covers SAPISIDHASH, Bearer tab, Basic, auth cookies/params, and headers" {
+    let s1 = redact_secrets("hdr=SAPISIDHASH 1700000000_deadbeefcafebabe0123456789abcdef01234567; ok=1")
+    assert !s1.contains("deadbeef")
+    assert s1.contains("SAPISIDHASH [REDACTED]")
+    assert s1.contains("ok=1")
+
+    let s2 = redact_secrets("token SAPISID1PHASH 1700000001_feedfacecafebabe0123456789abcdef01234567 next")
+    assert !s2.contains("feedface")
+    assert s2.contains("SAPISID1PHASH [REDACTED]")
+    assert s2.contains("next")
+
+    let s3 = redact_secrets("token SAPISID3PHASH\t1700000002_cafebabecafebabe0123456789abcdef01234567 next")
+    assert !s3.contains("cafebabe")
+    assert s3.contains("SAPISID3PHASH\t[REDACTED]")
+
+    let b1 = redact_secrets("auth Bearer\teyJhbGciOiJIUzI1NiJ9.secret done")
+    assert !b1.contains("eyJhbGciOiJIUzI1NiJ9")
+    assert b1.contains("Bearer\t[REDACTED]")
+    assert b1.contains("done")
+
+    let b2 = redact_secrets("auth Basic dXNlcjpwYXNz done")
+    assert !b2.contains("dXNlcjpwYXNz")
+    assert b2.contains("Basic [REDACTED]")
+    assert b2.contains("done")
+
+    let cookies = redact_secrets("APISID=aa1; HSID=bb2; SSID=cc3; LSID=dd4; PAPISID=ee5; SIDCC=ff6; LOGIN_INFO=gg7; __Host-sid=hh8; ok=1")
+    assert !cookies.contains("aa1")
+    assert !cookies.contains("bb2")
+    assert !cookies.contains("cc3")
+    assert !cookies.contains("dd4")
+    assert !cookies.contains("ee5")
+    assert !cookies.contains("ff6")
+    assert !cookies.contains("gg7")
+    assert !cookies.contains("hh8")
+    assert cookies.contains("APISID=[REDACTED]")
+    assert cookies.contains("HSID=[REDACTED]")
+    assert cookies.contains("SSID=[REDACTED]")
+    assert cookies.contains("LOGIN_INFO=[REDACTED]")
+    assert cookies.contains("__Host-sid=[REDACTED]")
+    assert cookies.contains("ok=1")
+
+    let params = redact_secrets("https://example.com/?poToken=PT1&api_key=AK1&key=K1&sparams=SP1&X-Goog-Signature=SIG1&itag=251")
+    assert !params.contains("PT1")
+    assert !params.contains("AK1")
+    assert !params.contains("K1")
+    assert !params.contains("SP1")
+    assert !params.contains("SIG1")
+    assert params.contains("itag=251")
+
+    let colon = redact_secrets("po_token: rawPoTok123, X-Goog-Signature: sigVal456, safe=ok")
+    assert !colon.contains("rawPoTok123")
+    assert !colon.contains("sigVal456")
+    assert colon.contains("po_token: [REDACTED]")
+    assert colon.contains("X-Goog-Signature: [REDACTED]")
+    assert colon.contains("safe=ok")
+
+    assert redact_header("Sapisid", "secret_sapi") == "[REDACTED]"
+    assert redact_header("X-Goog-PageId", "1234567890") == "[REDACTED]"
+    assert redact_header("X-Youtube-Client-Auth", "tok") == "[REDACTED]"
+    assert redact_header("X-Goog-Signature", "sig") == "[REDACTED]"
+    assert redact_header("X-Goog-AuthUser", "0") == "[REDACTED]"
+}
+
+test "cross-origin redirect strips Sapisid and X-Youtube-Client-Auth and promotes TLS backend" {
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "Sapisid", value: "sapi_secret" },
+        HttpHeader { name: "X-Youtube-Client-Auth", value: "yt_auth" },
+        HttpHeader { name: "X-Goog-Signature", value: "goog_sig" },
+        HttpHeader { name: "Set-Cookie", value: "SID=s1" },
+        HttpHeader { name: "Accept", value: "*/*" },
+    ]
+    let stripped = strip_headers_for_cross_origin_redirect(
+        headers,
+        "https://music.youtube.com",
+        "https://rr1.googlevideo.com",
+    )
+    assert stripped.len() == 1
+    assert stripped[0].name == "Accept"
+
+    let req = HttpRequest {
+        method: .Get,
+        url: "https://music.youtube.com/",
+        headers: [HttpHeader { name: "Sapisid", value: "sapi_secret" }],
+        body: [],
+        carries_credentials: false,
+    }
+    assert request_carries_credentials(req)
+
+    let req_yt_auth = HttpRequest {
+        method: .Get,
+        url: "https://music.youtube.com/",
+        headers: [HttpHeader { name: "X-Youtube-Client-Auth", value: "yt_auth" }],
+        body: [],
+        carries_credentials: false,
+    }
+    assert request_carries_credentials(req_yt_auth)
+
+    let blood_pref = TlsPolicy.with_preferred(.BloodTls)
+    provide { Http.EchoBackend, Http.TlsGate } {
+        let resp = Http.send(req, blood_pref)?
+        assert resp.backend_used == .PlatformTls
+    }
+}
+
+test "rfc6265 cookies_for_request sorts longest path first" {
+    let store = CookieStore.new()
+    let now: i64 = 1700000000
+
+    assert set_cookie_header(mut store, "music.youtube.com", "/", true, "ROOT=1; Path=/; Secure", now)
+    assert set_cookie_header(mut store, "music.youtube.com", "/", true, "MID=2; Path=/youtubei; Secure", now)
+    assert set_cookie_header(mut store, "music.youtube.com", "/", true, "DEEP=3; Path=/youtubei/v1/browse; Secure", now)
+
+    let matched = cookies_for_request(store, "music.youtube.com", "/youtubei/v1/browse", true, false, now)
+    assert matched.len() == 3
+    assert matched[0].name == "DEEP"
+    assert matched[1].name == "MID"
+    assert matched[2].name == "ROOT"
+}
+
+layer Http.OmittedTlsVersionBackend: Http {
+    fn send(req: HttpRequest, policy: TlsPolicy) -> HttpResponse fails { preet_contract.NetErr } {
+        HttpResponse {
+            status: 200,
+            headers: [],
+            body: [],
+            final_url: req.url.clone(),
+            backend_used: policy.preferred_backend,
+        }
+    }
+}
+
+test "Http.TlsGate fails closed when backend omits TLS version" {
+    let req = HttpRequest {
+        method: .Get,
+        url: "https://music.youtube.com/",
+        headers: [],
+        body: [],
+        carries_credentials: false,
+    }
+    let rejected = try {
+        provide { Http.OmittedTlsVersionBackend, Http.TlsGate } {
+            let _ = Http.send(req, TlsPolicy.default_fail_closed())?
+            false
+        }
+    } catch {
+        preet_contract.NetErr { kind, .. } => kind == preet_contract.NetErrKind.TlsUnsupported
+    }
+    assert rejected
+}
+
+test "clear_cookie_draft replaces caller draft with empty string" {
+    let draft = "SID=secret_value; SAPISID=another_secret"
+    draft = clear_cookie_draft(move draft)
+    assert draft.is_empty()
+}
+
+test "rfc6265 __Host- prefix rejects Domain, non-root Path, and non-Secure" {
+    let store = CookieStore.new()
+    let now: i64 = 1700000000
+
+    // Reject when Domain is set
+    assert !set_cookie_header(mut store, "music.youtube.com", "/", true, "__Host-d=1; Domain=music.youtube.com; Path=/; Secure", now)
+    // Reject when Path != /
+    assert !set_cookie_header(mut store, "music.youtube.com", "/", true, "__Host-p=2; Path=/api; Secure", now)
+    // Reject when not Secure
+    assert !set_cookie_header(mut store, "music.youtube.com", "/", true, "__Host-s=3; Path=/", now)
+    // Reject over plain HTTP even with Secure
+    assert !set_cookie_header(mut store, "music.youtube.com", "/", false, "__Host-h=4; Path=/; Secure", now)
+    // Accept valid __Host- cookie
+    assert set_cookie_header(mut store, "music.youtube.com", "/", true, "__Host-ok=5; Path=/; Secure; HttpOnly", now)
+    assert find_cookie_value(store, "music.youtube.com", "/", "__Host-ok", now) == Option.Some("5")
+}
+
+layer Http.DowngradedHttpBackend: Http {
+    fn send(req: HttpRequest, policy: TlsPolicy) -> HttpResponse fails { preet_contract.NetErr } {
+        // Simulates transport following an https -> http redirect: plaintext
+        // response carries no negotiated TLS version (defaults to 0.0).
+        HttpResponse {
+            status: 200,
+            headers: [],
+            body: [],
+            final_url: "http://music.youtube.com/",
+            backend_used: policy.preferred_backend,
+        }
+    }
+}
+
+test "adversarial https to http redirect downgrade is treated as cross-origin and fails closed" {
+    let https_origin = extract_origin("https://music.youtube.com/youtubei/v1/browse")
+    let http_origin = extract_origin("http://music.youtube.com/youtubei/v1/browse")
+    assert https_origin == "https://music.youtube.com"
+    assert http_origin == "http://music.youtube.com"
+    // Scheme is part of origin: a downgrade can never be mistaken for same-origin.
+    assert https_origin != http_origin
+
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "Cookie", value: "SID=secret; SAPISID=secret2" },
+        HttpHeader { name: "Authorization", value: "SAPISIDHASH 1700000000_abc" },
+        HttpHeader { name: "X-Goog-AuthUser", value: "0" },
+        HttpHeader { name: "X-Goog-PageId", value: "page123" },
+        HttpHeader { name: "X-Goog-Signature", value: "sigsecret" },
+        HttpHeader { name: "Accept", value: "application/json" },
+    ]
+    let downgraded_headers = strip_headers_for_cross_origin_redirect(headers, https_origin, http_origin)
+    assert downgraded_headers.len() == 1
+    assert downgraded_headers[0].name == "Accept"
+
+    // Malformed origins fail closed as cross-origin, stripping credentials.
+    let malformed_headers = strip_headers_for_cross_origin_redirect(
+        headers,
+        extract_origin("not a url"),
+        "https://music.youtube.com",
+    )
+    assert malformed_headers.len() == 1
+    assert malformed_headers[0].name == "Accept"
+
+    // Secure session cookies are never sent over downgraded plain HTTP.
+    let store = CookieStore.new()
+    let now: i64 = 1700000000
+    assert set_cookie_header(mut store, "music.youtube.com", "/", true, "SAPISID=abc; Domain=.youtube.com; Path=/; Secure", now)
+    assert set_cookie_header(mut store, "music.youtube.com", "/", true, "SID=xyz; Domain=.youtube.com; Path=/; Secure", now)
+    assert build_cookie_header(store, "music.youtube.com", "/", false, false, now).is_empty()
+
+    // A plaintext response after downgrade has no TLS version -> TlsGate rejects.
+    let req = HttpRequest {
+        method: .Get,
+        url: "https://music.youtube.com/",
+        headers: [],
+        body: [],
+        carries_credentials: false,
+    }
+    let rejected = try {
+        provide { Http.DowngradedHttpBackend, Http.TlsGate } {
+            let _ = Http.send(req, TlsPolicy.default_fail_closed())?
+            false
+        }
+    } catch {
+        preet_contract.NetErr { kind, .. } => kind == preet_contract.NetErrKind.TlsUnsupported
+    }
+    assert rejected
+}
+
+test "adversarial cross-origin redirect strips Cookie, Authorization, and X-Goog-* headers" {
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "cOoKiE", value: "SAPISID=secret" },
+        HttpHeader { name: "Set-Cookie", value: "SID=secret" },
+        HttpHeader { name: "authorization", value: "SAPISIDHASH 1_abc" },
+        HttpHeader { name: "Proxy-Authorization", value: "Basic abc" },
+        HttpHeader { name: "Sapisid", value: "sapi_secret" },
+        HttpHeader { name: "x-goog-authuser", value: "0" },
+        HttpHeader { name: "X-Goog-PageId", value: "123" },
+        HttpHeader { name: "X-Goog-Signature", value: "sig" },
+        HttpHeader { name: "X-Youtube-Client-Auth", value: "tok" },
+        HttpHeader { name: "  X-Goog-AuthUser  ", value: "1" },
+        HttpHeader { name: "Accept", value: "application/json" },
+        HttpHeader { name: "Content-Type", value: "application/json" },
+    ]
+    assert is_credential_header("Cookie")
+    assert is_credential_header("Authorization")
+    assert is_credential_header("X-Goog-AuthUser")
+    assert is_credential_header("X-Goog-PageId")
+    assert is_credential_header("X-Goog-Signature")
+    assert !is_credential_header("Accept")
+
+    let stripped = strip_headers_for_cross_origin_redirect(
+        headers,
+        "https://music.youtube.com",
+        "https://www.youtube.com",
+    )
+    assert stripped.len() == 2
+    assert stripped[0].name == "Accept"
+    assert stripped[1].name == "Content-Type"
+
+    // Same-origin check is ASCII case-insensitive and preserves all headers.
+    let same = strip_headers_for_cross_origin_redirect(
+        headers,
+        "https://music.youtube.com",
+        "HTTPS://MUSIC.YOUTUBE.COM",
+    )
+    assert same.len() == headers.len()
+}
+
+test "adversarial redaction leaves zero leaks for SAPISIDHASH, Bearer, Cookie, and signed URL params" {
+    let raw = "Cookie: SID=COOKIE_SID_9f2c; SAPISID=COOKIE_SAPISID_8a1d; __Secure-3PAPISID=COOKIE_SECURE_7b3e; Authorization: SAPISIDHASH 1700000000_SAPISIDHASH_6c4f; Authorization: sApIsIdHaSh 1700000001_SAPISIDHASH_2e7a; Authorization: Bearer BEARERTOKEN_5d0a; Authorization: bearer BEARERTOKEN_3b8c; https://rr1.googlevideo.com/videoplayback?sig=URLSIG_4e1b&n=URLN_3f2c&pot=URLPOT_2a3d&expire=URLITAG_1b4e&lsig=URLLSIG_0c5f&signature=URLSIG2_9d6a&sparams=URLSPARAMS_8e7b&key=URLKEY_7f8c&api_key=URLAPIKEY_6a9d&X-Goog-Signature=URLXGOOGSIG_5b0e&itag=251"
+    let redacted = redact_secrets(raw)
+    let secrets: Vec<str> = [
+        "COOKIE_SID_9f2c",
+        "COOKIE_SAPISID_8a1d",
+        "COOKIE_SECURE_7b3e",
+        "SAPISIDHASH_6c4f",
+        "SAPISIDHASH_2e7a",
+        "BEARERTOKEN_5d0a",
+        "BEARERTOKEN_3b8c",
+        "URLSIG_4e1b",
+        "URLN_3f2c",
+        "URLPOT_2a3d",
+        "URLITAG_1b4e",
+        "URLLSIG_0c5f",
+        "URLSIG2_9d6a",
+        "URLSPARAMS_8e7b",
+        "URLKEY_7f8c",
+        "URLAPIKEY_6a9d",
+        "URLXGOOGSIG_5b0e",
+        "1700000000_SAPISIDHASH",
+        "1700000001_SAPISIDHASH",
+    ]
+    for i in 0..secrets.len() {
+        assert !redacted.contains(secrets[i])
+    }
+    assert redacted.contains("SID=[REDACTED]")
+    assert redacted.contains("SAPISID=[REDACTED]")
+    assert redacted.contains("__Secure-3PAPISID=[REDACTED]")
+    assert redacted.contains("SAPISIDHASH [REDACTED]")
+    assert redacted.contains("sApIsIdHaSh [REDACTED]")
+    assert redacted.contains("Bearer [REDACTED]")
+    assert redacted.contains("bearer [REDACTED]")
+    assert redacted.contains("sig=[REDACTED]")
+    assert redacted.contains("n=[REDACTED]")
+    assert redacted.contains("pot=[REDACTED]")
+    assert redacted.contains("expire=[REDACTED]")
+    assert redacted.contains("lsig=[REDACTED]")
+    assert redacted.contains("signature=[REDACTED]")
+    assert redacted.contains("sparams=[REDACTED]")
+    assert redacted.contains("key=[REDACTED]")
+    assert redacted.contains("api_key=[REDACTED]")
+    assert redacted.contains("X-Goog-Signature=[REDACTED]")
+    assert redacted.contains("itag=251")
+
+    // Structured header redaction removes whole credential values too.
+    assert redact_header("Cookie", "SID=secret; SAPISID=secret2") == "[REDACTED]"
+    assert redact_header("Authorization", format_sapisidhash("test_sapisid", "https://music.youtube.com", 1700000000)) == "[REDACTED]"
+    assert redact_header("Authorization", "Bearer eyJhbGciOiJIUzI1NiJ9") == "[REDACTED]"
+    let debug_header = redact_header("X-Debug", raw)
+    assert !debug_header.contains("SAPISIDHASH_6c4f")
+    assert !debug_header.contains("URLXGOOGSIG_5b0e")
+}
+
+layer Http.UnknownTlsVersionBackend: Http {
+    fn send(req: HttpRequest, policy: TlsPolicy) -> HttpResponse fails { preet_contract.NetErr } {
+        HttpResponse {
+            status: 200,
+            headers: [],
+            body: [],
+            final_url: req.url.clone(),
+            backend_used: policy.preferred_backend,
+            tls_version_major: 0,
+            tls_version_minor: 3,
+        }
+    }
+}
+
+test "adversarial omitted and unknown TLS versions fail closed" {
+    // Defaulted response omits TLS version entirely -> (0, 0).
+    let defaulted = HttpResponse {
+        status: 200,
+        headers: [],
+        body: [],
+        final_url: "https://music.youtube.com/",
+        backend_used: preet_contract.TlsBackend.PlatformTls,
+    }
+    assert defaulted.tls_version_major == 0
+    assert defaulted.tls_version_minor == 0
+
+    let zero_missing = try {
+        validate_tls_version(0, 0)?
+        false
+    } catch {
+        preet_contract.NetErr { kind, message, .. } => {
+            kind == preet_contract.NetErrKind.TlsUnsupported && message.contains("missing")
+        },
+    }
+    assert zero_missing
+
+    let zero_minor = try {
+        validate_tls_version(0, 3)?
+        false
+    } catch {
+        preet_contract.NetErr { kind, .. } => kind == preet_contract.NetErrKind.TlsUnsupported
+    }
+    assert zero_minor
+
+    let zero_one = try {
+        validate_tls_version(0, 1)?
+        false
+    } catch {
+        preet_contract.NetErr { kind, .. } => kind == preet_contract.NetErrKind.TlsUnsupported
+    }
+    assert zero_one
+
+    // Unknown/missing version on a cookie-bearing request still fails closed
+    // even after promotion to PlatformTls.
+    let cookie_req = HttpRequest {
+        method: .Get,
+        url: "https://music.youtube.com/",
+        headers: [HttpHeader { name: "Cookie", value: "SAPISID=abc" }],
+        body: [],
+        carries_credentials: false,
+    }
+    let unknown_rejected = try {
+        provide { Http.UnknownTlsVersionBackend, Http.TlsGate } {
+            let _ = Http.send(cookie_req, TlsPolicy.default_fail_closed())?
+            false
+        }
+    } catch {
+        preet_contract.NetErr { kind, .. } => kind == preet_contract.NetErrKind.TlsUnsupported
+    }
+    assert unknown_rejected
+
+    let omitted_cookie_rejected = try {
+        provide { Http.OmittedTlsVersionBackend, Http.TlsGate } {
+            let _ = Http.send(cookie_req, TlsPolicy.default_fail_closed())?
+            false
+        }
+    } catch {
+        preet_contract.NetErr { kind, .. } => kind == preet_contract.NetErrKind.TlsUnsupported
+    }
+    assert omitted_cookie_rejected
+}
+

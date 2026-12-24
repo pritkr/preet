@@ -1,0 +1,108 @@
+namespace preet_features;
+
+pub struct VoteEstimate {
+    pub video_id: str,
+    pub likes: u64,
+    pub dislikes: u64,
+    pub rating: f64,
+}
+
+pub fn parse_ryd_json(payload: str) -> VoteEstimate fails { preet_contract.ParseErr } {
+    let bytes = std.bytes.of_str(payload)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let video_id = read_str_field(cursor, "id")?
+    if video_id.is_empty() {
+        fail preet_contract.ParseErr {
+            field: "id",
+            message: "RYD video id must not be empty",
+        }
+    }
+    let likes = read_u64_field(cursor, "likes")?
+    let dislikes = read_u64_field(cursor, "dislikes")?
+    let rating = read_f64_field(cursor, "rating")?
+    if !std.f64.is_finite(rating) || rating < 0.0 || rating > 5.0 {
+        fail preet_contract.ParseErr {
+            field: "rating",
+            message: "RYD rating must be finite and within 0..=5",
+        }
+    }
+    VoteEstimate {
+        video_id: video_id,
+        likes: likes,
+        dislikes: dislikes,
+        rating: rating,
+    }
+}
+
+/// Dislike share of all votes as a percentage in `0.0..=100.0`.
+/// Zero votes yields `0.0`; counts up to `u64.MAX` stay finite (no overflow/NaN).
+pub fn dislike_ratio_percent(likes: u64, dislikes: u64) -> f64 {
+    let total = likes.to_f64() + dislikes.to_f64()
+    if total <= 0.0 {
+        return 0.0
+    }
+    (dislikes.to_f64() / total) * 100.0
+}
+
+/// Formats the dislike ratio as a percentage with at most one decimal place
+/// (for example `0%`, `50%`, `33.3%`, `100%`).
+pub fn format_dislike_ratio(likes: u64, dislikes: u64) -> str {
+    let raw_tenths = (dislike_ratio_percent(likes, dislikes) * 10.0 + 0.5).to_u64()
+    let tenths = if raw_tenths > 1000 { 1000 } else { raw_tenths }
+    let whole = tenths / 10
+    let frac = tenths % 10
+    if frac == 0 {
+        "${whole}%"
+    } else {
+        "${whole}.${frac}%"
+    }
+}
+
+/// Formats an unsigned vote count with `,` thousands separators.
+/// Exact for every `u64`, including `0` and `u64.MAX`.
+pub fn format_vote_count(count: u64) -> str {
+    let digits = std.text.show(count)
+    let n = digits.len()
+    let out: str = ""
+    for i in 0..n {
+        let remaining = n - i
+        if i > 0 && remaining % 3 == 0 {
+            out.push(",")
+        }
+        out.push(digits[i..i + 1].clone())
+    }
+    out
+}
+
+priv fn read_str_field(cursor: std.json.Cursor, name: str) -> str fails { preet_contract.ParseErr } {
+    try {
+        cursor.field(name)?.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail preet_contract.ParseErr {
+            field: name.clone(),
+            message: "expected string field",
+        },
+    }
+}
+
+priv fn read_u64_field(cursor: std.json.Cursor, name: str) -> u64 fails { preet_contract.ParseErr } {
+    try {
+        cursor.field(name)?.as_u64()?
+    } catch {
+        std.json.Bad { .. } => fail preet_contract.ParseErr {
+            field: name.clone(),
+            message: "expected u64 field",
+        },
+    }
+}
+
+priv fn read_f64_field(cursor: std.json.Cursor, name: str) -> f64 fails { preet_contract.ParseErr } {
+    try {
+        cursor.field(name)?.as_f64()?
+    } catch {
+        std.json.Bad { .. } => fail preet_contract.ParseErr {
+            field: name.clone(),
+            message: "expected f64 field",
+        },
+    }
+}

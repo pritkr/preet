@@ -1,0 +1,14 @@
+Package {
+    name: "preet_player"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "preet_contract", source: .Path { path: "../../contract" } }
+        Dep { name: "preet_queue", source: .Path { path: "../../core/queue" } }
+        Dep { name: "preet_lyrics", source: .Path { path: "../../core/lyrics" } }
+        Dep { name: "preet_features", source: .Path { path: "../../core/features" } }
+        Dep { name: "preet_innertube", source: .Path { path: "../../innertube" } }
+        Dep { name: "preet_potoken", source: .Path { path: "../../potoken" } }
+        Dep { name: "preet_transport", source: .Path { path: "../../transport" } }
+    ]
+    caps: []
+}

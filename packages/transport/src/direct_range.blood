@@ -1,0 +1,99 @@
+namespace preet_transport;
+
+@derive(Copy, Eq)
+pub struct ContentRange {
+    pub start: u64,
+    pub end_inclusive: u64,
+    pub total: Option<u64>,
+}
+
+/// Plans a bounded, overflow-safe byte range request within `[0, total_len)`.
+pub fn plan_range_request(offset: u64, total_len: u64, max_chunk: u64) -> ByteRange fails { TransportErr } {
+    if total_len == 0 {
+        fail transport_err(.RangeRejected, 0, "empty stream total length")
+    }
+    if offset >= total_len {
+        fail transport_err(.RangeRejected, 0, "range offset past end of stream")
+    }
+    if max_chunk == 0 {
+        fail transport_err(.RangeRejected, 0, "max chunk size must be positive")
+    }
+    let effective_max: u64 = if max_chunk > MAX_CHUNK_BYTES {
+        MAX_CHUNK_BYTES
+    } else {
+        max_chunk
+    }
+    let remaining: u64 = total_len - offset
+    let chunk_len: u64 = if remaining < effective_max {
+        remaining
+    } else {
+        effective_max
+    }
+    ByteRange {
+        start: offset,
+        end_inclusive: offset + (chunk_len - 1),
+    }
+}
+
+/// Formats an HTTP `Range` header value: `bytes=START-END`.
+pub fn format_range_header(range: ByteRange) -> str {
+    "bytes=${range.start}-${range.end_inclusive}"
+}
+
+priv fn parse_decimal_u64(raw: str) -> u64 fails { TransportErr } {
+    if raw.is_empty() {
+        fail transport_err(.RangeRejected, 0, "empty integer in content-range")
+    }
+    let acc: u64 = 0
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b < 48 || b > 57 {
+            fail transport_err(.RangeRejected, 0, "invalid digit in content-range")
+        }
+        let digit: u64 = (b - 48).to_u64()
+        if acc > (std.u64.MAX - digit) / 10 {
+            fail transport_err(.RangeRejected, 0, "integer overflow in content-range")
+        }
+        acc = acc * 10 + digit
+    }
+    acc
+}
+
+/// Tolerantly parses an HTTP `Content-Range` header (`bytes START-END/TOTAL` or `bytes START-END/*`).
+/// Never traps and never echoes raw header text into error messages.
+pub fn parse_content_range(header: str) -> ContentRange fails { TransportErr } {
+    let trimmed: str = header.trim()
+    if !trimmed.starts_with("bytes ") {
+        fail transport_err(.RangeRejected, 0, "content-range must start with bytes unit")
+    }
+    let rest: str = trimmed[6..trimmed.len()].trim()
+    let slash_idx: u64 = rest.find("/") catch {
+        NotFound { .. } => fail transport_err(.RangeRejected, 0, "missing slash in content-range"),
+    }
+    let span: str = rest[0..slash_idx].trim()
+    let total_part: str = rest[(slash_idx + 1)..rest.len()].trim()
+    let dash_idx: u64 = span.find("-") catch {
+        NotFound { .. } => fail transport_err(.RangeRejected, 0, "missing dash in content-range"),
+    }
+    let start_str: str = span[0..dash_idx].trim()
+    let end_str: str = span[(dash_idx + 1)..span.len()].trim()
+    let start: u64 = parse_decimal_u64(start_str)?
+    let end_inclusive: u64 = parse_decimal_u64(end_str)?
+    if end_inclusive < start {
+        fail transport_err(.RangeRejected, 0, "content-range end precedes start")
+    }
+    let total: Option<u64> = if total_part == "*" {
+        .None
+    } else {
+        let parsed_total: u64 = parse_decimal_u64(total_part)?
+        if parsed_total == 0 || end_inclusive >= parsed_total {
+            fail transport_err(.RangeRejected, 0, "content-range exceeds total length")
+        }
+        .Some(parsed_total)
+    }
+    ContentRange {
+        start: start,
+        end_inclusive: end_inclusive,
+        total: total,
+    }
+}

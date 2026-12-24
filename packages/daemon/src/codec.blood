@@ -1,0 +1,271 @@
+namespace preet_daemon;
+
+// Hand-rolled length-delimited Protobuf v3 framing + wire helpers.
+// Wire framing: u32 little-endian payload length, then protobuf payload bytes.
+// No typing on the wire layer beyond field tags; callers validate their own fields.
+// Untrusted bytes must never trap: every read returns preet_contract.IpcErr.
+
+pub const MAX_CONTROL_FRAME_BYTES: u64 = 1_048_576
+pub const FRAME_HEADER_BYTES: u64 = 4
+pub const MAX_FIELD_NUMBER: u64 = 4_294_967_295
+
+@derive(Copy, Eq)
+pub enum WireType {
+    Varint,
+    Fixed64,
+    LengthDelimited,
+    Fixed32,
+}
+
+@derive(Copy, Eq)
+pub struct FieldTag {
+    pub field_number: u32,
+    pub wire_type: WireType,
+}
+
+pub struct DecodedFrame {
+    pub payload: Vec<u8>,
+    pub consumed: u64,
+}
+
+// ---------- encoding (trusted outbound values) ----------
+
+pub fn push_varint(mut w: std.bytes.Writer, value: u64) {
+    loop (x: u64 = value) {
+        if x < 128 {
+            w.push_u8(x.to_u8())
+            break
+        } else {
+            w.push_u8((((x & 127) | 128)).to_u8())
+            continue(x >> 7)
+        }
+    }
+}
+
+pub fn push_tag(mut w: std.bytes.Writer, field_number: u32, wire_type: WireType) {
+    let code: u64 = match wire_type {
+        WireType.Varint => 0,
+        WireType.Fixed64 => 1,
+        WireType.LengthDelimited => 2,
+        WireType.Fixed32 => 5,
+    }
+    push_varint(mut w, (field_number.to_u64() << 3) | code)
+}
+
+pub fn push_u64_field(mut w: std.bytes.Writer, field_number: u32, value: u64) {
+    push_tag(mut w, field_number, WireType.Varint)
+    push_varint(mut w, value)
+}
+
+pub fn push_bool_field(mut w: std.bytes.Writer, field_number: u32, value: bool) {
+    push_tag(mut w, field_number, WireType.Varint)
+    push_varint(mut w, if value { 1 } else { 0 })
+}
+
+pub fn push_bytes_field(mut w: std.bytes.Writer, field_number: u32, bytes: [u8]) {
+    push_tag(mut w, field_number, WireType.LengthDelimited)
+    push_varint(mut w, bytes.len())
+    w.push_bytes(bytes)
+}
+
+pub fn push_str_field(mut w: std.bytes.Writer, field_number: u32, value: str) {
+    push_bytes_field(mut w, field_number, value)
+}
+
+pub fn push_fixed32_field(mut w: std.bytes.Writer, field_number: u32, bits: u32) {
+    push_tag(mut w, field_number, WireType.Fixed32)
+    w.push_u32_le(bits)
+}
+
+pub fn push_fixed64_field(mut w: std.bytes.Writer, field_number: u32, bits: u64) {
+    push_tag(mut w, field_number, WireType.Fixed64)
+    w.push_u64_le(bits)
+}
+
+// ---------- decoding (untrusted inbound bytes, zero traps) ----------
+
+@derive(Copy)
+pub struct WireReader {
+    priv inner: std.bytes.Reader,
+}
+
+pub fn WireReader.new(data: [u8]) -> WireReader {
+    WireReader { inner: std.bytes.Reader.new(data) }
+}
+
+pub fn WireReader.remaining(r: WireReader) -> u64 {
+    r.inner.remaining()
+}
+
+pub fn WireReader.is_empty(r: WireReader) -> bool {
+    r.inner.is_empty()
+}
+
+pub fn read_varint(mut r: WireReader) -> u64 fails { preet_contract.IpcErr } {
+    loop (shift: u64 = 0, acc: u64 = 0) {
+        if shift > 63 {
+            fail preet_contract.IpcErr {
+                kind: preet_contract.IpcErrKind.MalformedFrame,
+                message: "malformed frame: varint overflow",
+            }
+        }
+        let byte = match r.inner.u8() {
+            .Some(v) => v,
+            .None => fail preet_contract.IpcErr {
+                kind: preet_contract.IpcErrKind.MalformedFrame,
+                message: "malformed frame: truncated varint",
+            },
+        }
+        if shift == 63 && byte > 1 {
+            fail preet_contract.IpcErr {
+                kind: preet_contract.IpcErrKind.MalformedFrame,
+                message: "malformed frame: varint overflow",
+            }
+        }
+        let next = acc | ((byte & 127).to_u64() << shift)
+        if (byte & 128) == 0 {
+            break next
+        } else {
+            continue(shift + 7, next)
+        }
+    }
+}
+
+pub fn read_tag(mut r: WireReader) -> FieldTag fails { preet_contract.IpcErr } {
+    let key = read_varint(mut r)?
+    let wire_code = (key & 7).to_u32()
+    let field = key >> 3
+    if field == 0 || field > MAX_FIELD_NUMBER {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.MalformedFrame,
+            message: "malformed frame: invalid field number",
+        }
+    }
+    let wire_type = match wire_code {
+        0 => WireType.Varint,
+        1 => WireType.Fixed64,
+        2 => WireType.LengthDelimited,
+        5 => WireType.Fixed32,
+        _ => fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.MalformedFrame,
+            message: "malformed frame: unsupported wire type",
+        },
+    }
+    FieldTag { field_number: field.to_u32(), wire_type }
+}
+
+pub fn read_u64(mut r: WireReader) -> u64 fails { preet_contract.IpcErr } {
+    read_varint(mut r)?
+}
+
+pub fn read_bool(mut r: WireReader) -> bool fails { preet_contract.IpcErr } {
+    read_varint(mut r)? != 0
+}
+
+pub fn read_bytes(mut r: WireReader) -> [u8] fails { preet_contract.IpcErr } {
+    let len = read_varint(mut r)?
+    match r.inner.take(len) {
+        .Some(bytes) => bytes,
+        .None => fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.MalformedFrame,
+            message: "malformed frame: length-delimited field truncated",
+        },
+    }
+}
+
+pub fn read_fixed32(mut r: WireReader) -> u32 fails { preet_contract.IpcErr } {
+    match r.inner.u32_le() {
+        .Some(v) => v,
+        .None => fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.MalformedFrame,
+            message: "malformed frame: truncated fixed32",
+        },
+    }
+}
+
+pub fn read_fixed64(mut r: WireReader) -> u64 fails { preet_contract.IpcErr } {
+    match r.inner.u64_le() {
+        .Some(v) => v,
+        .None => fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.MalformedFrame,
+            message: "malformed frame: truncated fixed64",
+        },
+    }
+}
+
+priv fn skip_exact(mut r: WireReader, count: u64) -> () fails { preet_contract.IpcErr } {
+    if r.inner.skip(count).is_none() {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.MalformedFrame,
+            message: "malformed frame: field truncated",
+        }
+    }
+}
+
+pub fn skip_field(mut r: WireReader, wire_type: WireType) -> () fails { preet_contract.IpcErr } {
+    match wire_type {
+        WireType.Varint => {
+            let _ = read_varint(mut r)?
+        },
+        WireType.Fixed64 => skip_exact(mut r, 8)?,
+        WireType.LengthDelimited => {
+            let len = read_varint(mut r)?
+            skip_exact(mut r, len)?
+        },
+        WireType.Fixed32 => skip_exact(mut r, 4)?,
+    }
+}
+
+pub fn skip_unknown_field(mut r: WireReader) -> () fails { preet_contract.IpcErr } {
+    let tag = read_tag(mut r)?
+    skip_field(mut r, tag.wire_type)?
+}
+
+// ---------- framing ----------
+
+pub fn frame(payload: [u8]) -> Vec<u8> fails { preet_contract.IpcErr } {
+    if payload.len() > MAX_CONTROL_FRAME_BYTES {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.FrameTooLarge,
+            message: "control frame exceeds 1048576 bytes",
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(payload.len() + FRAME_HEADER_BYTES)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    out
+}
+
+// Decodes the first complete frame in input; trailing bytes are left for the next call.
+pub fn unframe(input: [u8]) -> DecodedFrame fails { preet_contract.IpcErr } {
+    if input.len() < FRAME_HEADER_BYTES {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.MalformedFrame,
+            message: "malformed frame: truncated length prefix",
+        }
+    }
+    let header = std.bytes.Reader.new(input)
+    let declared = match header.u32_le() {
+        .Some(v) => v.to_u64(),
+        .None => fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.MalformedFrame,
+            message: "malformed frame: truncated length prefix",
+        },
+    }
+    if declared > MAX_CONTROL_FRAME_BYTES {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.FrameTooLarge,
+            message: "control frame exceeds 1048576 bytes",
+        }
+    }
+    let total = FRAME_HEADER_BYTES + declared
+    if input.len() < total {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.MalformedFrame,
+            message: "malformed frame: truncated payload",
+        }
+    }
+    let payload: Vec<u8> = Vec.with_capacity(declared)
+    payload.push_bytes(input[FRAME_HEADER_BYTES..total])
+    DecodedFrame { payload, consumed: total }
+}

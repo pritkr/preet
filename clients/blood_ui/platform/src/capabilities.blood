@@ -1,0 +1,125 @@
+namespace preet_blood_ui_platform;
+
+// Fallback tint alpha band when no native/sampled frost is available
+// (Blood UI Linux/Windows): chrome panels become near-opaque.
+pub const GLASS_TINT_FROSTLESS_MIN: f32 = 0.90
+pub const GLASS_TINT_FROSTLESS_MAX: f32 = 0.98
+
+/// Conservative Blood UI (pkg/ui) capability baseline.
+/// Defaults describe the lowest common desktop target: prepared field textures
+/// are available, but there is no custom vertex stage (v.canvas caps at 128
+/// tris), no guaranteed backdrop sampling / native frost, and v.text is a
+/// single-style leaf (no per-word attribute runs). reduced_motion /
+/// reduced_transparency are active preference flags and start false. A live
+/// host probe may override these flags per platform.
+pub fn probe_default_capabilities() -> preet_contract.VisualCapabilities {
+    preet_contract.VisualCapabilities {
+        textured_background: true,
+        custom_vertex_stage: false,
+        backdrop_sampling: false,
+        native_frost: false,
+        word_text_attributes: false,
+        bidirectional_shaping: true,
+        accessible_text: true,
+        secondary_pointer_button: true,
+        ime_composition: true,
+        horizontal_scroll: true,
+        reduced_motion: false,
+        reduced_transparency: false,
+    }
+}
+
+/// Locked Tier A -> E rendering ladder.
+/// - Solid always resolves to Tier E.
+/// - AccentGradient always resolves to Tier D (AmbientSeeds analytical gradient).
+/// - Cover modes resolve to Tier C when textures are available, else Tier D.
+/// - Kawarp: Tier A (custom vertex stage + texture), else Tier B (prepared
+///   dynamic field texture, 96x54 landscape / 54x96 portrait) unless reduced
+///   motion forces the static Tier C, else Tier D when textures are missing.
+pub fn select_render_tier(
+    caps: preet_contract.VisualCapabilities,
+    mode: preet_contract.BgMode,
+) -> preet_contract.RenderTier {
+    match mode {
+        .Solid => .TierESolidFoundation,
+        .AccentGradient => .TierDAnalyticalGradient,
+        .CoverStatic | .CoverFullbleed => if caps.textured_background {
+            .TierCStaticArtwork
+        } else {
+            .TierDAnalyticalGradient
+        },
+        .Kawarp => if !caps.textured_background {
+            .TierDAnalyticalGradient
+        } else if caps.custom_vertex_stage {
+            .TierAKawarpMesh
+        } else if caps.reduced_motion {
+            .TierCStaticArtwork
+        } else {
+            .TierBFieldTexture
+        },
+    }
+}
+
+/// Keep the configured tint alpha when frost is available; otherwise raise it
+/// into the 0.90-0.98 opaque-friendly band (never lowering a value already
+/// inside the band, and clamping above 0.98).
+pub fn glass_tint_alpha(has_frost: bool, base_alpha: f32) -> f32 {
+    if has_frost {
+        std.f32.clamp(base_alpha, 0.0, 1.0)
+    } else {
+        std.f32.clamp(base_alpha, GLASS_TINT_FROSTLESS_MIN, GLASS_TINT_FROSTLESS_MAX)
+    }
+}
+
+test "default Blood UI probe targets Tier B field texture" {
+    let caps = probe_default_capabilities()
+    assert caps.textured_background
+    assert !caps.custom_vertex_stage
+    assert !caps.native_frost
+    assert !caps.word_text_attributes
+    assert select_render_tier(caps, preet_contract.BgMode.Kawarp) == preet_contract.RenderTier.TierBFieldTexture
+}
+
+test "Kawarp tier ladder A through D" {
+    let base = probe_default_capabilities()
+    let tier_a = preet_contract.VisualCapabilities { custom_vertex_stage: true, ..base }
+    assert select_render_tier(tier_a, preet_contract.BgMode.Kawarp) == preet_contract.RenderTier.TierAKawarpMesh
+
+    let reduced = preet_contract.VisualCapabilities { reduced_motion: true, ..base }
+    assert select_render_tier(reduced, preet_contract.BgMode.Kawarp) == preet_contract.RenderTier.TierCStaticArtwork
+
+    let untitled = preet_contract.VisualCapabilities { textured_background: false, ..base }
+    assert select_render_tier(untitled, preet_contract.BgMode.Kawarp) == preet_contract.RenderTier.TierDAnalyticalGradient
+
+    let no_stage_no_texture = preet_contract.VisualCapabilities { textured_background: false, custom_vertex_stage: true, ..base }
+    assert select_render_tier(no_stage_no_texture, preet_contract.BgMode.Kawarp) == preet_contract.RenderTier.TierDAnalyticalGradient
+}
+
+test "cover and accent modes map to static/gradient tiers" {
+    let textured = probe_default_capabilities()
+    let plain = preet_contract.VisualCapabilities { textured_background: false, ..textured }
+
+    assert select_render_tier(textured, preet_contract.BgMode.CoverStatic) == preet_contract.RenderTier.TierCStaticArtwork
+    assert select_render_tier(textured, preet_contract.BgMode.CoverFullbleed) == preet_contract.RenderTier.TierCStaticArtwork
+    assert select_render_tier(plain, preet_contract.BgMode.CoverStatic) == preet_contract.RenderTier.TierDAnalyticalGradient
+    assert select_render_tier(plain, preet_contract.BgMode.CoverFullbleed) == preet_contract.RenderTier.TierDAnalyticalGradient
+    assert select_render_tier(textured, preet_contract.BgMode.AccentGradient) == preet_contract.RenderTier.TierDAnalyticalGradient
+    assert select_render_tier(plain, preet_contract.BgMode.AccentGradient) == preet_contract.RenderTier.TierDAnalyticalGradient
+    assert select_render_tier(textured, preet_contract.BgMode.Solid) == preet_contract.RenderTier.TierESolidFoundation
+    assert select_render_tier(plain, preet_contract.BgMode.Solid) == preet_contract.RenderTier.TierESolidFoundation
+}
+
+test "glass tint keeps configured alpha with frost" {
+    assert glass_tint_alpha(true, 0.64) == 0.64
+    assert glass_tint_alpha(true, 0.72) == 0.72
+    assert glass_tint_alpha(true, 0.92) == 0.92
+}
+
+test "glass tint raises into 0.90-0.98 without frost" {
+    assert glass_tint_alpha(false, 0.0) == GLASS_TINT_FROSTLESS_MIN
+    assert glass_tint_alpha(false, 0.64) == GLASS_TINT_FROSTLESS_MIN
+    assert glass_tint_alpha(false, 0.88) == GLASS_TINT_FROSTLESS_MIN
+    assert glass_tint_alpha(false, 0.92) == 0.92
+    assert glass_tint_alpha(false, 0.96) == 0.96
+    assert glass_tint_alpha(false, 0.99) == GLASS_TINT_FROSTLESS_MAX
+}

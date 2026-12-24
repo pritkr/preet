@@ -1,0 +1,17 @@
+Package {
+    name: "preet_audio_rt"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "preet_contract", source: .Path { path: "../contract" } }
+    ]
+    caps: []
+    ffi: Ffi {
+        symbols: ["preet_limiter_*", "preet_audio_*"]
+        common: Link {
+            c_sources: ["boost_limiter.c", "miniaudio_out.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c11"]
+            libs: ["m"]
+        }
+    }
+}

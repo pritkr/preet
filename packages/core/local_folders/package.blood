@@ -1,0 +1,8 @@
+Package {
+    name: "preet_local_folders"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "preet_contract", source: .Path { path: "../../contract" } }
+    ]
+    caps: []
+}

@@ -1,0 +1,78 @@
+namespace preet_audio_rt;
+
+pub const CEILING_LINEAR: f32 = preet_contract.LIMITER_CEILING_LINEAR
+pub const UNITY_BOOST: f32 = preet_contract.UNITY_VOLUME
+
+/// Lock-free mailbox publishing control-plane volume/mute updates into the RT audio thread.
+pub extern service AudioMailbox {
+    fn init(media_generation: u64, output_buffer_frames: u32) = "preet_audio_mailbox_init";
+    fn set_boost(boost: f32) = "preet_audio_mailbox_set_boost";
+    fn set_muted_clamp(muted: bool) = "preet_audio_mailbox_set_muted_clamp";
+    fn underruns() -> u64 = "preet_audio_mailbox_underruns";
+    fn apply_device_switch(
+        requested_boost: f32,
+        device_supports_boost: bool,
+        opted_in: bool,
+        device_max_boost: f32,
+    ) -> f32 = "preet_audio_mailbox_apply_device_switch";
+}
+
+/// Initializes the RT audio mailbox for a new media generation and output buffer size.
+pub fn init_mailbox(media_generation: u64, output_buffer_frames: u32) needs { AudioMailbox } {
+    AudioMailbox.init(media_generation, output_buffer_frames)
+}
+
+/// Engages or releases the RT mailbox muted-clamp flag.
+pub fn set_muted_clamp(muted: bool) needs { AudioMailbox } {
+    AudioMailbox.set_muted_clamp(muted)
+}
+
+/// Returns the cumulative SPSC ring underrun count observed by the RT callback.
+pub fn mailbox_underruns() -> u64 needs { AudioMailbox } {
+    AudioMailbox.underruns()
+}
+
+/// Device boost capability and user opt-in policy for clamp-before-unmute switching.
+@derive(Copy, Eq)
+pub struct DeviceBoostPolicy {
+    pub device_supports_boost: bool,
+    pub opted_in: bool,
+    pub device_max_boost: f32,
+}
+
+/// Applies the clamp-before-unmute guard for output device switches.
+/// Engages muted_clamp first and returns the bounded, finite boost published to the mailbox.
+/// Caller must unmute explicitly after the output device settles.
+pub fn apply_device_switch(requested_boost: f32, policy: DeviceBoostPolicy) -> f32 needs { AudioMailbox } {
+    AudioMailbox.apply_device_switch(
+        requested_boost,
+        policy.device_supports_boost,
+        policy.opted_in,
+        policy.device_max_boost,
+    )
+}
+
+/// Abstract audio boost sink so callers and tests can swap live FFI with a fake layer.
+pub service BoostSink {
+    fn set_boost(boost: f32);
+    fn set_muted_clamp(muted: bool);
+}
+
+pub layer BoostSink.Live: BoostSink needs { AudioMailbox } {
+    fn set_boost(boost: f32) {
+        AudioMailbox.set_boost(boost)
+    }
+
+    fn set_muted_clamp(muted: bool) {
+        AudioMailbox.set_muted_clamp(muted)
+    }
+}
+
+/// Computes the DSP pre-gain split from preet_contract.split_volume and publishes
+/// the clamped boost value through the BoostSink effect. Returns the backend player gain.
+pub fn apply_requested_volume(requested: f32, backend_max: f32) -> f32 needs { BoostSink } {
+    let split = preet_contract.split_volume(requested, backend_max)
+    let dsp = std.f32.clamp(split.dsp_pre_gain, 0.0, preet_contract.MAX_VOLUME)
+    BoostSink.set_boost(dsp)
+    split.player_gain
+}

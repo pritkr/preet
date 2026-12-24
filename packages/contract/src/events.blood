@@ -1,0 +1,38 @@
+namespace preet_contract;
+
+@derive(Copy)
+pub struct DomainRevisions {
+    pub queue_rev: u64,
+    pub account_generation: u64,
+    pub artwork_rev: u64,
+    pub lyrics_rev: u64,
+    pub resource_revision: u64,
+}
+
+pub struct ReadyResponse {
+    pub protocol_version: u32,
+    pub epoch: u64,
+    pub seq: u64,
+    pub audio_caps: AudioCaps,
+    pub revisions: DomainRevisions,
+    pub player: PlayerState,
+    pub queue: QueueSnapshot,
+}
+
+pub enum Event {
+    PlayerChanged { state: PlayerState },
+    PlaybackAnchorUpdated { anchor: PlaybackAnchor },
+    QueueChanged { snapshot: QueueSnapshot },
+    AudioLevelsChanged { levels: AudioLevels },
+    ArtworkChanged { artwork_rev: u64, palette: AmbientPalette },
+    LyricsChanged { document_revision: u64 },
+    VideoLeaseGranted { lease_id: u64, video_id: str },
+    VideoLeaseRevoked { lease_id: u64 },
+    CommandFailed { request_id: u64, code: IpcErrKind, message: str },
+}
+
+pub struct EventEnvelope {
+    pub epoch: u64,
+    pub seq: u64,
+    pub event: Event,
+}

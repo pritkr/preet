@@ -1,0 +1,129 @@
+namespace preet_contract;
+
+@derive(Copy, Eq)
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+// [foundation, ambient_primary, ambient_secondary, active_ink]
+// Invariant: ramp.active_ink == ink.active
+@derive(Copy, Eq)
+pub struct SchemeRamp {
+    pub foundation: Rgb,
+    pub ambient_primary: Rgb,
+    pub ambient_secondary: Rgb,
+    pub active_ink: Rgb,
+}
+
+// Solid 100%-opacity colors; NO opacity-faded or blurred lyrics.
+@derive(Copy, Eq)
+pub struct InkRamp {
+    pub active: Rgb,
+    pub near: Rgb,
+    pub middle: Rgb,
+    pub distant: Rgb,
+}
+
+@derive(Copy, Eq)
+pub struct AmbientSeeds {
+    pub top_left: Rgb,
+    pub top_right: Rgb,
+    pub bottom_left: Rgb,
+    pub bottom_right: Rgb,
+}
+
+@derive(Copy)
+pub struct SchemePalette {
+    pub ramp: SchemeRamp,
+    pub ink: InkRamp,
+    pub accent_vivid: Rgb,
+    pub on_accent: Rgb,
+    pub focus: Rgb,
+    pub surface: Rgb,
+    pub elevated: Rgb,
+    pub kawarp_seeds: AmbientSeeds,
+    pub dim_factor: f32,
+    pub reading_luma_bound: f32,
+}
+
+@derive(Copy, Eq)
+pub enum PaletteSource {
+    Artwork,
+    NeutralArtwork,
+    Editorial,
+}
+
+pub struct AmbientPalette {
+    pub algorithm_version: u32,
+    pub artwork_revision: u64,
+    pub source: PaletteSource,
+    pub primary_hue_deg: f32,
+    pub secondary_hue_deg: f32,
+    pub source_chroma: f32,
+    pub dark: SchemePalette,
+    pub light: SchemePalette,
+}
+
+// Whole-word karaoke cursor ONLY (no lit_chars — Devanagari/Indic shaping safe).
+@derive(Copy)
+pub struct LyricCursor {
+    pub document_revision: u64,
+    pub media_generation: u64,
+    pub discontinuity_id: u64,
+    pub anchor_line: u32,
+    pub active_line: u32,
+    pub active_word: u32,
+    pub lit_words: u32,
+    pub line_progress: f32,
+    pub position_ms: u64,
+}
+
+@derive(Copy)
+pub struct AudioLevels {
+    pub media_generation: u64,
+    pub sample_sequence: u64,
+    pub rms_l: f32,
+    pub rms_r: f32,
+    pub peak_l: f32,
+    pub peak_r: f32,
+    pub limiter_gr_db: f32,
+    pub visual_level: f32,
+    pub limiter_available: bool,
+    pub valid: bool,
+}
+
+@derive(Copy)
+pub struct VisualCapabilities {
+    pub textured_background: bool,
+    pub custom_vertex_stage: bool,
+    pub backdrop_sampling: bool,
+    pub native_frost: bool,
+    pub word_text_attributes: bool,
+    pub bidirectional_shaping: bool,
+    pub accessible_text: bool,
+    pub secondary_pointer_button: bool,
+    pub ime_composition: bool,
+    pub horizontal_scroll: bool,
+    pub reduced_motion: bool,
+    pub reduced_transparency: bool,
+}
+
+@derive(Copy, Eq)
+pub enum RenderTier {
+    TierAKawarpMesh,
+    TierBFieldTexture,
+    TierCStaticArtwork,
+    TierDAnalyticalGradient,
+    TierESolidFoundation,
+}
+
+@derive(Copy, Eq)
+pub enum BgMode {
+    Kawarp,
+    CoverStatic,
+    AccentGradient,
+    CoverFullbleed,
+    Solid,
+}

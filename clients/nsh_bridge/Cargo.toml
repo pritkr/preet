@@ -1,0 +1,6 @@
+[package]
+name = "preet-nsh-bridge"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Thin NSH desktop and Android client bridge for Preet (preetd / preet-core)"

@@ -1,0 +1,124 @@
+namespace preet_daemon;
+
+// Transport & single-instance policy spec (platform syscalls are wired by the host layer).
+// Unix domain socket: 0600 permissions + same-uid peer via SO_PEERCRED (Linux) / getpeereid (macOS, BSD).
+// Windows named pipe: user-SID-only DACL + PIPE_REJECT_REMOTE_CLIENTS + first-instance lock.
+
+pub const SOCKET_FILE_NAME: str = "preetd.sock"
+pub const LOCK_FILE_NAME: str = "preetd.lock"
+pub const UNIX_SOCKET_MODE: u32 = 0x180 // 0600: owner read/write only
+pub const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008
+pub const UNIX_PEER_CRED_MECHANISM: str = "SO_PEERCRED (Linux) / getpeereid (macOS, BSD)"
+pub const WINDOWS_PIPE_PREFIX: str = "\\\\.\\pipe\\"
+
+@derive(Copy, Eq)
+pub enum TransportKind {
+    UnixDomainSocket,
+    WindowsNamedPipe,
+}
+
+pub struct TransportConfig {
+    pub kind: TransportKind,
+    pub endpoint: str,
+    pub lock_path: str,
+    pub socket_mode: u32,
+    pub require_same_uid_peer: bool,
+    pub reject_remote_clients: bool,
+}
+
+pub fn socket_path(base_dir: str) -> str {
+    std.path.join(base_dir, SOCKET_FILE_NAME)
+}
+
+pub fn lock_path(base_dir: str) -> str {
+    std.path.join(base_dir, LOCK_FILE_NAME)
+}
+
+pub fn single_instance_lock_path(base_dir: str) -> str {
+    lock_path(base_dir)
+}
+
+pub fn unix_transport_config(base_dir: str) -> TransportConfig {
+    let endpoint = socket_path(base_dir)
+    let lock = lock_path(base_dir)
+    TransportConfig {
+        kind: TransportKind.UnixDomainSocket,
+        endpoint,
+        lock_path: lock,
+        socket_mode: UNIX_SOCKET_MODE,
+        require_same_uid_peer: true,
+        reject_remote_clients: false,
+    }
+}
+
+pub fn windows_pipe_name(pipe_name: str) -> str {
+    if pipe_name.starts_with(WINDOWS_PIPE_PREFIX) {
+        pipe_name.clone()
+    } else {
+        "${WINDOWS_PIPE_PREFIX}${pipe_name}"
+    }
+}
+
+pub fn windows_transport_config(pipe_name: str, lock_file: str) -> TransportConfig {
+    TransportConfig {
+        kind: TransportKind.WindowsNamedPipe,
+        endpoint: windows_pipe_name(pipe_name),
+        lock_path: lock_file.clone(),
+        socket_mode: 0,
+        require_same_uid_peer: true,
+        reject_remote_clients: true,
+    }
+}
+
+pub fn windows_pipe_dacl_sddl(user_sid: str) -> str {
+    "D:P(A;;GA;;;${user_sid})"
+}
+
+pub fn validate_unix_socket_mode(mode: u32) -> () fails { preet_contract.IpcErr } {
+    if (mode & 0x1ff) != UNIX_SOCKET_MODE {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.UnauthorizedPeer,
+            message: "unix socket mode must be 0600",
+        }
+    }
+}
+
+pub fn verify_unix_peer(peer_uid: u32, daemon_uid: u32) -> () fails { preet_contract.IpcErr } {
+    if peer_uid != daemon_uid {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.UnauthorizedPeer,
+            message: "peer uid does not match daemon uid",
+        }
+    }
+}
+
+pub fn verify_windows_pipe_flags(flags: u32) -> () fails { preet_contract.IpcErr } {
+    if (flags & PIPE_REJECT_REMOTE_CLIENTS) == 0 {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.UnauthorizedPeer,
+            message: "named pipe must set PIPE_REJECT_REMOTE_CLIENTS",
+        }
+    }
+}
+
+pub fn validate_transport_config(config: TransportConfig) -> () fails { preet_contract.IpcErr } {
+    match config.kind {
+        TransportKind.UnixDomainSocket => {
+            validate_unix_socket_mode(config.socket_mode)?
+            if !config.require_same_uid_peer {
+                fail preet_contract.IpcErr {
+                    kind: preet_contract.IpcErrKind.UnauthorizedPeer,
+                    message: "unix transport requires same-uid peer credentials",
+                }
+            }
+        },
+        TransportKind.WindowsNamedPipe => {
+            if !config.reject_remote_clients || !config.require_same_uid_peer {
+                fail preet_contract.IpcErr {
+                    kind: preet_contract.IpcErrKind.UnauthorizedPeer,
+                    message: "named pipe requires user-SID DACL and remote client rejection",
+                }
+            }
+        },
+    }
+}

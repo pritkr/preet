@@ -1,0 +1,280 @@
+namespace preet_app;
+
+test "run_cli_args dispatches help and version cleanly" {
+    provide { DaemonClient.Loopback } {
+        let help_out = run_cli_args([])
+        assert help_out.exit_code == EXIT_OK
+        assert help_out.stderr.is_empty()
+        assert help_out.stdout.contains("volume <0..200>")
+
+        let help_flag = run_cli_args(["--help"])
+        assert help_flag.exit_code == EXIT_OK
+        assert help_flag.stdout.contains("play")
+
+        let ver_out = run_cli_args(["version"])
+        assert ver_out.exit_code == EXIT_OK
+        assert ver_out.stdout == "preet 0.1.0"
+    }
+}
+
+test "run_cli_args dispatches status and seek" {
+    provide { DaemonClient.Loopback } {
+        let status_out = run_cli_args(["status"])
+        assert status_out.exit_code == EXIT_OK
+        assert status_out.stderr.is_empty()
+        assert status_out.stdout.contains("status: stopped")
+        assert status_out.stdout.contains("loopback")
+
+        let seek_out = run_cli_args(["seek", "42000"])
+        assert seek_out.exit_code == EXIT_OK
+        assert seek_out.stdout == "ok: seek 42000ms"
+
+        let bad_seek = run_cli_args(["seek", "-1"])
+        assert bad_seek.exit_code == EXIT_USAGE
+        assert bad_seek.stdout.is_empty()
+        assert bad_seek.stderr.contains("seek")
+    }
+}
+
+test "run_cli_args validates volume 0..=200 and rejects out of range" {
+    provide { DaemonClient.Loopback } {
+        let low = run_cli_args(["volume", "0"])
+        assert low.exit_code == EXIT_OK
+        assert low.stdout == "ok: volume 0%"
+
+        let mid = run_cli_args(["vol", "100"])
+        assert mid.exit_code == EXIT_OK
+        assert mid.stdout == "ok: volume 100%"
+
+        let high = run_cli_args(["volume", "200"])
+        assert high.exit_code == EXIT_OK
+        assert high.stdout == "ok: volume 200%"
+
+        let over = run_cli_args(["volume", "201"])
+        assert over.exit_code == EXIT_USAGE
+        assert over.stdout.is_empty()
+        assert over.stderr.contains("volume")
+
+        let neg = run_cli_args(["volume", "-5"])
+        assert neg.exit_code == EXIT_USAGE
+        assert neg.stderr.contains("volume")
+
+        let non_num = run_cli_args(["volume", "loud"])
+        assert non_num.exit_code == EXIT_USAGE
+        assert non_num.stderr.contains("volume")
+    }
+}
+
+test "run_cli_args rejects unknown commands without trapping" {
+    provide { DaemonClient.Loopback } {
+        let unknown = run_cli_args(["teleport"])
+        assert unknown.exit_code == EXIT_USAGE
+        assert unknown.stdout.is_empty()
+        assert unknown.stderr.contains("unknown command")
+
+        let extra = run_cli_args(["play", "extra"])
+        assert extra.exit_code == EXIT_USAGE
+        assert extra.stderr.contains("play")
+    }
+}
+
+test "encode_cli_command_frame round-trips and respects daemon frame cap" {
+    let framed = encode_cli_command_frame(preet_cli.CliCommand.Volume { pct: 150 })?
+    let decoded = preet_daemon.unframe(framed.view_of())?
+    assert decoded.consumed == framed.len()
+
+    let r = preet_daemon.WireReader.new(decoded.payload.view_of())
+    let t1 = preet_daemon.read_tag(mut r)?
+    assert t1.field_number == TAG_CMD_CODE
+    assert preet_daemon.read_u64(mut r)? == CMD_CODE_VOLUME
+
+    let t2 = preet_daemon.read_tag(mut r)?
+    assert t2.field_number == TAG_CMD_ARG_U64
+    assert preet_daemon.read_u64(mut r)? == 150
+
+    // Oversized payload exceeding MAX_CONTROL_FRAME_BYTES must fail cleanly.
+    let oversized: Vec<u8> = Vec.with_capacity(preet_daemon.MAX_CONTROL_FRAME_BYTES + 1)
+    for _ in 0..(preet_daemon.MAX_CONTROL_FRAME_BYTES + 1) {
+        oversized.push(0)
+    }
+    let rejected = try {
+        let _ = preet_daemon.frame(oversized.view_of())?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == preet_contract.IpcErrKind.FrameTooLarge,
+    }
+    assert rejected
+}
+
+test "zero secrets leak in formatted output or errors" {
+    provide { DaemonClient.Loopback } {
+        let cookie_cmd = run_cli_args(["SAPISID=supersecretvalue"])
+        assert cookie_cmd.exit_code == EXIT_USAGE
+        assert !cookie_cmd.stderr.contains("supersecretvalue")
+        assert !cookie_cmd.stderr.contains("SAPISID")
+        assert !cookie_cmd.stdout.contains("supersecretvalue")
+
+        let po_cmd = run_cli_args(["po_token=tok_abc123"])
+        assert po_cmd.exit_code == EXIT_USAGE
+        assert !po_cmd.stderr.contains("tok_abc123")
+        assert !po_cmd.stderr.contains("po_token")
+
+        let kv_cmd = run_cli_args(["session=opaque999"])
+        assert kv_cmd.exit_code == EXIT_USAGE
+        assert !kv_cmd.stderr.contains("opaque999")
+    }
+
+    assert sanitize_output("normal status output") == "normal status output"
+    assert sanitize_output("Cookie: SID=abc") == "[redacted]"
+    assert sanitize_output("https://example.invalid?signature=xyz") == "[redacted]"
+    assert !preet_cli.format_help().contains("SAPISID")
+    assert !preet_cli.format_help().contains("po_token")
+}
+
+test "resolve_socket_path handles unset blank and valid paths" {
+    assert resolve_socket_path(.None) == .None
+    assert resolve_socket_path(.Some("")) == .None
+    assert resolve_socket_path(.Some("   \t  ")) == .None
+    assert resolve_socket_path(.Some("/tmp/preet.sock")) == .Some("/tmp/preet.sock")
+    assert resolve_socket_path(.Some("  /tmp/preet.sock  ")) == .Some("/tmp/preet.sock")
+}
+
+test "validate_uds_payload and uds_exchange reject invalid inputs cleanly" {
+    let empty: Vec<u8> = Vec.new()
+    let empty_err = try {
+        validate_uds_payload(empty.view_of())?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .MalformedFrame,
+    }
+    assert empty_err
+
+    let ok_payload = encode_cli_command_payload(preet_cli.CliCommand.Status)
+    let ok_valid = try {
+        validate_uds_payload(ok_payload.view_of())?
+        true
+    } catch {
+        preet_contract.IpcErr { .. } => false,
+    }
+    assert ok_valid
+
+    let big: Vec<u8> = Vec.with_capacity(MAX_UDS_FRAME_BYTES + 1)
+    for _ in 0..(MAX_UDS_FRAME_BYTES + 1) {
+        big.push(1u8)
+    }
+    let big_err = try {
+        validate_uds_payload(big.view_of())?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .FrameTooLarge,
+    }
+    assert big_err
+
+    provide { preet_daemon_uds_ffi.UdsC, std.mem.Arena } {
+        let blank_sock_err = try {
+            let _ = uds_exchange("   ", ok_payload.view_of())?
+            false
+        } catch {
+            preet_contract.IpcErr { kind, .. } => kind == .MalformedFrame,
+        }
+        assert blank_sock_err
+
+        let empty_send_err = try {
+            let _ = uds_exchange("/tmp/preet-nonexistent.sock", empty.view_of())?
+            false
+        } catch {
+            preet_contract.IpcErr { kind, .. } => kind == .MalformedFrame,
+        }
+        assert empty_send_err
+
+        let big_send_err = try {
+            let _ = uds_exchange("/tmp/preet-nonexistent.sock", big.view_of())?
+            false
+        } catch {
+            preet_contract.IpcErr { kind, .. } => kind == .FrameTooLarge,
+        }
+        assert big_send_err
+    }
+}
+
+test "decode_uds_response validates length and redacts secrets" {
+    let empty: Vec<u8> = Vec.new()
+    let empty_resp = try {
+        let _ = decode_uds_response(empty.view_of())?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .MalformedFrame,
+    }
+    assert empty_resp
+
+    let ok_bytes = std.bytes.of_str("status: playing")
+    let ok_text = try {
+        decode_uds_response(ok_bytes.view_of())?
+    } catch {
+        preet_contract.IpcErr { .. } => "error",
+    }
+    assert ok_text == "status: playing"
+
+    let secret_bytes = std.bytes.of_str("Cookie: SAPISID=topsecret")
+    let redacted = try {
+        decode_uds_response(secret_bytes.view_of())?
+    } catch {
+        preet_contract.IpcErr { .. } => "error",
+    }
+    assert redacted == "[redacted]"
+}
+
+layer DaemonClient.FailAuth: preet_cli.DaemonClient {
+    fn send_command(cmd: preet_cli.CliCommand) -> str fails { preet_contract.ParseErr } {
+        fail preet_contract.ParseErr { field: "auth", message: "sign-in required" }
+    }
+}
+
+layer DaemonClient.FailNotFound: preet_cli.DaemonClient {
+    fn send_command(cmd: preet_cli.CliCommand) -> str fails { preet_contract.ParseErr } {
+        fail preet_contract.ParseErr { field: "not_found", message: "track missing" }
+    }
+}
+
+layer DaemonClient.FailSecurity: preet_cli.DaemonClient {
+    fn send_command(cmd: preet_cli.CliCommand) -> str fails { preet_contract.ParseErr } {
+        fail preet_contract.ParseErr { field: "tls", message: "certificate rejected" }
+    }
+}
+
+layer DaemonClient.FailIpc: preet_cli.DaemonClient {
+    fn send_command(cmd: preet_cli.CliCommand) -> str fails { preet_contract.ParseErr } {
+        fail preet_contract.ParseErr { field: "ipc", message: "socket closed" }
+    }
+}
+
+test "N35 exit codes match frozen spec across preet_app" {
+    assert EXIT_OK == preet_cli.EXIT_OK
+    assert EXIT_RUNTIME == preet_cli.EXIT_RUNTIME
+    assert EXIT_IPC_ERROR == EXIT_RUNTIME
+    assert EXIT_USAGE == preet_cli.EXIT_USAGE
+    assert EXIT_AUTH == preet_cli.EXIT_AUTH
+    assert EXIT_NOT_FOUND == preet_cli.EXIT_NOT_FOUND
+    assert EXIT_SECURITY == preet_cli.EXIT_SECURITY
+
+    provide { DaemonClient.FailIpc } {
+        let out = run_cli_args(["status"])
+        assert out.exit_code == EXIT_RUNTIME
+    }
+    provide { DaemonClient.FailAuth } {
+        let out = run_cli_args(["status"])
+        assert out.exit_code == EXIT_AUTH
+    }
+    provide { DaemonClient.FailNotFound } {
+        let out = run_cli_args(["status"])
+        assert out.exit_code == EXIT_NOT_FOUND
+    }
+    provide { DaemonClient.FailSecurity } {
+        let out = run_cli_args(["status"])
+        assert out.exit_code == EXIT_SECURITY
+    }
+
+    let json = preet_cli.format_json_response(true, EXIT_OK, "status: ok")
+    assert json.contains("\"schema_version\": 1")
+    assert json.contains("\"exit_code\": 0")
+}

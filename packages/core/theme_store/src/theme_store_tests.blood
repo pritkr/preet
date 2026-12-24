@@ -1,0 +1,835 @@
+namespace preet_theme_store;
+
+test "validate_theme_id accepts safe slugs and rejects invalid IDs" {
+    validate_theme_id("studio")?
+    validate_theme_id("everforest-dark")?
+    validate_theme_id("theme_01")?
+    validate_theme_id("a")?
+
+    let invalid: Vec<str> = [
+        "",
+        "Studio",
+        "my theme",
+        "../evil",
+        "a/b",
+        "foo.bar",
+        "a\\b",
+        "1234567890123456789012345678901234567890123456789",
+    ]
+    for bad in invalid {
+        let rejected = try {
+            validate_theme_id(bad)?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "id",
+        }
+        assert rejected
+    }
+}
+
+test "seeded registry contains 4 built-in and 6 community themes across dark and light" {
+    provide { ThemeRegistry.InMemory } {
+        let all = ThemeRegistry.list_all()
+        assert all.len() == 10u64
+        assert ThemeRegistry.active_id() == "studio"
+
+        let builtins = filter_by_source(all, .Builtin)
+        assert builtins.len() == 4u64
+
+        let community = filter_by_source(all, .Community)
+        assert community.len() == 6u64
+
+        let installed = filter_by_source(all, .Installed)
+        assert installed.len() == 0u64
+
+        let dark_only = filter_by_appearance(all, .Dark)
+        assert dark_only.len() == 7u64
+
+        let light_only = filter_by_appearance(all, .Light)
+        assert light_only.len() == 7u64
+
+        let either = filter_by_appearance(all, .All)
+        assert either.len() == 10u64
+
+        let dual = filter_by_appearance(all, .Dual)
+        assert dual.len() == 4u64
+
+        for m in all {
+            validate_theme_id(m.id)?
+            preet_theme.validate_theme(m.spec)?
+        }
+    }
+}
+
+test "install activate and uninstall lifecycle works and resets active to studio" {
+    let custom = ThemeManifest {
+        id: "amber-vinyl",
+        name: "Amber Vinyl",
+        author: "tester",
+        version: "0.1.0",
+        description: "Warm amber turntable preset.",
+        downloads: 1,
+        source: .Community,
+        has_dark: true,
+        has_light: true,
+        palette_id: .Terracotta,
+        spec: preet_theme.ThemeSpec {
+            id: "amber-vinyl",
+            is_default: false,
+            appearance: .Dark,
+            browse: preet_theme.SurfaceSpec { bg_mode: .Solid },
+            immersive: preet_theme.SurfaceSpec {
+                bg_mode: .Kawarp,
+                mix: 0.72,
+                zoom: 1.25,
+                warp: 0.08,
+                sat: 1.05,
+                pulse: 0.020,
+                crossfade_ms: 700,
+                dither: 0.50,
+            },
+            glass: preet_theme.GlassSpec { enabled: true, strength: 0.75, tint: 0.74 },
+        },
+    }
+
+    provide { ThemeRegistry.InMemory } {
+        ThemeRegistry.install(custom)?
+        let installed = filter_by_source(ThemeRegistry.list_all(), .Installed)
+        assert installed.len() == 1u64
+        assert installed[0].id == "amber-vinyl"
+        assert installed[0].source == .Installed
+
+        ThemeRegistry.set_active("amber-vinyl")?
+        assert ThemeRegistry.active_id() == "amber-vinyl"
+
+        let ov = ThemeOverrides {
+            appearance: .Some(.Light),
+            browse_bg_mode: .None,
+            immersive_bg_mode: .Some(.CoverStatic),
+            mix: .Some(0.40),
+            zoom: .None,
+            warp: .None,
+            sat: .None,
+            blur_sigma: .Some(6.0),
+            pulse: .Some(0.015),
+            crossfade_ms: .None,
+            glass_enabled: .Some(false),
+            glass_tint: .Some(0.94),
+            glass_strength: .None,
+            palette_id: .Some(.Cobalt),
+        }
+        ThemeRegistry.save_overrides("amber-vinyl", ov)?
+        let loaded = ThemeRegistry.load_overrides("amber-vinyl")
+        assert loaded is .Some(found) && found.glass_tint is .Some(t) && t == 0.94
+
+        ThemeRegistry.uninstall("amber-vinyl")?
+        assert ThemeRegistry.active_id() == "studio"
+        assert ThemeRegistry.load_overrides("amber-vinyl").is_none()
+        assert filter_by_source(ThemeRegistry.list_all(), .Installed).len() == 0u64
+    }
+}
+
+test "cannot uninstall built-in or non-installed community themes" {
+    provide { ThemeRegistry.InMemory } {
+        let builtins: Vec<str> = ["studio", "paper", "nocturne", "sleeve"]
+        for id in builtins {
+            let rejected = try {
+                ThemeRegistry.uninstall(id)?
+                false
+            } catch {
+                preet_contract.ParseErr { field, .. } => field == "id",
+            }
+            assert rejected
+        }
+
+        let community_rejected = try {
+            ThemeRegistry.uninstall("grayspin")?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "id",
+        }
+        assert community_rejected
+    }
+}
+
+test "apply_overrides works across built-in and community themes and rejects excessive pulse" {
+    let ov = ThemeOverrides {
+        appearance: .Some(.Light),
+        browse_bg_mode: .Some(.Solid),
+        immersive_bg_mode: .Some(.AccentGradient),
+        mix: .Some(0.35),
+        zoom: .Some(1.10),
+        warp: .Some(0.05),
+        sat: .Some(0.90),
+        blur_sigma: .Some(4.0),
+        pulse: .Some(0.030),
+        crossfade_ms: .Some(500),
+        glass_enabled: .Some(true),
+        glass_tint: .Some(0.80),
+        glass_strength: .Some(0.65),
+        palette_id: .Some(.Atlantic),
+    }
+
+    provide { ThemeRegistry.InMemory } {
+        let all = ThemeRegistry.list_all()
+        for m in all {
+            let merged = apply_overrides(m.spec, ov)?
+            assert merged.appearance == .Light
+            assert merged.browse.bg_mode == .Solid
+            assert merged.immersive.bg_mode == .AccentGradient
+            assert merged.immersive.pulse == 0.030
+            assert merged.glass.tint == 0.80
+        }
+
+        let bad_pulse = ThemeOverrides {
+            appearance: .None,
+            browse_bg_mode: .None,
+            immersive_bg_mode: .None,
+            mix: .None,
+            zoom: .None,
+            warp: .None,
+            sat: .None,
+            blur_sigma: .None,
+            pulse: .Some(0.05),
+            crossfade_ms: .None,
+            glass_enabled: .None,
+            glass_tint: .None,
+            glass_strength: .None,
+            palette_id: .None,
+        }
+        let rejected = try {
+            let _ = apply_overrides(all[0].spec, bad_pulse)?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "immersive",
+        }
+        assert rejected
+
+        let save_rejected = try {
+            ThemeRegistry.save_overrides("studio", bad_pulse)?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "immersive",
+        }
+        assert save_rejected
+    }
+}
+
+test "parse_palette_id resolves all six editorial palettes and rejects unknown" {
+    assert parse_palette_id("terracotta")? == .Terracotta
+    assert parse_palette_id("atlantic")? == .Atlantic
+    assert parse_palette_id("olive")? == .Olive
+    assert parse_palette_id("garnet")? == .Garnet
+    assert parse_palette_id("cobalt")? == .Cobalt
+    assert parse_palette_id("graphite")? == .Graphite
+
+    let bad = try {
+        let _ = parse_palette_id("neon-slop")?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "palette_id",
+    }
+    assert bad
+}
+
+test "resolve_palette_id prefers override palette and falls back to entry default" {
+    let builtins = builtin_manifests()
+    let studio = builtins[0]
+    assert studio.id == "studio"
+    assert studio.palette_id == .Terracotta
+
+    let defaults = empty_overrides()
+    assert resolve_palette_id(studio, defaults) == .Terracotta
+
+    let overridden = ThemeOverrides {
+        appearance: .None,
+        browse_bg_mode: .None,
+        immersive_bg_mode: .None,
+        mix: .None,
+        zoom: .None,
+        warp: .None,
+        sat: .None,
+        blur_sigma: .None,
+        pulse: .None,
+        crossfade_ms: .None,
+        glass_enabled: .None,
+        glass_tint: .None,
+        glass_strength: .None,
+        palette_id: .Some(.Cobalt),
+    }
+    assert resolve_palette_id(studio, overridden) == .Cobalt
+}
+
+test "builtin manifests match config appearance themes json parity" {
+    let manifests = builtin_manifests()
+    assert manifests.len() == 4u64
+
+    let studio = manifests[0]
+    assert studio.id == "studio"
+    assert studio.name == "Studio"
+    assert studio.author == "preet"
+    assert studio.version == "1.0.0"
+    assert studio.source == .Builtin
+    assert studio.downloads == 0u64
+    assert studio.has_dark && studio.has_light
+    assert studio.palette_id == .Terracotta
+    assert studio.spec.id == "studio"
+    assert studio.spec.is_default
+    assert studio.spec.appearance == .System
+    assert studio.spec.browse.bg_mode == .AccentGradient
+    assert studio.spec.browse.mix == 0.18
+    assert studio.spec.browse.zoom == 1.0 && studio.spec.browse.warp == 0.0
+    assert studio.spec.browse.sat == 1.0 && studio.spec.browse.blur_sigma == 0.0
+    assert studio.spec.browse.pulse == 0.0 && studio.spec.browse.crossfade_ms == 0u32
+    assert studio.spec.browse.dither == 0.0
+    assert studio.spec.immersive.bg_mode == .Kawarp
+    assert studio.spec.immersive.mix == 0.80
+    assert studio.spec.immersive.zoom == 1.42
+    assert studio.spec.immersive.warp == 0.105
+    assert studio.spec.immersive.sat == 1.12
+    assert studio.spec.immersive.blur_sigma == 0.0
+    assert studio.spec.immersive.pulse == 0.030
+    assert studio.spec.immersive.crossfade_ms == 820u32
+    assert studio.spec.immersive.dither == 0.70
+    assert studio.spec.glass.enabled
+    assert studio.spec.glass.strength == 1.0
+    assert studio.spec.glass.tint == 0.68
+
+    let paper = manifests[1]
+    assert paper.id == "paper"
+    assert paper.name == "Paper"
+    assert paper.author == "preet"
+    assert paper.version == "1.0.0"
+    assert paper.source == .Builtin
+    assert paper.downloads == 0u64
+    assert !paper.has_dark && paper.has_light
+    assert paper.palette_id == .Terracotta
+    assert paper.spec.id == "paper"
+    assert !paper.spec.is_default
+    assert paper.spec.appearance == .Light
+    assert paper.spec.browse.bg_mode == .Solid
+    assert paper.spec.browse.mix == 0.0
+    assert paper.spec.immersive.bg_mode == .CoverStatic
+    assert paper.spec.immersive.mix == 0.32
+    assert paper.spec.immersive.zoom == 1.0
+    assert paper.spec.immersive.warp == 0.0
+    assert paper.spec.immersive.sat == 0.78
+    assert paper.spec.immersive.blur_sigma == 7.0
+    assert paper.spec.immersive.pulse == 0.0
+    assert paper.spec.immersive.crossfade_ms == 0u32
+    assert paper.spec.immersive.dither == 0.0
+    assert !paper.spec.glass.enabled
+    assert paper.spec.glass.strength == 1.0
+    assert paper.spec.glass.tint == 0.96
+
+    let nocturne = manifests[2]
+    assert nocturne.id == "nocturne"
+    assert nocturne.name == "Nocturne"
+    assert nocturne.author == "preet"
+    assert nocturne.version == "1.0.0"
+    assert nocturne.source == .Builtin
+    assert nocturne.downloads == 0u64
+    assert nocturne.has_dark && !nocturne.has_light
+    assert nocturne.palette_id == .Cobalt
+    assert nocturne.spec.id == "nocturne"
+    assert !nocturne.spec.is_default
+    assert nocturne.spec.appearance == .Dark
+    assert nocturne.spec.browse.bg_mode == .Solid
+    assert nocturne.spec.browse.mix == 0.0
+    assert nocturne.spec.immersive.bg_mode == .AccentGradient
+    assert nocturne.spec.immersive.mix == 0.38
+    assert nocturne.spec.immersive.zoom == 1.0
+    assert nocturne.spec.immersive.warp == 0.0
+    assert nocturne.spec.immersive.sat == 1.0
+    assert nocturne.spec.immersive.blur_sigma == 0.0
+    assert nocturne.spec.immersive.pulse == 0.0
+    assert nocturne.spec.immersive.crossfade_ms == 0u32
+    assert nocturne.spec.immersive.dither == 0.0
+    assert nocturne.spec.glass.enabled
+    assert nocturne.spec.glass.strength == 0.60
+    assert nocturne.spec.glass.tint == 0.81
+
+    let sleeve = manifests[3]
+    assert sleeve.id == "sleeve"
+    assert sleeve.name == "Sleeve"
+    assert sleeve.author == "preet"
+    assert sleeve.version == "1.0.0"
+    assert sleeve.source == .Builtin
+    assert sleeve.downloads == 0u64
+    assert sleeve.has_dark && sleeve.has_light
+    assert sleeve.palette_id == .Garnet
+    assert sleeve.spec.id == "sleeve"
+    assert !sleeve.spec.is_default
+    assert sleeve.spec.appearance == .System
+    assert sleeve.spec.browse.bg_mode == .CoverStatic
+    assert sleeve.spec.browse.mix == 0.12
+    assert sleeve.spec.immersive.bg_mode == .CoverFullbleed
+    assert sleeve.spec.immersive.mix == 0.66
+    assert sleeve.spec.immersive.zoom == 1.08
+    assert sleeve.spec.immersive.warp == 0.0
+    assert sleeve.spec.immersive.sat == 1.0
+    assert sleeve.spec.immersive.blur_sigma == 2.5
+    assert sleeve.spec.immersive.pulse == 0.0
+    assert sleeve.spec.immersive.crossfade_ms == 0u32
+    assert sleeve.spec.immersive.dither == 0.0
+    assert sleeve.spec.glass.enabled
+    assert sleeve.spec.glass.strength == 0.90
+    assert sleeve.spec.glass.tint == 0.73
+
+    let specs = preet_theme.builtin_themes()
+    assert specs.len() == 4u64
+    for i in 0..4 {
+        assert manifests[i].spec.id == specs[i].id
+    }
+}
+
+test "community manifests match config appearance community_themes json parity" {
+    let manifests = community_manifests()
+    assert manifests.len() == 6u64
+
+    let dynamic_bg = manifests[0]
+    assert dynamic_bg.id == "dynamic-bg"
+    assert dynamic_bg.name == "Dynamic BG"
+    assert dynamic_bg.author == "ytm-community"
+    assert dynamic_bg.version == "1.2.0"
+    assert dynamic_bg.downloads == 18420u64
+    assert dynamic_bg.source == .Community
+    assert dynamic_bg.has_dark && dynamic_bg.has_light
+    assert dynamic_bg.palette_id == .Cobalt
+    assert dynamic_bg.spec.id == "dynamic-bg"
+    assert !dynamic_bg.spec.is_default
+    assert dynamic_bg.spec.appearance == .System
+    assert dynamic_bg.spec.browse.bg_mode == .AccentGradient
+    assert dynamic_bg.spec.browse.mix == 0.22
+    assert dynamic_bg.spec.immersive.bg_mode == .Kawarp
+    assert dynamic_bg.spec.immersive.mix == 0.84
+    assert dynamic_bg.spec.immersive.zoom == 1.38
+    assert dynamic_bg.spec.immersive.warp == 0.12
+    assert dynamic_bg.spec.immersive.sat == 1.15
+    assert dynamic_bg.spec.immersive.blur_sigma == 0.0
+    assert dynamic_bg.spec.immersive.pulse == 0.025
+    assert dynamic_bg.spec.immersive.crossfade_ms == 900u32
+    assert dynamic_bg.spec.immersive.dither == 0.72
+    assert dynamic_bg.spec.glass.enabled
+    assert dynamic_bg.spec.glass.strength == 0.85
+    assert dynamic_bg.spec.glass.tint == 0.66
+
+    let grayspin = manifests[1]
+    assert grayspin.id == "grayspin"
+    assert grayspin.name == "Grayspin"
+    assert grayspin.author == "aeri-themes"
+    assert grayspin.version == "1.0.4"
+    assert grayspin.downloads == 12950u64
+    assert grayspin.source == .Community
+    assert grayspin.has_dark && !grayspin.has_light
+    assert grayspin.palette_id == .Graphite
+    assert grayspin.spec.id == "grayspin"
+    assert !grayspin.spec.is_default
+    assert grayspin.spec.appearance == .Dark
+    assert grayspin.spec.browse.bg_mode == .Solid
+    assert grayspin.spec.browse.mix == 0.0
+    assert grayspin.spec.immersive.bg_mode == .CoverStatic
+    assert grayspin.spec.immersive.mix == 0.45
+    assert grayspin.spec.immersive.zoom == 1.04
+    assert grayspin.spec.immersive.warp == 0.0
+    assert grayspin.spec.immersive.sat == 0.18
+    assert grayspin.spec.immersive.blur_sigma == 12.0
+    assert grayspin.spec.immersive.pulse == 0.0
+    assert grayspin.spec.immersive.crossfade_ms == 600u32
+    assert grayspin.spec.immersive.dither == 0.45
+    assert grayspin.spec.glass.enabled
+    assert grayspin.spec.glass.strength == 0.55
+    assert grayspin.spec.glass.tint == 0.84
+
+    let annie = manifests[2]
+    assert annie.id == "annie"
+    assert annie.name == "Annie"
+    assert annie.author == "aeri-themes"
+    assert annie.version == "2.1.0"
+    assert annie.downloads == 15310u64
+    assert annie.source == .Community
+    assert annie.has_dark && annie.has_light
+    assert annie.palette_id == .Garnet
+    assert annie.spec.id == "annie"
+    assert !annie.spec.is_default
+    assert annie.spec.appearance == .Dark
+    assert annie.spec.browse.bg_mode == .CoverStatic
+    assert annie.spec.browse.mix == 0.14
+    assert annie.spec.immersive.bg_mode == .CoverFullbleed
+    assert annie.spec.immersive.mix == 0.70
+    assert annie.spec.immersive.zoom == 1.12
+    assert annie.spec.immersive.warp == 0.04
+    assert annie.spec.immersive.sat == 1.08
+    assert annie.spec.immersive.blur_sigma == 4.0
+    assert annie.spec.immersive.pulse == 0.018
+    assert annie.spec.immersive.crossfade_ms == 750u32
+    assert annie.spec.immersive.dither == 0.55
+    assert annie.spec.glass.enabled
+    assert annie.spec.glass.strength == 0.78
+    assert annie.spec.glass.tint == 0.72
+
+    let frotia = manifests[3]
+    assert frotia.id == "frotia"
+    assert frotia.name == "Frotia"
+    assert frotia.author == "ytm-community"
+    assert frotia.version == "1.4.2"
+    assert frotia.downloads == 9840u64
+    assert frotia.source == .Community
+    assert !frotia.has_dark && frotia.has_light
+    assert frotia.palette_id == .Atlantic
+    assert frotia.spec.id == "frotia"
+    assert !frotia.spec.is_default
+    assert frotia.spec.appearance == .Light
+    assert frotia.spec.browse.bg_mode == .AccentGradient
+    assert frotia.spec.browse.mix == 0.16
+    assert frotia.spec.immersive.bg_mode == .AccentGradient
+    assert frotia.spec.immersive.mix == 0.42
+    assert frotia.spec.immersive.zoom == 1.0
+    assert frotia.spec.immersive.warp == 0.0
+    assert frotia.spec.immersive.sat == 0.92
+    assert frotia.spec.immersive.blur_sigma == 8.0
+    assert frotia.spec.immersive.pulse == 0.0
+    assert frotia.spec.immersive.crossfade_ms == 650u32
+    assert frotia.spec.immersive.dither == 0.35
+    assert frotia.spec.glass.enabled
+    assert frotia.spec.glass.strength == 0.70
+    assert frotia.spec.glass.tint == 0.88
+
+    let everforest = manifests[4]
+    assert everforest.id == "everforest-dark"
+    assert everforest.name == "Everforest Dark"
+    assert everforest.author == "sainnhe-port"
+    assert everforest.version == "1.1.0"
+    assert everforest.downloads == 14180u64
+    assert everforest.source == .Community
+    assert everforest.has_dark && !everforest.has_light
+    assert everforest.palette_id == .Olive
+    assert everforest.spec.id == "everforest-dark"
+    assert !everforest.spec.is_default
+    assert everforest.spec.appearance == .Dark
+    assert everforest.spec.browse.bg_mode == .Solid
+    assert everforest.spec.browse.mix == 0.0
+    assert everforest.spec.immersive.bg_mode == .Kawarp
+    assert everforest.spec.immersive.mix == 0.56
+    assert everforest.spec.immersive.zoom == 1.24
+    assert everforest.spec.immersive.warp == 0.075
+    assert everforest.spec.immersive.sat == 0.88
+    assert everforest.spec.immersive.blur_sigma == 2.0
+    assert everforest.spec.immersive.pulse == 0.012
+    assert everforest.spec.immersive.crossfade_ms == 800u32
+    assert everforest.spec.immersive.dither == 0.60
+    assert everforest.spec.glass.enabled
+    assert everforest.spec.glass.strength == 0.62
+    assert everforest.spec.glass.tint == 0.82
+
+    let daylight = manifests[5]
+    assert daylight.id == "daylight-paper"
+    assert daylight.name == "Daylight Paper"
+    assert daylight.author == "preet-community"
+    assert daylight.version == "1.0.0"
+    assert daylight.downloads == 7630u64
+    assert daylight.source == .Community
+    assert !daylight.has_dark && daylight.has_light
+    assert daylight.palette_id == .Terracotta
+    assert daylight.spec.id == "daylight-paper"
+    assert !daylight.spec.is_default
+    assert daylight.spec.appearance == .Light
+    assert daylight.spec.browse.bg_mode == .Solid
+    assert daylight.spec.browse.mix == 0.0
+    assert daylight.spec.immersive.bg_mode == .CoverStatic
+    assert daylight.spec.immersive.mix == 0.28
+    assert daylight.spec.immersive.zoom == 1.0
+    assert daylight.spec.immersive.warp == 0.0
+    assert daylight.spec.immersive.sat == 0.80
+    assert daylight.spec.immersive.blur_sigma == 6.0
+    assert daylight.spec.immersive.pulse == 0.0
+    assert daylight.spec.immersive.crossfade_ms == 500u32
+    assert daylight.spec.immersive.dither == 0.25
+    assert !daylight.spec.glass.enabled
+    assert daylight.spec.glass.strength == 0.0
+    assert daylight.spec.glass.tint == 0.96
+
+    for m in manifests {
+        validate_theme_id(m.id)?
+        preet_theme.validate_theme(m.spec)?
+        assert m.id == m.spec.id
+        assert m.spec.id != "studio"
+        assert m.spec.id != "paper"
+        assert m.spec.id != "nocturne"
+        assert m.spec.id != "sleeve"
+    }
+}
+
+test "paper glass-disabled invariant holds across built-in catalog and overrides" {
+    let builtins = builtin_manifests()
+    let disabled_builtins = 0u64
+    for m in builtins {
+        if !m.spec.glass.enabled {
+            disabled_builtins = disabled_builtins + 1u64
+        }
+    }
+    assert disabled_builtins == 1u64
+
+    let paper = builtins[1]
+    assert paper.id == "paper"
+    assert paper.spec.appearance == .Light
+    assert !paper.spec.glass.enabled
+    assert paper.spec.glass.tint == 0.96
+    assert paper.has_light && !paper.has_dark
+
+    let paper_catalog = preet_theme.builtin_themes()[1]
+    assert paper_catalog.id == "paper"
+    assert !paper_catalog.glass.enabled
+    assert paper_catalog.glass.tint == 0.96
+    assert preet_theme.effective_glass_tint(paper_catalog.glass, true) == 0.96
+    assert preet_theme.effective_glass_tint(paper_catalog.glass, false) == 0.96
+
+    let community = community_manifests()
+    let daylight = community[5]
+    assert daylight.id == "daylight-paper"
+    assert !daylight.spec.glass.enabled
+    assert daylight.spec.glass.tint == 0.96
+    assert preet_theme.effective_glass_tint(daylight.spec.glass, true) == 0.96
+
+    let non_glass = ThemeOverrides {
+        appearance: .Some(.System),
+        browse_bg_mode: .None,
+        immersive_bg_mode: .None,
+        mix: .Some(0.40),
+        zoom: .Some(1.05),
+        warp: .Some(0.0),
+        sat: .Some(0.85),
+        blur_sigma: .Some(5.0),
+        pulse: .Some(0.0),
+        crossfade_ms: .Some(600),
+        glass_enabled: .None,
+        glass_tint: .None,
+        glass_strength: .None,
+        palette_id: .Some(.Olive),
+    }
+    let merged = apply_overrides(paper.spec, non_glass)?
+    assert !merged.glass.enabled
+    assert merged.glass.tint == 0.96
+    assert merged.glass.strength == 1.0
+
+    provide { ThemeRegistry.InMemory } {
+        ThemeRegistry.set_active("paper")?
+        assert ThemeRegistry.active_id() == "paper"
+    }
+}
+
+test "parse_palette_id is strict and rejects unknown, empty, and wrong-case palette ids" {
+    let invalid: Vec<str> = [
+        "",
+        "Cobalt",
+        "COBALT",
+        " cobalt",
+        "cobalt ",
+        "terracotta2",
+        "neon-slop",
+        "neon_paper",
+        "cobalt-extra",
+        "editorial",
+    ]
+    for raw in invalid {
+        let rejected = try {
+            let _ = parse_palette_id(raw)?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "palette_id",
+        }
+        assert rejected
+    }
+
+    let valid: Vec<str> = [
+        "terracotta",
+        "atlantic",
+        "olive",
+        "garnet",
+        "cobalt",
+        "graphite",
+    ]
+    for raw in valid {
+        let id = parse_palette_id(raw)?
+        assert resolve_palette_id(builtin_manifests()[0], empty_overrides()) == .Terracotta
+        let via_override = ThemeOverrides {
+            appearance: .None,
+            browse_bg_mode: .None,
+            immersive_bg_mode: .None,
+            mix: .None,
+            zoom: .None,
+            warp: .None,
+            sat: .None,
+            blur_sigma: .None,
+            pulse: .None,
+            crossfade_ms: .None,
+            glass_enabled: .None,
+            glass_tint: .None,
+            glass_strength: .None,
+            palette_id: .Some(id),
+        }
+        assert resolve_palette_id(builtin_manifests()[0], via_override) == id
+    }
+}
+
+test "out-of-bounds overrides are rejected by apply_overrides and save_overrides leaves state intact" {
+    let studio = builtin_manifests()[0].spec
+
+    let bad_mix_str = ThemeOverrides { mix: .Some(1.01), ..empty_overrides() }
+    let mix_rejected = try {
+        let _ = apply_overrides(studio, bad_mix_str)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "immersive",
+    }
+    assert mix_rejected
+
+    let bad_mix_neg = ThemeOverrides { mix: .Some(-0.01), ..empty_overrides() }
+    let mix_neg_rejected = try {
+        let _ = apply_overrides(studio, bad_mix_neg)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "immersive",
+    }
+    assert mix_neg_rejected
+
+    let bad_zoom = ThemeOverrides { zoom: .Some(0.99), ..empty_overrides() }
+    let zoom_rejected = try {
+        let _ = apply_overrides(studio, bad_zoom)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "immersive",
+    }
+    assert zoom_rejected
+
+    let bad_zoom_hi = ThemeOverrides { zoom: .Some(2.01), ..empty_overrides() }
+    let zoom_hi_rejected = try {
+        let _ = apply_overrides(studio, bad_zoom_hi)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "immersive",
+    }
+    assert zoom_hi_rejected
+
+    let bad_warp = ThemeOverrides { warp: .Some(0.51), ..empty_overrides() }
+    let warp_rejected = try {
+        let _ = apply_overrides(studio, bad_warp)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "immersive",
+    }
+    assert warp_rejected
+
+    let bad_sat = ThemeOverrides { sat: .Some(2.01), ..empty_overrides() }
+    let sat_rejected = try {
+        let _ = apply_overrides(studio, bad_sat)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "immersive",
+    }
+    assert sat_rejected
+
+    let bad_blur = ThemeOverrides { blur_sigma: .Some(32.5), ..empty_overrides() }
+    let blur_rejected = try {
+        let _ = apply_overrides(studio, bad_blur)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "immersive",
+    }
+    assert blur_rejected
+
+    let bad_pulse = ThemeOverrides { pulse: .Some(0.031), ..empty_overrides() }
+    let pulse_rejected = try {
+        let _ = apply_overrides(studio, bad_pulse)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "immersive",
+    }
+    assert pulse_rejected
+
+    let bad_tint = ThemeOverrides { glass_tint: .Some(1.01), ..empty_overrides() }
+    let tint_rejected = try {
+        let _ = apply_overrides(studio, bad_tint)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "glass.tint",
+    }
+    assert tint_rejected
+
+    let bad_tint_neg = ThemeOverrides { glass_tint: .Some(-0.01), ..empty_overrides() }
+    let tint_neg_rejected = try {
+        let _ = apply_overrides(studio, bad_tint_neg)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "glass.tint",
+    }
+    assert tint_neg_rejected
+
+    let bad_strength = ThemeOverrides { glass_strength: .Some(1.01), ..empty_overrides() }
+    let strength_rejected = try {
+        let _ = apply_overrides(studio, bad_strength)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "glass.strength",
+    }
+    assert strength_rejected
+
+    let bound_ok = ThemeOverrides {
+        appearance: .Some(.Light),
+        browse_bg_mode: .Some(.Solid),
+        immersive_bg_mode: .Some(.AccentGradient),
+        mix: .Some(1.0),
+        zoom: .Some(2.0),
+        warp: .Some(0.5),
+        sat: .Some(2.0),
+        blur_sigma: .Some(32.0),
+        pulse: .Some(0.030),
+        crossfade_ms: .Some(1200),
+        glass_enabled: .Some(true),
+        glass_tint: .Some(1.0),
+        glass_strength: .Some(1.0),
+        palette_id: .Some(.Graphite),
+    }
+    let merged = apply_overrides(studio, bound_ok)?
+    assert merged.immersive.mix == 1.0 && merged.immersive.zoom == 2.0
+    assert merged.immersive.warp == 0.5 && merged.immersive.sat == 2.0
+    assert merged.immersive.blur_sigma == 32.0 && merged.immersive.pulse == 0.030
+    assert merged.immersive.crossfade_ms == 1200u32
+    assert merged.glass.tint == 1.0 && merged.glass.strength == 1.0
+
+    provide { ThemeRegistry.InMemory } {
+        let save_bad = try {
+            ThemeRegistry.save_overrides("studio", bad_tint)?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "glass.tint",
+        }
+        assert save_bad
+        assert ThemeRegistry.load_overrides("studio").is_none()
+
+        let save_bad_pulse = try {
+            ThemeRegistry.save_overrides("studio", bad_pulse)?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "immersive",
+        }
+        assert save_bad_pulse
+        assert ThemeRegistry.load_overrides("studio").is_none()
+
+        ThemeRegistry.save_overrides("studio", bound_ok)?
+        assert ThemeRegistry.load_overrides("studio").is_some()
+
+        let overwrite_bad = try {
+            ThemeRegistry.save_overrides("studio", bad_zoom)?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "immersive",
+        }
+        assert overwrite_bad
+
+        let stored = ThemeRegistry.load_overrides("studio")
+        assert stored is .Some(kept) && kept.mix is .Some(m) && m == 1.0
+        assert stored is .Some(kept2) && kept2.palette_id is .Some(p) && p == .Graphite
+    }
+}
+

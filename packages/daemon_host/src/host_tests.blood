@@ -1,0 +1,421 @@
+namespace preet_daemon_host;
+
+priv fn test_track(id: str, title: str) -> preet_contract.Track {
+    preet_contract.Track {
+        id: id.clone(),
+        title: title.clone(),
+        artists: [],
+        album: .None,
+        duration_ms: 180_000,
+        kind: .Song,
+        artwork_rev: 0,
+        is_explicit: false,
+        is_local: false,
+    }
+}
+
+test "init_storage runs DryRun migrations and records db_version" {
+    let host = DaemonHost.new()
+    assert host.db_version == 0
+    let initialized = provide { preet_db_schema.MigrationRunner.DryRun } {
+        init_storage(move host)?
+    }
+    assert initialized.db_version == 1
+    assert initialized.cursor.epoch == 1
+    assert initialized.cursor.seq == 0
+    assert initialized.cursor.queue_rev == 1
+}
+
+test "execute_cli updates player state, clamps volume, and advances seq monotonically" {
+    let host = DaemonHost.new()
+
+    // Volume clamps to 200%.
+    let (h1, vol_msg) = execute_cli(move host, preet_cli.CliCommand.Volume { pct: 250 })?
+    assert h1.player.volume_pct == 200
+    assert vol_msg == "ok: volume 200%"
+    assert h1.cursor.seq == 1
+
+    // Play / Pause / Toggle.
+    let (h2, play_msg) = execute_cli(move h1, preet_cli.CliCommand.Play)?
+    assert h2.player.status == .Playing
+    assert play_msg == "ok: play"
+    assert h2.cursor.seq == 2
+
+    let (h3, pause_msg) = execute_cli(move h2, preet_cli.CliCommand.Pause)?
+    assert h3.player.status == .Paused
+    assert pause_msg == "ok: pause"
+    assert h3.cursor.seq == 3
+
+    let (h4, tog_msg) = execute_cli(move h3, preet_cli.CliCommand.Toggle)?
+    assert h4.player.status == .Playing
+    assert tog_msg == "ok: play"
+    assert h4.cursor.seq == 4
+
+    // SeekMs updates pos_ms.
+    let (h5, seek_msg) = execute_cli(move h4, preet_cli.CliCommand.SeekMs { pos_ms: 42_500 })?
+    assert h5.player.pos_ms == 42_500
+    assert seek_msg == "ok: seek 42500ms"
+    assert h5.cursor.seq == 5
+
+    // Status is read-only (does not bump seq).
+    let (h6, status_msg) = execute_cli(move h5, preet_cli.CliCommand.Status)?
+    assert h6.cursor.seq == 5
+    assert status_msg.contains("playing")
+    assert status_msg.contains("volume 200%")
+    assert status_msg.contains("queue 0")
+
+    // QueueClear advances both seq and queue_rev.
+    let (h7, clear_msg) = execute_cli(move h6, preet_cli.CliCommand.QueueClear)?
+    assert clear_msg == "ok: queue clear"
+    assert h7.cursor.seq == 6
+    assert h7.cursor.queue_rev == 2
+}
+
+test "apply_queue_mutation fences stale revisions and advances cursor" {
+    let host = DaemonHost.new()
+    let rev0 = host.cursor.queue_rev
+
+    let h1 = apply_queue_mutation(
+        move host,
+        preet_contract.QueueMutation.SetQueue {
+            expected_queue_rev: rev0,
+            tracks: [test_track("t1", "One"), test_track("t2", "Two")],
+            start_index: 0,
+        },
+        rev0,
+    )?
+    assert h1.cursor.queue_rev == rev0 + 1
+    assert h1.cursor.seq == 1
+    assert h1.player.queue.snapshot.entries.len() == 2
+
+    // Stale expected_rev MUST fail with QueueRevisionConflict.
+    let stale_rejected = try {
+        let _ = apply_queue_mutation(
+            move h1,
+            preet_contract.QueueMutation.Clear { expected_queue_rev: rev0 },
+            rev0,
+        )?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert stale_rejected
+}
+
+test "audio_levels_rate is 15 Hz only when playing and subscribed" {
+    let host = DaemonHost.new()
+    assert audio_levels_rate(host, false) == 0
+    assert audio_levels_rate(host, true) == 0
+
+    let (playing, _) = execute_cli(move host, preet_cli.CliCommand.Play)?
+    assert audio_levels_rate(playing, false) == 0
+    assert audio_levels_rate(playing, true) == 15
+
+    let (paused, _) = execute_cli(move playing, preet_cli.CliCommand.Pause)?
+    assert audio_levels_rate(paused, true) == 0
+}
+
+priv fn parse_rejects(args: [str], expected_field: str) -> bool {
+    try {
+        let _ = preet_cli.parse_args(args)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == expected_field,
+    }
+}
+
+test "multi-command session preserves ordering and read-only commands do not bump seq" {
+    let booted = provide { preet_db_schema.MigrationRunner.DryRun } {
+        init_storage(move DaemonHost.new())?
+    }
+    assert booted.db_version == preet_db_schema.SCHEMA_VERSION
+    let rev = booted.cursor.queue_rev
+
+    // Queue setup advances seq 0 -> 1 and rev 1 -> 2.
+    let h1 = apply_queue_mutation(
+        move booted,
+        preet_contract.QueueMutation.SetQueue {
+            expected_queue_rev: rev,
+            tracks: [test_track("t1", "One"), test_track("t2", "Two")],
+            start_index: 0,
+        },
+        rev,
+    )?
+    assert h1.cursor.seq == 1
+    assert h1.cursor.queue_rev == 2
+    assert h1.cursor.epoch == 1
+
+    // Play: seq 2.
+    let (h2, play_msg) = execute_cli(move h1, preet_cli.CliCommand.Play)?
+    assert play_msg == "ok: play"
+    assert h2.cursor.seq == 2
+    assert h2.player.status == .Playing
+
+    // Next moves current_index 0 -> 1: seq 3.
+    let (h3, next_msg) = execute_cli(move h2, preet_cli.CliCommand.Next)?
+    assert next_msg == "ok: next"
+    assert h3.cursor.seq == 3
+    assert h3.player.queue.snapshot.current_index == .Some(1)
+    assert h3.player.pos_ms == 0
+
+    // Read-only Status observes the post-Next ordering without bumping seq.
+    let (h4, status_msg) = execute_cli(move h3, preet_cli.CliCommand.Status)?
+    assert h4.cursor.seq == 3
+    assert status_msg == "status: playing | track t2 | volume 100% | repeat off | shuffle off | queue 2"
+
+    // Prev returns to index 0 and resets position: seq 4.
+    let (h5, prev_msg) = execute_cli(move h4, preet_cli.CliCommand.Prev)?
+    assert prev_msg == "ok: prev"
+    assert h5.cursor.seq == 4
+    assert h5.player.queue.snapshot.current_index == .Some(0)
+    assert h5.player.pos_ms == 0
+
+    // Volume then SeekMs apply in order: seq 5, 6.
+    let (h6, vol_msg) = execute_cli(move h5, preet_cli.CliCommand.Volume { pct: 35 })?
+    assert vol_msg == "ok: volume 35%"
+    assert h6.cursor.seq == 5
+    assert h6.player.volume_pct == 35
+
+    let (h7, seek_msg) = execute_cli(move h6, preet_cli.CliCommand.SeekMs { pos_ms: 12_345 })?
+    assert seek_msg == "ok: seek 12345ms"
+    assert h7.cursor.seq == 6
+    assert h7.player.pos_ms == 12_345
+
+    // Read-only QueueList does not bump seq.
+    let (h8, list_msg) = execute_cli(move h7, preet_cli.CliCommand.QueueList)?
+    assert list_msg == "queue: 2 items"
+    assert h8.cursor.seq == 6
+
+    // Pause then Toggle: seq 7, 8.
+    let (h9, pause_msg) = execute_cli(move h8, preet_cli.CliCommand.Pause)?
+    assert pause_msg == "ok: pause"
+    assert h9.cursor.seq == 7
+    assert h9.player.status == .Paused
+
+    let (h10, toggle_msg) = execute_cli(move h9, preet_cli.CliCommand.Toggle)?
+    assert toggle_msg == "ok: play"
+    assert h10.cursor.seq == 8
+    assert h10.player.status == .Playing
+
+    // QueueClear advances seq 8 -> 9 and queue_rev 2 -> 3.
+    let (h11, clear_msg) = execute_cli(move h10, preet_cli.CliCommand.QueueClear)?
+    assert clear_msg == "ok: queue clear"
+    assert h11.cursor.seq == 9
+    assert h11.cursor.queue_rev == 3
+    assert h11.player.queue.snapshot.entries.len() == 0
+    assert h11.player.queue.snapshot.current_index == .None
+
+    // Next on an empty queue still bumps seq once and reports end-of-queue.
+    let (h12, empty_next_msg) = execute_cli(move h11, preet_cli.CliCommand.Next)?
+    assert empty_next_msg == "ok: next (end of queue)"
+    assert h12.cursor.seq == 10
+    assert h12.cursor.queue_rev == 3
+    assert h12.player.queue.snapshot.current_index == .None
+
+    // Final Status reflects the cleared queue and preserved volume/status.
+    let (h13, final_status) = execute_cli(move h12, preet_cli.CliCommand.Status)?
+    assert h13.cursor.seq == 10
+    assert final_status == "status: playing | volume 35% | repeat off | shuffle off | queue 0"
+}
+
+test "invalid and malformed CLI input fails typed without corrupting host state" {
+    let booted = provide { preet_db_schema.MigrationRunner.DryRun } {
+        init_storage(move DaemonHost.new())?
+    }
+    let rev = booted.cursor.queue_rev
+    let h1 = apply_queue_mutation(
+        move booted,
+        preet_contract.QueueMutation.SetQueue {
+            expected_queue_rev: rev,
+            tracks: [test_track("t1", "One"), test_track("t2", "Two")],
+            start_index: 0,
+        },
+        rev,
+    )?
+    let (h2, _) = execute_cli(move h1, preet_cli.CliCommand.Play)?
+    assert h2.cursor.seq == 2
+    assert h2.cursor.queue_rev == 2
+    assert h2.player.status == .Playing
+    assert h2.player.volume_pct == 100
+    assert h2.player.queue.snapshot.entries.len() == 2
+
+    // A batch of malformed argv slices must all reject with typed ParseErr fields.
+    assert parse_rejects(["destroy"], "command")
+    assert parse_rejects(["play", "extra"], "play")
+    assert parse_rejects(["seek"], "seek")
+    assert parse_rejects(["seek", "-5"], "seek")
+    assert parse_rejects(["seek", "not-a-number"], "seek")
+    assert parse_rejects(["volume"], "volume")
+    assert parse_rejects(["volume", "201"], "volume")
+    assert parse_rejects(["volume", "abc"], "volume")
+    assert parse_rejects(["volume", "100", "extra"], "volume")
+    assert parse_rejects(["queue", "shuffle"], "queue")
+    assert parse_rejects(["theme", "set"], "theme")
+    assert parse_rejects(["theme", "set", "BadUpperCase"], "theme")
+    assert parse_rejects(["theme", "palette", "neon"], "palette")
+
+    // Host state and cursor are untouched by rejected input.
+    assert h2.cursor.seq == 2
+    assert h2.cursor.queue_rev == 2
+    assert h2.cursor.epoch == 1
+    assert h2.player.status == .Playing
+    assert h2.player.volume_pct == 100
+    assert h2.player.pos_ms == 0
+    assert h2.player.queue.snapshot.entries.len() == 2
+    assert h2.player.queue.snapshot.current_index == .Some(0)
+
+    // The same host still accepts a valid command from an uninterrupted cursor.
+    let (h3, pause_msg) = execute_cli(move h2, preet_cli.CliCommand.Pause)?
+    assert pause_msg == "ok: pause"
+    assert h3.cursor.seq == 3
+    assert h3.player.status == .Paused
+
+    // A stale queue mutation is fenced with QueueRevisionConflict rather than
+    // partially applying against the current session revision.
+    let stale_rejected = try {
+        let _ = apply_queue_mutation(
+            move h3,
+            preet_contract.QueueMutation.Clear { expected_queue_rev: rev },
+            rev,
+        )?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert stale_rejected
+}
+
+test "clean restart re-bootstraps a fresh host and fences stale session revisions" {
+    // Session 1 accumulates cursor, queue, playback, volume, and seek state.
+    let booted = provide { preet_db_schema.MigrationRunner.DryRun } {
+        init_storage(move DaemonHost.new())?
+    }
+    let rev = booted.cursor.queue_rev
+    let h1 = apply_queue_mutation(
+        move booted,
+        preet_contract.QueueMutation.SetQueue {
+            expected_queue_rev: rev,
+            tracks: [test_track("t1", "One"), test_track("t2", "Two")],
+            start_index: 0,
+        },
+        rev,
+    )?
+    let (h2, _) = execute_cli(move h1, preet_cli.CliCommand.Play)?
+    let (h3, _) = execute_cli(move h2, preet_cli.CliCommand.Volume { pct: 73 })?
+    let (h4, _) = execute_cli(move h3, preet_cli.CliCommand.SeekMs { pos_ms: 9_000 })?
+    let old_cursor = h4.cursor
+    assert old_cursor.epoch == 1
+    assert old_cursor.seq == 4
+    assert old_cursor.queue_rev == 2
+
+    // Crash/stop discards h4; a restarted host starts from an uninitialized clean state.
+    let fresh0 = DaemonHost.new()
+    assert fresh0.db_version == 0
+    assert fresh0.cursor.epoch == 1
+    assert fresh0.cursor.seq == 0
+    assert fresh0.cursor.queue_rev == 1
+    assert fresh0.player.status == .Stopped
+    assert fresh0.player.pos_ms == 0
+    assert fresh0.player.volume_pct == preet_player.DEFAULT_VOLUME_PCT
+    assert fresh0.player.queue.snapshot.entries.len() == 0
+    assert fresh0.player.queue.snapshot.current_index == .None
+
+    // Re-bootstrap runs migrations and starts a clean baseline at seq 0.
+    let fresh = provide { preet_db_schema.MigrationRunner.DryRun } {
+        init_storage(move fresh0)?
+    }
+    assert fresh.db_version == preet_db_schema.SCHEMA_VERSION
+    assert fresh.cursor.seq == 0
+    assert fresh.cursor.queue_rev == 1
+    assert fresh.player.queue.snapshot.entries.len() == 0
+
+    // Re-bootstrapping an already migrated session is idempotent and preserves state.
+    let (fresh_playing, _) = execute_cli(move fresh, preet_cli.CliCommand.Play)?
+    assert fresh_playing.cursor.seq == 1
+    let re_booted = provide { preet_db_schema.MigrationRunner.DryRun } {
+        init_storage(move fresh_playing)?
+    }
+    assert re_booted.db_version == preet_db_schema.SCHEMA_VERSION
+    assert re_booted.cursor.seq == 1
+    assert re_booted.cursor.queue_rev == 1
+    assert re_booted.player.status == .Playing
+
+    // Revision from the previous session (queue_rev 2) must not match the restarted host.
+    let stale_rejected = try {
+        let _ = apply_queue_mutation(
+            move re_booted,
+            preet_contract.QueueMutation.Clear { expected_queue_rev: old_cursor.queue_rev },
+            old_cursor.queue_rev,
+        )?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert stale_rejected
+
+    // A second fresh bootstrap is fully usable from seq 1.
+    let restarted = provide { preet_db_schema.MigrationRunner.DryRun } {
+        init_storage(move DaemonHost.new())?
+    }
+    let (r1, vol_msg) = execute_cli(move restarted, preet_cli.CliCommand.Volume { pct: 50 })?
+    assert vol_msg == "ok: volume 50%"
+    assert r1.cursor.seq == 1
+    assert r1.cursor.queue_rev == 1
+    assert r1.player.volume_pct == 50
+    assert r1.db_version == preet_db_schema.SCHEMA_VERSION
+}
+
+test "status summaries are zero-secret and omit track metadata payloads" {
+    let booted = provide { preet_db_schema.MigrationRunner.DryRun } {
+        init_storage(move DaemonHost.new())?
+    }
+    let rev = booted.cursor.queue_rev
+    // Even a hostile track title must never surface in status output.
+    let t = test_track("trk_42", "SAPISID=TOPSECRET cookie=COOKIE123 po_token=POTOKEN456")
+    let h1 = apply_queue_mutation(
+        move booted,
+        preet_contract.QueueMutation.SetQueue {
+            expected_queue_rev: rev,
+            tracks: [t],
+            start_index: 0,
+        },
+        rev,
+    )?
+    let (h2, _) = execute_cli(move h1, preet_cli.CliCommand.Play)?
+    let (h3, summary) = execute_cli(move h2, preet_cli.CliCommand.Status)?
+
+    // Read-only status, stable exact shape.
+    assert h3.cursor.seq == 2
+    assert summary == "status: playing | track trk_42 | volume 100% | repeat off | shuffle off | queue 1"
+
+    // No credential material, URLs, or track metadata payload leaks.
+    assert !summary.contains("TOPSECRET")
+    assert !summary.contains("COOKIE123")
+    assert !summary.contains("POTOKEN456")
+    assert !summary.contains("SAPISID")
+    assert !summary.contains("sapisid")
+    assert !summary.contains("cookie")
+    assert !summary.contains("COOKIE")
+    assert !summary.contains("token")
+    assert !summary.contains("TOKEN")
+    assert !summary.contains("Bearer")
+    assert !summary.contains("Authorization")
+    assert !summary.contains("api_key")
+    assert !summary.contains("https://")
+    assert !summary.contains("http://")
+    assert !summary.contains("sig=")
+    assert !summary.contains("\n")
+
+    // The hostile title itself never appears; only the stable track id does.
+    assert !summary.contains("po_token")
+    assert !summary.contains("cookie=")
+
+    // Paused summary keeps the same secret-free invariants.
+    let (h4, _) = execute_cli(move h3, preet_cli.CliCommand.Pause)?
+    let (_, paused_summary) = execute_cli(move h4, preet_cli.CliCommand.Status)?
+    assert paused_summary == "status: paused | track trk_42 | volume 100% | repeat off | shuffle off | queue 1"
+    assert !paused_summary.contains("TOPSECRET")
+    assert !paused_summary.contains("COOKIE123")
+    assert !paused_summary.contains("POTOKEN456")
+    assert !paused_summary.contains("\n")
+}

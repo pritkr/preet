@@ -1,0 +1,598 @@
+namespace preet_transport;
+
+test "plan_range_request clamps chunk size and handles EOF" {
+    let first_ok: bool = try {
+        let r: ByteRange = plan_range_request(0, 1000, 256)?
+        assert r.start == 0 && r.end_inclusive == 255
+        let last: ByteRange = plan_range_request(900, 1000, 256)?
+        assert last.start == 900 && last.end_inclusive == 999
+        let clamped: ByteRange = plan_range_request(0, 5_000_000, 10_000_000)?
+        assert clamped.start == 0 && clamped.end_inclusive == MAX_CHUNK_BYTES - 1
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert first_ok
+}
+
+test "plan_range_request avoids overflow near u64 MAX and rejects invalid bounds" {
+    let near_max: u64 = std.u64.MAX - 10
+    let ok: bool = try {
+        let r: ByteRange = plan_range_request(near_max, std.u64.MAX, 1024)?
+        assert r.start == near_max && r.end_inclusive == std.u64.MAX - 1
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert ok
+
+    let past_eof: bool = try {
+        let _ = plan_range_request(100, 100, 64)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .RangeRejected,
+    }
+    assert past_eof
+
+    let zero_total: bool = try {
+        let _ = plan_range_request(0, 0, 64)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .RangeRejected,
+    }
+    assert zero_total
+
+    let zero_chunk: bool = try {
+        let _ = plan_range_request(0, 100, 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .RangeRejected,
+    }
+    assert zero_chunk
+}
+
+test "format_range_header emits standard HTTP byte range" {
+    let hdr: str = format_range_header(ByteRange { start: 1024, end_inclusive: 2047 })
+    assert hdr == "bytes=1024-2047"
+}
+
+test "parse_content_range accepts valid forms and rejects malformed values" {
+    let valid_known: bool = try {
+        let cr: ContentRange = parse_content_range("bytes 0-99/1000")?
+        assert cr.start == 0 && cr.end_inclusive == 99
+        match cr.total {
+            .Some(t) => assert t == 1000,
+            .None => assert false,
+        }
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert valid_known
+
+    let valid_unknown: bool = try {
+        let cr: ContentRange = parse_content_range("  bytes 50 - 99 / *  ")?
+        assert cr.start == 50 && cr.end_inclusive == 99 && cr.total.is_none()
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert valid_unknown
+
+    let bad_inputs: Vec<str> = [
+        "",
+        "items 0-10/20",
+        "bytes 0-10",
+        "bytes 10-5/20",
+        "bytes 0-20/20",
+        "bytes a-10/20",
+        "bytes 0-10/0",
+        "bytes 0-99999999999999999999999999/*",
+    ]
+    for i in 0..bad_inputs.len() {
+        let rejected: bool = try {
+            let _ = parse_content_range(bad_inputs[i])?
+            false
+        } catch {
+            TransportErr { kind, message, .. } => {
+                kind == .RangeRejected && !message.contains("items") && !message.contains("99999999")
+            },
+        }
+        assert rejected
+    }
+}
+
+test "decode_varint decodes valid values and rejects truncated or overflowing bytes" {
+    let single_ok: bool = try {
+        let v: VarintDecoded = decode_varint_u32([42], 0)?
+        assert v.value == 42 && v.bytes_read == 1
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert single_ok
+
+    let multi_ok: bool = try {
+        let v: VarintDecoded = decode_varint_u32([0xAC, 0x02], 0)?
+        assert v.value == 300 && v.bytes_read == 2
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert multi_ok
+
+    let truncated: bool = try {
+        let _ = decode_varint_u64([0x80], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert truncated
+
+    let overflow_u64: bool = try {
+        let _ = decode_varint_u64([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert overflow_u64
+
+    let overflow_u32: bool = try {
+        let _ = decode_varint_u32([0xFF, 0xFF, 0xFF, 0xFF, 0x10], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert overflow_u32
+}
+
+test "parse_ump_part_header validates bounds and rejects oversized parts" {
+    // part_type = 20 (0x14), size = 300 (0xAC, 0x02)
+    let ok: bool = try {
+        let hdr: UmpPartHeader = parse_ump_part_header([0x14, 0xAC, 0x02], 0)?
+        assert hdr.part_type == 20 && hdr.size == 300 && hdr.header_len == 3
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert ok
+
+    // part_type = 1, size = 1_048_577 (0x81, 0x80, 0x40) > MAX_UMP_PART_BYTES
+    let oversized: bool = try {
+        let _ = parse_ump_part_header([0x01, 0x81, 0x80, 0x40], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert oversized
+}
+
+test "sabr_advance tracks offset, detects EOF, and rejects post-EOF or oversized progress" {
+    let s0: SabrState = sabr_init(.Some(500))
+    let progressed: bool = try {
+        let s1: SabrState = sabr_advance(s0, 200, false)?
+        assert s1.seq == 1 && s1.byte_offset == 200 && !s1.eof
+        let s2: SabrState = sabr_advance(s1, 300, false)?
+        assert s2.seq == 2 && s2.byte_offset == 500 && s2.eof
+        let past_eof: bool = try {
+            let _ = sabr_advance(s2, 1, false)?
+            false
+        } catch {
+            TransportErr { kind, .. } => kind == .SabrRequired,
+        }
+        assert past_eof
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert progressed
+}
+
+test "redact_stream_ref never leaks URLs, tokens, or cookies" {
+    let secret: str = "https://example.invalid/videoplayback?sig=TOPSECRET&pot=POTOKEN123&cookie=SAPISID=ABC"
+    let r1: str = redact_stream_ref(.DirectRange, secret)
+    assert r1 == "direct_range:<redacted>"
+    assert !r1.contains("TOPSECRET") && !r1.contains("POTOKEN123") && !r1.contains("SAPISID")
+    let r2: str = redact_stream_ref(.SabrUmp, "")
+    assert r2 == "sabr_ump:<empty>"
+}
+
+test "DirectRange maps 403 and 416 failures to typed contract errors" {
+    let forbidden: TransportErr = transport_err(.Forbidden, 403, "range request forbidden")
+    let contract_forbidden: preet_contract.StreamErr = to_contract_err(forbidden)
+    assert contract_forbidden.kind == .Forbidden
+    assert contract_forbidden.http_status == 403
+    assert contract_forbidden.message == "range request forbidden"
+
+    let unsatisfiable: TransportErr = transport_err(.RangeRejected, 416, "range not satisfiable")
+    let contract_416: preet_contract.StreamErr = to_contract_err(unsatisfiable)
+    assert contract_416.kind == .RangeRejected
+    assert contract_416.http_status == 416
+
+    // A 416 response carries "Content-Range: bytes */TOTAL", which must be rejected
+    // without trapping or echoing raw header text.
+    let star_range: bool = try {
+        let _ = parse_content_range("bytes */1000")?
+        false
+    } catch {
+        TransportErr { kind, message, .. } => {
+            kind == .RangeRejected && !message.contains("bytes") && !message.contains("1000")
+        },
+    }
+    assert star_range
+
+    // 403 responses can carry a signed URL; redaction must never expose it.
+    let redacted: str = redact_stream_ref(.DirectRange, "https://cdn.invalid/v?sig=SECRET403")
+    assert redacted == "direct_range:<redacted>"
+}
+
+test "DirectRange resumes from partial Content-Range without re-fetching" {
+    let resumed: bool = try {
+        let cr: ContentRange = parse_content_range("bytes 0-255/1000")?
+        assert cr.start == 0 && cr.end_inclusive == 255
+        let total: u64 = match cr.total {
+            .Some(t) => t,
+            .None => 0,
+        }
+        assert total == 1000
+        let resume_at: u64 = cr.end_inclusive + 1
+        assert resume_at == 256
+        let next: ByteRange = plan_range_request(resume_at, total, 256)?
+        assert next.start == 256 && next.end_inclusive == 511
+        assert format_range_header(next) == "bytes=256-511"
+
+        let tail_cr: ContentRange = parse_content_range("bytes 900-999/1000")?
+        let tail_resume: u64 = tail_cr.end_inclusive + 1
+        assert tail_resume == 1000
+        let past_end: bool = try {
+            let _ = plan_range_request(tail_resume, total, 256)?
+            false
+        } catch {
+            TransportErr { kind, .. } => kind == .RangeRejected,
+        }
+        assert past_end
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert resumed
+
+    let unknown_total: bool = try {
+        let cr: ContentRange = parse_content_range("bytes 0-99/*")?
+        assert cr.total.is_none()
+        let resume_at: u64 = cr.end_inclusive + 1
+        let next: ByteRange = plan_range_request(resume_at, 1000, 100)?
+        assert next.start == 100 && next.end_inclusive == 199
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert unknown_total
+}
+
+test "DirectRange rejects zero-length and inverted ranges without trapping" {
+    let single_byte: bool = try {
+        let cr: ContentRange = parse_content_range("bytes 0-0/1")?
+        assert cr.start == 0 && cr.end_inclusive == 0
+        match cr.total {
+            .Some(t) => assert t == 1,
+            .None => assert false,
+        }
+        let only: ByteRange = plan_range_request(0, 1, 64)?
+        assert only.start == 0 && only.end_inclusive == 0
+        assert format_range_header(only) == "bytes=0-0"
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert single_byte
+
+    let invalid_headers: Vec<str> = [
+        "bytes 0--1/10",
+        "bytes -1-5/10",
+        "bytes -0-0/10",
+        "bytes 5-4/10",
+        "bytes 0-0/0",
+        "bytes */0",
+        "bytes /10",
+        "bytes 0-10/",
+        "bytes 0-10/-1",
+        "bytes 0-10/18446744073709551616",
+    ]
+    for i in 0..invalid_headers.len() {
+        let rejected: bool = try {
+            let _ = parse_content_range(invalid_headers[i])?
+            false
+        } catch {
+            TransportErr { kind, .. } => kind == .RangeRejected,
+        }
+        assert rejected
+    }
+
+    provide { StreamSource.Empty } {
+        let empty_ok: bool = try {
+            let chunk: Vec<u8> = StreamSource.fetch_chunk(ByteRange { start: 0, end_inclusive: 0 })?
+            assert chunk.is_empty()
+            true
+        } catch {
+            TransportErr { .. } => false,
+        }
+        assert empty_ok
+
+        let inverted_huge: bool = try {
+            let _ = StreamSource.fetch_chunk(ByteRange { start: std.u64.MAX, end_inclusive: 0 })?
+            false
+        } catch {
+            TransportErr { kind, .. } => kind == .RangeRejected,
+        }
+        assert inverted_huge
+        StreamSource.close()
+    }
+}
+
+test "DirectRange handles huge offsets near u64 MAX without overflow" {
+    let last_byte: bool = try {
+        let r: ByteRange = plan_range_request(std.u64.MAX - 1, std.u64.MAX, 1024)?
+        assert r.start == std.u64.MAX - 1 && r.end_inclusive == std.u64.MAX - 1
+        assert format_range_header(r) == "bytes=18446744073709551614-18446744073709551614"
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert last_byte
+
+    let tail_clamped: bool = try {
+        let start: u64 = std.u64.MAX - 4096
+        let r: ByteRange = plan_range_request(start, std.u64.MAX, MAX_CHUNK_BYTES)?
+        assert r.start == start && r.end_inclusive == std.u64.MAX - 1
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert tail_clamped
+
+    let huge_content_range: bool = try {
+        let cr: ContentRange = parse_content_range("bytes 0-0/18446744073709551615")?
+        match cr.total {
+            .Some(t) => assert t == std.u64.MAX,
+            .None => assert false,
+        }
+        let near_end: ContentRange =
+            parse_content_range("bytes 18446744073709551614-18446744073709551614/18446744073709551615")?
+        assert near_end.start == std.u64.MAX - 1 && near_end.end_inclusive == std.u64.MAX - 1
+        let resume_at: u64 = near_end.end_inclusive + 1
+        assert resume_at == std.u64.MAX
+        let past: bool = try {
+            let _ = plan_range_request(resume_at, std.u64.MAX, 16)?
+            false
+        } catch {
+            TransportErr { kind, .. } => kind == .RangeRejected,
+        }
+        assert past
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert huge_content_range
+}
+
+test "SabrUmp rejects truncated varints and empty buffers with typed errors" {
+    let empty_u64: bool = try {
+        let _ = decode_varint_u64([], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert empty_u64
+
+    let empty_u32: bool = try {
+        let _ = decode_varint_u32([], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert empty_u32
+
+    let empty_header: bool = try {
+        let _ = parse_ump_part_header([], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert empty_header
+
+    let truncated_one: bool = try {
+        let _ = decode_varint_u64([0x80], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert truncated_one
+
+    let truncated_two: bool = try {
+        let _ = decode_varint_u32([0x80, 0x80], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert truncated_two
+
+    // Offset at or past the buffer end must fail, never read out of bounds.
+    let at_end: bool = try {
+        let _ = decode_varint_u64([0x01], 1)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert at_end
+
+    let past_end: bool = try {
+        let _ = decode_varint_u32([0x01], 99)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert past_end
+
+    // Header with a present part_type but truncated/continuation-only size varint.
+    let header_missing_size: bool = try {
+        let _ = parse_ump_part_header([0x14], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert header_missing_size
+
+    let header_truncated_size: bool = try {
+        let _ = parse_ump_part_header([0x14, 0xAC], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert header_truncated_size
+
+    let header_long_size: bool = try {
+        let _ = parse_ump_part_header([0x14, 0x80, 0x80], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert header_long_size
+}
+
+test "SabrUmp rejects malformed part headers and accepts boundary sizes" {
+    let exact_max: bool = try {
+        // part_type = 1, size = 1_048_576 (0x80, 0x80, 0x40)
+        let hdr: UmpPartHeader = parse_ump_part_header([0x01, 0x80, 0x80, 0x40], 0)?
+        assert hdr.part_type == 1 && hdr.size == 1_048_576
+        assert hdr.header_len == 4
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert exact_max
+
+    let zero_size: bool = try {
+        let hdr: UmpPartHeader = parse_ump_part_header([0x14, 0x00], 0)?
+        assert hdr.part_type == 20 && hdr.size == 0 && hdr.header_len == 2
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert zero_size
+
+    // size = 1_048_577 > MAX_UMP_PART_BYTES
+    let oversized_boundary: bool = try {
+        let _ = parse_ump_part_header([0x01, 0x81, 0x80, 0x40], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert oversized_boundary
+
+    let size_overflows_u32: bool = try {
+        let _ = parse_ump_part_header([0x14, 0xFF, 0xFF, 0xFF, 0xFF, 0x10], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert size_overflows_u32
+
+    let type_overflows_u32: bool = try {
+        let _ = parse_ump_part_header([0xFF, 0xFF, 0xFF, 0xFF, 0x10, 0x00], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert type_overflows_u32
+
+    let type_exceeds_u32: bool = try {
+        let _ = parse_ump_part_header([0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x00], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert type_exceeds_u32
+}
+
+test "SabrUmp skips unknown part ids by declared size" {
+    // Unknown part_type = 127, size = 3, payload "abc", followed by known part 20 size 0.
+    let buf: Vec<u8> = [0x7F, 0x03, 65, 66, 67, 0x14, 0x00]
+    let skipped: bool = try {
+        let hdr: UmpPartHeader = parse_ump_part_header(buf, 0)?
+        assert hdr.part_type == 127 && hdr.size == 3 && hdr.header_len == 2
+        let next_offset: u64 = hdr.header_len + hdr.size.to_u64()
+        assert next_offset == 5 && next_offset < buf.len()
+        let next: UmpPartHeader = parse_ump_part_header(buf, next_offset)?
+        assert next.part_type == 20 && next.size == 0 && next.header_len == 2
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert skipped
+
+    let zero_payload_unknown: bool = try {
+        let buf: Vec<u8> = [0x7F, 0x00]
+        let hdr: UmpPartHeader = parse_ump_part_header(buf, 0)?
+        assert hdr.part_type == 127 && hdr.size == 0
+        let next_offset: u64 = hdr.header_len + hdr.size.to_u64()
+        assert next_offset == buf.len()
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert zero_payload_unknown
+
+    let empty_payload: bool = try {
+        let hdr: UmpPartHeader = parse_ump_part_header([0x00, 0x00], 0)?
+        assert hdr.part_type == 0 && hdr.size == 0 && hdr.header_len == 2
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert empty_payload
+}
+
+test "SabrUmp advances empty parts and rejects oversized progress without trapping" {
+    let zero_part: bool = try {
+        let s0: SabrState = sabr_init(.Some(0))
+        let s1: SabrState = sabr_advance(s0, 0, false)?
+        assert s1.seq == 1 && s1.byte_offset == 0 && s1.eof
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert zero_part
+
+    let oversized: bool = try {
+        let s0: SabrState = sabr_init(.None)
+        let _ = sabr_advance(s0, MAX_UMP_PART_BYTES + 1, false)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert oversized
+}
+
+test "StreamSource.Empty returns empty chunks, no duration, and rejects inverted range" {
+    provide { StreamSource.Empty } {
+        let ok: bool = try {
+            let chunk: Vec<u8> = StreamSource.fetch_chunk(ByteRange { start: 0, end_inclusive: 63 })?
+            assert chunk.is_empty()
+            true
+        } catch {
+            TransportErr { .. } => false,
+        }
+        assert ok
+        assert StreamSource.duration_ms().is_none()
+        StreamSource.close()
+
+        let rejected: bool = try {
+            let _ = StreamSource.fetch_chunk(ByteRange { start: 10, end_inclusive: 5 })?
+            false
+        } catch {
+            TransportErr { kind, .. } => kind == .RangeRejected,
+        }
+        assert rejected
+    }
+}

@@ -1,0 +1,695 @@
+namespace preet_queue;
+
+pub const LOOKAHEAD_TRACKS: u64 = 3
+
+pub struct QueueEngine {
+    pub snapshot: preet_contract.QueueSnapshot,
+    pub next_item_id: u64,
+}
+
+pub fn QueueEngine.new() -> QueueEngine {
+    QueueEngine {
+        snapshot: preet_contract.QueueSnapshot {
+            queue_rev: 1,
+            current_index: .None,
+            entries: [],
+        },
+        next_item_id: 1,
+    }
+}
+
+priv fn alloc_item_id(mut engine: QueueEngine) -> u64 fails { preet_contract.IpcErr } {
+    if engine.next_item_id == std.u64.MAX {
+        fail preet_contract.IpcErr {
+            kind: .QueueRevisionConflict,
+            message: "queue item_id space exhausted",
+        }
+    }
+    let id = engine.next_item_id
+    engine.next_item_id = id + 1
+    id
+}
+
+priv fn check_rev(engine: QueueEngine, expected: u64) -> () fails { preet_contract.IpcErr } {
+    if expected != engine.snapshot.queue_rev {
+        fail preet_contract.IpcErr {
+            kind: .QueueRevisionConflict,
+            message: "expected_queue_rev does not match current queue_rev",
+        }
+    }
+}
+
+priv fn bump_rev(mut engine: QueueEngine) -> u64 {
+    let next = if engine.snapshot.queue_rev == std.u64.MAX {
+        engine.snapshot.queue_rev
+    } else {
+        engine.snapshot.queue_rev + 1
+    }
+    engine.snapshot.queue_rev = next
+    next
+}
+
+priv fn find_item(entries: Vec<preet_contract.QueueEntry>, item_id: u64) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].item_id == item_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn make_entries(
+    mut engine: QueueEngine,
+    move tracks: Vec<preet_contract.Track>,
+    added_by_user: bool,
+) -> Vec<preet_contract.QueueEntry> fails { preet_contract.IpcErr } {
+    if tracks.len() > std.u64.MAX - engine.next_item_id {
+        fail preet_contract.IpcErr {
+            kind: .QueueRevisionConflict,
+            message: "queue item_id space exhausted",
+        }
+    }
+    let out: Vec<preet_contract.QueueEntry> = Vec.with_capacity(tracks.len())
+    for t in move tracks {
+        let id = alloc_item_id(mut engine)?
+        out.push(preet_contract.QueueEntry {
+            item_id: id,
+            track: t,
+            added_by_user,
+        })
+    }
+    out
+}
+
+priv fn insert_at(
+    entries: Vec<preet_contract.QueueEntry>,
+    index: u64,
+    move inserted: Vec<preet_contract.QueueEntry>,
+) -> Vec<preet_contract.QueueEntry> {
+    let pos = std.num.min(index, entries.len())
+    let out: Vec<preet_contract.QueueEntry> = Vec.with_capacity(entries.len() + inserted.len())
+    for i in 0..pos {
+        out.push(entries[i].clone())
+    }
+    for e in move inserted {
+        out.push(e)
+    }
+    for i in pos..entries.len() {
+        out.push(entries[i].clone())
+    }
+    out
+}
+
+/// Applies one revision-fenced queue mutation and returns the new queue_rev.
+pub fn apply_mutation(
+    mut engine: QueueEngine,
+    move mutation: preet_contract.QueueMutation,
+) -> u64 fails { preet_contract.IpcErr } {
+    match move mutation {
+        .SetQueue { expected_queue_rev, tracks, start_index } => {
+            check_rev(engine, expected_queue_rev)?
+            let entries = make_entries(mut engine, move tracks, false)?
+            let cur: Option<u64> = if entries.is_empty() {
+                .None
+            } else {
+                .Some(std.num.min(start_index, entries.len() - 1))
+            }
+            engine.snapshot.entries = entries
+            engine.snapshot.current_index = cur
+            bump_rev(mut engine)
+        },
+        .Append { expected_queue_rev, tracks } => {
+            check_rev(engine, expected_queue_rev)?
+            let added = make_entries(mut engine, move tracks, true)?
+            let was_empty = engine.snapshot.entries.is_empty()
+            for e in move added {
+                engine.snapshot.entries.push(e)
+            }
+            if was_empty && !engine.snapshot.entries.is_empty() {
+                engine.snapshot.current_index = .Some(0)
+            }
+            bump_rev(mut engine)
+        },
+        .PlayNext { expected_queue_rev, tracks } => {
+            check_rev(engine, expected_queue_rev)?
+            let added = make_entries(mut engine, move tracks, true)?
+            let insert_pos = match engine.snapshot.current_index {
+                .Some(cur) => if cur < engine.snapshot.entries.len() {
+                    cur + 1
+                } else {
+                    engine.snapshot.entries.len()
+                },
+                .None => 0,
+            }
+            let was_empty = engine.snapshot.entries.is_empty()
+            engine.snapshot.entries = insert_at(engine.snapshot.entries, insert_pos, move added)
+            if was_empty && !engine.snapshot.entries.is_empty() {
+                engine.snapshot.current_index = .Some(0)
+            }
+            bump_rev(mut engine)
+        },
+        .Remove { expected_queue_rev, item_id } => {
+            check_rev(engine, expected_queue_rev)?
+            let .Some(idx) = find_item(engine.snapshot.entries, item_id) else {
+                fail preet_contract.IpcErr {
+                    kind: .QueueRevisionConflict,
+                    message: "queue item_id not found",
+                }
+            }
+            let next_entries: Vec<preet_contract.QueueEntry> = Vec.with_capacity(engine.snapshot.entries.len() - 1)
+            for i in 0..engine.snapshot.entries.len() {
+                if i != idx {
+                    next_entries.push(engine.snapshot.entries[i].clone())
+                }
+            }
+            let next_cur: Option<u64> = if next_entries.is_empty() {
+                .None
+            } else {
+                match engine.snapshot.current_index {
+                    .Some(cur) => if idx < cur {
+                        .Some(std.num.min(cur - 1, next_entries.len() - 1))
+                    } else if idx == cur {
+                        .Some(std.num.min(cur, next_entries.len() - 1))
+                    } else {
+                        .Some(cur)
+                    },
+                    .None => .None,
+                }
+            }
+            engine.snapshot.entries = next_entries
+            engine.snapshot.current_index = next_cur
+            bump_rev(mut engine)
+        },
+        .Move { expected_queue_rev, item_id, to_index } => {
+            check_rev(engine, expected_queue_rev)?
+            let .Some(from_idx) = find_item(engine.snapshot.entries, item_id) else {
+                fail preet_contract.IpcErr {
+                    kind: .QueueRevisionConflict,
+                    message: "queue item_id not found",
+                }
+            }
+            let max_idx = engine.snapshot.entries.len() - 1
+            let dst = std.num.min(to_index, max_idx)
+            if from_idx == dst {
+                return bump_rev(mut engine)
+            }
+            let moved = engine.snapshot.entries[from_idx].clone()
+            let cur_id: Option<u64> = match engine.snapshot.current_index {
+                .Some(cur) => if cur < engine.snapshot.entries.len() {
+                    .Some(engine.snapshot.entries[cur].item_id)
+                } else {
+                    .None
+                },
+                .None => .None,
+            }
+            let without: Vec<preet_contract.QueueEntry> = Vec.with_capacity(max_idx)
+            for i in 0..engine.snapshot.entries.len() {
+                if i != from_idx {
+                    without.push(engine.snapshot.entries[i].clone())
+                }
+            }
+            let reordered = insert_at(without, dst, [moved])
+            engine.snapshot.current_index = match cur_id {
+                .Some(id) => find_item(reordered, id),
+                .None => .None,
+            }
+            engine.snapshot.entries = reordered
+            bump_rev(mut engine)
+        },
+        .JumpTo { expected_queue_rev, item_id } => {
+            check_rev(engine, expected_queue_rev)?
+            let .Some(idx) = find_item(engine.snapshot.entries, item_id) else {
+                fail preet_contract.IpcErr {
+                    kind: .QueueRevisionConflict,
+                    message: "queue item_id not found",
+                }
+            }
+            engine.snapshot.current_index = .Some(idx)
+            bump_rev(mut engine)
+        },
+        .Clear { expected_queue_rev } => {
+            check_rev(engine, expected_queue_rev)?
+            engine.snapshot.entries = []
+            engine.snapshot.current_index = .None
+            bump_rev(mut engine)
+        },
+    }
+}
+
+priv fn prng_next(state: u64) -> u64 {
+    let x = if state == 0 { 1 } else { state }
+    let y = x ^ (x << 13)
+    let z = y ^ (y >> 7)
+    z ^ (z << 17)
+}
+
+/// Shuffles queue entries deterministically while keeping the current entry pinned
+/// at its current index. Returns the resulting queue_rev (unchanged for <= 1 entry).
+pub fn shuffle_queue(mut engine: QueueEngine, seed: u64) -> u64 {
+    let n = engine.snapshot.entries.len()
+    if n <= 1 {
+        return engine.snapshot.queue_rev
+    }
+    let pinned: Option<u64> = match engine.snapshot.current_index {
+        .Some(cur) => if cur < n { .Some(cur) } else { .None },
+        .None => .None,
+    }
+    let pool: Vec<preet_contract.QueueEntry> = Vec.with_capacity(n)
+    match pinned {
+        .Some(p) => {
+            for i in 0..n {
+                if i != p {
+                    pool.push(engine.snapshot.entries[i].clone())
+                }
+            }
+        },
+        .None => {
+            for i in 0..n {
+                pool.push(engine.snapshot.entries[i].clone())
+            }
+        },
+    }
+    let m = pool.len()
+    let rng: u64 = if seed == 0 { 1 } else { seed }
+    if m > 1 {
+        let i: u64 = m - 1
+        while i > 0 {
+            rng = prng_next(rng)
+            let j = rng % (i + 1)
+            let tmp = pool[i].clone()
+            pool[i] = pool[j].clone()
+            pool[j] = tmp
+            i -= 1
+        }
+    }
+    let reordered: Vec<preet_contract.QueueEntry> = Vec.with_capacity(n)
+    match pinned {
+        .Some(p) => {
+            let used: u64 = 0
+            for i in 0..n {
+                if i == p {
+                    reordered.push(engine.snapshot.entries[p].clone())
+                } else {
+                    reordered.push(pool[used].clone())
+                    used += 1
+                }
+            }
+        },
+        .None => {
+            for i in 0..m {
+                reordered.push(pool[i].clone())
+            }
+        },
+    }
+    engine.snapshot.entries = reordered
+    bump_rev(mut engine)
+}
+
+/// Computes the next queue index boundary for the active RepeatMode.
+/// Empty queues always return None.
+pub fn next_index(engine: QueueEngine, repeat: preet_contract.RepeatMode) -> Option<u64> {
+    let n = engine.snapshot.entries.len()
+    if n == 0 {
+        return .None
+    }
+    let cur = match engine.snapshot.current_index {
+        .Some(idx) => idx,
+        .None => return .Some(0),
+    }
+    match repeat {
+        preet_contract.RepeatMode.One => .Some(std.num.min(cur, n - 1)),
+        preet_contract.RepeatMode.Off => {
+            if cur >= n - 1 {
+                .None
+            } else {
+                .Some(cur + 1)
+            }
+        },
+        preet_contract.RepeatMode.All => {
+            if cur >= n - 1 {
+                .Some(0)
+            } else {
+                .Some(cur + 1)
+            }
+        },
+    }
+}
+
+/// Returns up to LOOKAHEAD_TRACKS (3) upcoming queue entries after current_index.
+pub fn lookahead_entries(engine: QueueEngine) -> Vec<preet_contract.QueueEntry> {
+    let .Some(cur) = engine.snapshot.current_index else {
+        return []
+    }
+    let n = engine.snapshot.entries.len()
+    if cur >= n || cur + 1 >= n {
+        return []
+    }
+    let start = cur + 1
+    let take = std.num.min(n - start, LOOKAHEAD_TRACKS)
+    let end = start + take
+    [engine.snapshot.entries[i].clone() for i in start..end]
+}
+
+priv fn make_track(id: str, title: str) -> preet_contract.Track {
+    preet_contract.Track {
+        id: id.clone(),
+        title: title.clone(),
+        artists: [],
+        album: .None,
+        duration_ms: 180_000,
+        kind: .Song,
+        artwork_rev: 0,
+        is_explicit: false,
+        is_local: false,
+    }
+}
+
+test "queue mutations fence revisions, preserve item_id, and compute lookahead" {
+    let q = QueueEngine.new()
+    let rev = apply_mutation(mut q, .SetQueue {
+        expected_queue_rev: 1,
+        tracks: [make_track("t1", "One"), make_track("t2", "Two"), make_track("t3", "Three")],
+        start_index: 0,
+    })?
+    assert rev == 2
+    assert q.snapshot.entries.len() == 3
+    let id1 = q.snapshot.entries[0].item_id
+    let id2 = q.snapshot.entries[1].item_id
+    let id3 = q.snapshot.entries[2].item_id
+
+    // Stale revision MUST fail closed with QueueRevisionConflict.
+    let stale = try {
+        let _ = apply_mutation(mut q, .Clear { expected_queue_rev: 1 })?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict
+    }
+    assert stale
+
+    // PlayNext inserts immediately after current_index (index 1).
+    let rev3 = apply_mutation(mut q, .PlayNext {
+        expected_queue_rev: rev,
+        tracks: [make_track("t4", "Four")],
+    })?
+    assert q.snapshot.entries[1].track.id == "t4"
+    assert q.snapshot.entries[2].item_id == id2
+
+    // Lookahead is capped at 3 entries after current_index.
+    let rev4 = apply_mutation(mut q, .Append {
+        expected_queue_rev: rev3,
+        tracks: [make_track("t5", "Five")],
+    })?
+    let ahead = lookahead_entries(q)
+    assert ahead.len() == LOOKAHEAD_TRACKS
+    assert ahead[0].track.id == "t4"
+    assert ahead[1].item_id == id2
+    assert ahead[2].item_id == id3
+
+    // Move preserves current_index by following current item_id.
+    let rev5 = apply_mutation(mut q, .Move {
+        expected_queue_rev: rev4,
+        item_id: id1,
+        to_index: 2,
+    })?
+    assert q.snapshot.current_index == .Some(2)
+    assert q.snapshot.entries[2].item_id == id1
+
+    // JumpTo + Remove + Clear
+    let rev6 = apply_mutation(mut q, .JumpTo { expected_queue_rev: rev5, item_id: id2 })?
+    let rev7 = apply_mutation(mut q, .Remove { expected_queue_rev: rev6, item_id: id1 })?
+    assert q.snapshot.entries.len() == 4
+    let _ = apply_mutation(mut q, .Clear { expected_queue_rev: rev7 })?
+    assert q.snapshot.entries.is_empty()
+    assert q.snapshot.current_index.is_none()
+}
+
+priv fn make_queue_with_start(start_index: u64) -> QueueEngine fails { preet_contract.IpcErr } {
+    let q = QueueEngine.new()
+    let _ = apply_mutation(mut q, .SetQueue {
+        expected_queue_rev: 1,
+        tracks: [
+            make_track("s1", "S1"),
+            make_track("s2", "S2"),
+            make_track("s3", "S3"),
+        ],
+        start_index,
+    })?
+    q
+}
+
+test "optimistic queue_rev conflict rejection leaves queue unchanged" {
+    let q = QueueEngine.new()
+    let rev = apply_mutation(mut q, .SetQueue {
+        expected_queue_rev: 1,
+        tracks: [make_track("c1", "C1"), make_track("c2", "C2"), make_track("c3", "C3")],
+        start_index: 1,
+    })?
+    assert rev == 2
+    let before_rev = q.snapshot.queue_rev
+    let before_next_id = q.next_item_id
+    let before_cur = q.snapshot.current_index
+    let before_len = q.snapshot.entries.len()
+    let id0 = q.snapshot.entries[0].item_id
+    let id1 = q.snapshot.entries[1].item_id
+    let id2 = q.snapshot.entries[2].item_id
+
+    let stale_mutations: [preet_contract.QueueMutation] = [
+        .SetQueue {
+            expected_queue_rev: 1,
+            tracks: [make_track("x1", "X1")],
+            start_index: 0,
+        },
+        .Append {
+            expected_queue_rev: 1,
+            tracks: [make_track("x2", "X2")],
+        },
+        .PlayNext {
+            expected_queue_rev: 1,
+            tracks: [make_track("x3", "X3")],
+        },
+        .Remove { expected_queue_rev: 1, item_id: id1 },
+        .Move { expected_queue_rev: 1, item_id: id0, to_index: 2 },
+        .JumpTo { expected_queue_rev: 1, item_id: id2 },
+        .Clear { expected_queue_rev: 1 },
+    ]
+    for mutation in stale_mutations {
+        let rejected = try {
+            let owned = mutation.clone()
+            let _ = apply_mutation(mut q, move owned)?
+            false
+        } catch {
+            preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+        }
+        assert rejected
+        assert q.snapshot.queue_rev == before_rev
+        assert q.next_item_id == before_next_id
+        assert q.snapshot.current_index == before_cur
+        assert q.snapshot.entries.len() == before_len
+        assert q.snapshot.entries[0].item_id == id0
+        assert q.snapshot.entries[1].item_id == id1
+        assert q.snapshot.entries[2].item_id == id2
+    }
+}
+
+test "shuffle preserves current track when non-empty and handles empty queue" {
+    let empty = QueueEngine.new()
+    let empty_rev = shuffle_queue(mut empty, 7)
+    assert empty_rev == 1
+    assert empty.snapshot.entries.is_empty()
+    assert empty.snapshot.current_index.is_none()
+
+    let q = make_queue_with_start(1)?
+    let cur_index = q.snapshot.current_index
+    let cur_item_id = q.snapshot.entries[1].item_id
+    let cur_track_id = q.snapshot.entries[1].track.id.clone()
+    let first_id = q.snapshot.entries[0].item_id
+    let last_id = q.snapshot.entries[2].item_id
+    let before_rev = q.snapshot.queue_rev
+
+    let next_rev = shuffle_queue(mut q, 42)
+    assert next_rev == before_rev + 1
+    assert q.snapshot.queue_rev == next_rev
+    assert q.snapshot.current_index == cur_index
+    assert q.snapshot.current_index == .Some(1)
+    assert q.snapshot.entries[1].item_id == cur_item_id
+    assert q.snapshot.entries[1].track.id == cur_track_id
+    assert q.snapshot.entries.len() == 3
+    assert q.snapshot.entries[0].item_id != first_id
+    assert q.snapshot.entries[2].item_id != last_id
+
+    let seen_s1 = false
+    let seen_s2 = false
+    let seen_s3 = false
+    for entry in q.snapshot.entries {
+        if entry.track.id == "s1" { seen_s1 = true }
+        if entry.track.id == "s2" { seen_s2 = true }
+        if entry.track.id == "s3" { seen_s3 = true }
+    }
+    assert seen_s1 && seen_s2 && seen_s3
+}
+
+test "repeat advance boundaries cover Off, All, One, and empty queues" {
+    let empty = QueueEngine.new()
+    assert next_index(empty, .Off).is_none()
+    assert next_index(empty, .All).is_none()
+    assert next_index(empty, .One).is_none()
+
+    let first = make_queue_with_start(0)?
+    assert next_index(first, .Off) == .Some(1)
+    assert next_index(first, .All) == .Some(1)
+    assert next_index(first, .One) == .Some(0)
+
+    let middle = make_queue_with_start(1)?
+    assert next_index(middle, .Off) == .Some(2)
+    assert next_index(middle, .All) == .Some(2)
+    assert next_index(middle, .One) == .Some(1)
+
+    let last = make_queue_with_start(2)?
+    assert next_index(last, .Off).is_none()
+    assert next_index(last, .All) == .Some(0)
+    assert next_index(last, .One) == .Some(2)
+
+    let single = QueueEngine.new()
+    let _ = apply_mutation(mut single, .SetQueue {
+        expected_queue_rev: 1,
+        tracks: [make_track("only", "Only")],
+        start_index: 0,
+    })?
+    assert next_index(single, .Off).is_none()
+    assert next_index(single, .All) == .Some(0)
+    assert next_index(single, .One) == .Some(0)
+}
+
+test "empty queue remove, move, jump, and out-of-bounds reorder clamp safely" {
+    let empty = QueueEngine.new()
+    let rm_failed = try {
+        let _ = apply_mutation(mut empty, .Remove { expected_queue_rev: 1, item_id: 1 })?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert rm_failed
+    let mv_failed = try {
+        let _ = apply_mutation(mut empty, .Move { expected_queue_rev: 1, item_id: 1, to_index: 0 })?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert mv_failed
+    let jmp_failed = try {
+        let _ = apply_mutation(mut empty, .JumpTo { expected_queue_rev: 1, item_id: 1 })?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert jmp_failed
+    assert empty.snapshot.queue_rev == 1
+    assert empty.snapshot.entries.is_empty()
+    assert empty.snapshot.current_index.is_none()
+
+    let q = make_queue_with_start(0)?
+    let id0 = q.snapshot.entries[0].item_id
+    let rev3 = apply_mutation(mut q, .Move {
+        expected_queue_rev: 2,
+        item_id: id0,
+        to_index: std.u64.MAX,
+    })?
+    assert rev3 == 3
+    assert q.snapshot.current_index == .Some(2)
+    assert q.snapshot.entries[2].item_id == id0
+
+    // Moving last item past end keeps order and bumps rev.
+    let rev4 = apply_mutation(mut q, .Move {
+        expected_queue_rev: rev3,
+        item_id: id0,
+        to_index: 99,
+    })?
+    assert rev4 == 4
+    assert q.snapshot.current_index == .Some(2)
+    assert q.snapshot.entries[2].item_id == id0
+}
+
+test "removing active track and duplicate track IDs use item_id accurately" {
+    let q = QueueEngine.new()
+    let rev = apply_mutation(mut q, .SetQueue {
+        expected_queue_rev: 1,
+        tracks: [
+            make_track("dup", "Dup A"),
+            make_track("dup", "Dup B"),
+            make_track("dup", "Dup C"),
+        ],
+        start_index: 1,
+    })?
+    let id0 = q.snapshot.entries[0].item_id
+    let id1 = q.snapshot.entries[1].item_id
+    let id2 = q.snapshot.entries[2].item_id
+    assert id0 != id1 && id1 != id2
+
+    // Removing active middle entry advances focus to the next entry (now index 1).
+    let rev3 = apply_mutation(mut q, .Remove { expected_queue_rev: rev, item_id: id1 })?
+    assert q.snapshot.current_index == .Some(1)
+    assert q.snapshot.entries[1].item_id == id2
+
+    // Removing active last entry clamps focus to new last entry (index 0).
+    let rev4 = apply_mutation(mut q, .Remove { expected_queue_rev: rev3, item_id: id2 })?
+    assert q.snapshot.current_index == .Some(0)
+    assert q.snapshot.entries[0].item_id == id0
+
+    // Removing the final remaining entry clears current_index to None.
+    let _ = apply_mutation(mut q, .Remove { expected_queue_rev: rev4, item_id: id0 })?
+    assert q.snapshot.entries.is_empty()
+    assert q.snapshot.current_index.is_none()
+}
+
+test "u64 boundary indices and atomic item_id exhaustion do not trap or partially mutate" {
+    let q = QueueEngine.new()
+    q.next_item_id = std.u64.MAX - 1
+    let exhausted = try {
+        let _ = apply_mutation(mut q, .Append {
+            expected_queue_rev: 1,
+            tracks: [make_track("a", "A"), make_track("b", "B")],
+        })?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert exhausted
+    assert q.next_item_id == std.u64.MAX - 1
+    assert q.snapshot.queue_rev == 1
+    assert q.snapshot.entries.is_empty()
+
+    // Empty Append succeeds even when next_item_id == MAX.
+    q.next_item_id = std.u64.MAX
+    let rev2 = apply_mutation(mut q, .Append {
+        expected_queue_rev: 1,
+        tracks: [],
+    })?
+    assert rev2 == 2
+
+    // Direct u64.MAX current_index does not overflow in PlayNext, Move, Remove, or lookahead_entries.
+    let oob = make_queue_with_start(0)?
+    let first_id = oob.snapshot.entries[0].item_id
+    oob.snapshot.current_index = .Some(std.u64.MAX)
+    assert lookahead_entries(oob).is_empty()
+
+    let rev3 = apply_mutation(mut oob, .PlayNext {
+        expected_queue_rev: 2,
+        tracks: [make_track("tail", "Tail")],
+    })?
+    assert oob.snapshot.entries.len() == 4
+    assert oob.snapshot.entries[3].track.id == "tail"
+
+    let rev4 = apply_mutation(mut oob, .Move {
+        expected_queue_rev: rev3,
+        item_id: first_id,
+        to_index: 2,
+    })?
+    assert oob.snapshot.current_index.is_none()
+
+    oob.snapshot.current_index = .Some(std.u64.MAX)
+    let _ = apply_mutation(mut oob, .Remove {
+        expected_queue_rev: rev4,
+        item_id: first_id,
+    })?
+    assert oob.snapshot.current_index == .Some(oob.snapshot.entries.len() - 1)
+}

@@ -1,0 +1,142 @@
+namespace preet_db_schema;
+
+pub fn migration_v1() -> MigrationStep {
+    MigrationStep {
+        version: 1,
+        name: "initial_schema",
+        sql_statements: v1_statements(),
+    }
+}
+
+pub fn all_migrations() -> Vec<MigrationStep> {
+    [migration_v1()]
+}
+
+pub fn validate_monotonic_versions(steps: [MigrationStep]) -> () fails { SchemaErr } {
+    let prev: u32 = 0
+    for s in steps {
+        if s.version == 0 {
+            fail SchemaErr {
+                kind: .NonMonotonicVersion,
+                version: s.version,
+                message: "migration version must be >= 1",
+            }
+        }
+        if prev > 0 && s.version == prev {
+            fail SchemaErr {
+                kind: .DuplicateVersion,
+                version: s.version,
+                message: "duplicate migration version",
+            }
+        }
+        if s.version != prev + 1 {
+            fail SchemaErr {
+                kind: .NonMonotonicVersion,
+                version: s.version,
+                message: "migration versions must be contiguous and strictly increasing",
+            }
+        }
+        if s.sql_statements.is_empty() {
+            fail SchemaErr {
+                kind: .EmptyDdl,
+                version: s.version,
+                message: "migration must contain at least one SQL statement",
+            }
+        }
+        for sql in s.sql_statements {
+            if contains_forbidden_secret_column(sql) {
+                fail SchemaErr {
+                    kind: .ForbiddenSecretColumn,
+                    version: s.version,
+                    message: "migration DDL contains forbidden secret column name",
+                }
+            }
+        }
+        prev = s.version
+    }
+}
+
+pub fn pending_migrations(current_version: u32) -> Vec<MigrationStep> {
+    let all = all_migrations()
+    let out: Vec<MigrationStep> = []
+    for s in all {
+        if s.version > current_version {
+            let stmts: Vec<str> = []
+            for sql in s.sql_statements {
+                stmts.push(sql.clone())
+            }
+            out.push(MigrationStep {
+                version: s.version,
+                name: s.name.clone(),
+                sql_statements: stmts,
+            })
+        }
+    }
+    out
+}
+
+pub service MigrationRunner {
+    fn exec_pragma(sql: str) -> () fails { preet_contract.ParseErr };
+    fn exec_step(version: u32, name: str, statements: [str]) -> () fails { preet_contract.ParseErr };
+}
+
+pub layer MigrationRunner.DryRun: MigrationRunner {
+    fn exec_pragma(sql: str) -> () fails { preet_contract.ParseErr } {
+        if sql.trim().is_empty() {
+            fail preet_contract.ParseErr {
+                field: "pragma",
+                message: "pragma SQL must be non-empty",
+            }
+        }
+    }
+
+    fn exec_step(version: u32, name: str, statements: [str]) -> () fails { preet_contract.ParseErr } {
+        if version == 0 || name.trim().is_empty() {
+            fail preet_contract.ParseErr {
+                field: "migration",
+                message: "migration version must be >= 1 and name must be non-empty",
+            }
+        }
+        if statements.is_empty() {
+            fail preet_contract.ParseErr {
+                field: "sql_statements",
+                message: "migration must contain at least one SQL statement",
+            }
+        }
+    }
+}
+
+pub fn apply_migrations(current_version: u32) -> u32 needs { MigrationRunner } fails { preet_contract.ParseErr } {
+    let all = all_migrations()
+    validate_monotonic_versions(all.view_of()) catch {
+        SchemaErr { message, .. } => fail preet_contract.ParseErr {
+            field: "migrations",
+            message: message.clone(),
+        },
+    }
+
+    let pragmas = pragma_statements()
+    let p: u64 = 0
+    while p < pragmas.len() {
+        match pragmas.get_view(p) {
+            .Some(sql) => MigrationRunner.exec_pragma(sql)?,
+            .None => (),
+        }
+        p += 1
+    }
+
+    let pending = pending_migrations(current_version)
+    let latest: u32 = current_version
+    let i: u64 = 0
+    while i < pending.len() {
+        match pending.get_view(i) {
+            .Some(step) => {
+                MigrationRunner.exec_step(step.version, step.name, step.sql_statements.view_of())?
+                latest = step.version
+            },
+            .None => (),
+        }
+        i += 1
+    }
+    latest
+}

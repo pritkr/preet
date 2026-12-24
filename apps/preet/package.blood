@@ -1,0 +1,12 @@
+Package {
+    name: "preet_app"
+    version: "0.1.0"
+    entry: "preet_app.main"
+    caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "preet_contract", source: .Path { path: "../../packages/contract" } }
+        Dep { name: "preet_daemon", source: .Path { path: "../../packages/daemon" } }
+        Dep { name: "preet_daemon_uds_ffi", source: .Path { path: "../../packages/daemon_uds_ffi" }, allow_ffi: true }
+        Dep { name: "preet_cli", source: .Path { path: "../../clients/cli" } }
+    ]
+}

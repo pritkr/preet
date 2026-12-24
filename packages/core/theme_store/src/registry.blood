@@ -1,0 +1,694 @@
+namespace preet_theme_store;
+
+// Pure declarative theme registry and community catalog.
+// Zero arbitrary CSS/JS/HTML execution; every theme ID and override is validated.
+
+pub const MAX_THEME_ID_LEN: u64 = 48
+
+@derive(Copy, Eq, Show)
+pub enum ThemeSource {
+    Builtin,
+    Installed,
+    Community,
+}
+
+pub struct ThemeManifest {
+    pub id: str,
+    pub name: str,
+    pub author: str,
+    pub version: str,
+    pub description: str,
+    pub downloads: u64,
+    pub source: ThemeSource,
+    pub has_dark: bool,
+    pub has_light: bool,
+    pub palette_id: preet_palette.EditorialPaletteId,
+    pub spec: preet_theme.ThemeSpec,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AppearanceFilter {
+    All,
+    Dark,
+    Light,
+    Dual,
+}
+
+pub struct ThemeOverrides {
+    pub appearance: Option<preet_theme.AppearanceMode>,
+    pub browse_bg_mode: Option<preet_contract.BgMode>,
+    pub immersive_bg_mode: Option<preet_contract.BgMode>,
+    pub mix: Option<f32>,
+    pub zoom: Option<f32>,
+    pub warp: Option<f32>,
+    pub sat: Option<f32>,
+    pub blur_sigma: Option<f32>,
+    pub pulse: Option<f32>,
+    pub crossfade_ms: Option<u32>,
+    pub glass_enabled: Option<bool>,
+    pub glass_tint: Option<f32>,
+    pub glass_strength: Option<f32>,
+    pub palette_id: Option<preet_palette.EditorialPaletteId>,
+}
+
+pub fn empty_overrides() -> ThemeOverrides {
+    ThemeOverrides {
+        appearance: .None,
+        browse_bg_mode: .None,
+        immersive_bg_mode: .None,
+        mix: .None,
+        zoom: .None,
+        warp: .None,
+        sat: .None,
+        blur_sigma: .None,
+        pulse: .None,
+        crossfade_ms: .None,
+        glass_enabled: .None,
+        glass_tint: .None,
+        glass_strength: .None,
+        palette_id: .None,
+    }
+}
+
+pub fn clone_overrides(o: ThemeOverrides) -> ThemeOverrides {
+    ThemeOverrides {
+        appearance: o.appearance,
+        browse_bg_mode: o.browse_bg_mode,
+        immersive_bg_mode: o.immersive_bg_mode,
+        mix: o.mix,
+        zoom: o.zoom,
+        warp: o.warp,
+        sat: o.sat,
+        blur_sigma: o.blur_sigma,
+        pulse: o.pulse,
+        crossfade_ms: o.crossfade_ms,
+        glass_enabled: o.glass_enabled,
+        glass_tint: o.glass_tint,
+        glass_strength: o.glass_strength,
+        palette_id: o.palette_id,
+    }
+}
+
+/// Resolves the effective editorial palette ID for a theme entry, preferring
+/// `overrides.palette_id` when set and falling back to the entry's default.
+pub fn resolve_palette_id(
+    entry: ThemeManifest,
+    overrides: ThemeOverrides,
+) -> preet_palette.EditorialPaletteId {
+    overrides.palette_id ?? entry.palette_id
+}
+
+pub fn clone_spec(s: preet_theme.ThemeSpec) -> preet_theme.ThemeSpec {
+    preet_theme.ThemeSpec {
+        id: s.id.clone(),
+        is_default: s.is_default,
+        appearance: s.appearance,
+        browse: s.browse,
+        immersive: s.immersive,
+        glass: s.glass,
+    }
+}
+
+pub fn clone_manifest(m: ThemeManifest) -> ThemeManifest {
+    ThemeManifest {
+        id: m.id.clone(),
+        name: m.name.clone(),
+        author: m.author.clone(),
+        version: m.version.clone(),
+        description: m.description.clone(),
+        downloads: m.downloads,
+        source: m.source,
+        has_dark: m.has_dark,
+        has_light: m.has_light,
+        palette_id: m.palette_id,
+        spec: clone_spec(m.spec),
+    }
+}
+
+pub fn parse_palette_id(raw: str) -> preet_palette.EditorialPaletteId fails { preet_contract.ParseErr } {
+    match raw {
+        "terracotta" => .Terracotta,
+        "atlantic" => .Atlantic,
+        "olive" => .Olive,
+        "garnet" => .Garnet,
+        "cobalt" => .Cobalt,
+        "graphite" => .Graphite,
+        _ => fail preet_contract.ParseErr {
+            field: "palette_id",
+            message: "unknown editorial palette_id",
+        },
+    }
+}
+
+priv fn is_valid_id_byte(b: u8) -> bool {
+    let is_lower = b >= 97u8 && b <= 122u8
+    let is_digit = b >= 48u8 && b <= 57u8
+    is_lower || is_digit || b == 95u8 || b == 45u8
+}
+
+/// Validates a theme ID: `[a-z0-9_-]`, 1..=48 bytes, no traversal or whitespace.
+pub fn validate_theme_id(id: str) -> () fails { preet_contract.ParseErr } {
+    let n = id.len()
+    if n == 0 || n > MAX_THEME_ID_LEN {
+        fail preet_contract.ParseErr {
+            field: "id",
+            message: "theme id must be 1..=48 characters",
+        }
+    }
+    for i in 0..n {
+        if !is_valid_id_byte(id.byte(i)) {
+            fail preet_contract.ParseErr {
+                field: "id",
+                message: "theme id must contain only lowercase a-z, 0-9, '_', or '-'",
+            }
+        }
+    }
+}
+
+/// Merges user customization overrides into a base theme spec and validates the result
+/// through `preet_theme.validate_theme` (enforcing pulse <= 0.030, mix/tint/strength bounds, etc.).
+pub fn apply_overrides(
+    base: preet_theme.ThemeSpec,
+    overrides: ThemeOverrides,
+) -> preet_theme.ThemeSpec fails { preet_contract.ParseErr } {
+    let browse = preet_theme.SurfaceSpec {
+        bg_mode: overrides.browse_bg_mode ?? base.browse.bg_mode,
+        mix: base.browse.mix,
+        zoom: base.browse.zoom,
+        warp: base.browse.warp,
+        sat: base.browse.sat,
+        blur_sigma: base.browse.blur_sigma,
+        pulse: base.browse.pulse,
+        crossfade_ms: base.browse.crossfade_ms,
+        dither: base.browse.dither,
+    }
+    let immersive = preet_theme.SurfaceSpec {
+        bg_mode: overrides.immersive_bg_mode ?? base.immersive.bg_mode,
+        mix: overrides.mix ?? base.immersive.mix,
+        zoom: overrides.zoom ?? base.immersive.zoom,
+        warp: overrides.warp ?? base.immersive.warp,
+        sat: overrides.sat ?? base.immersive.sat,
+        blur_sigma: overrides.blur_sigma ?? base.immersive.blur_sigma,
+        pulse: overrides.pulse ?? base.immersive.pulse,
+        crossfade_ms: overrides.crossfade_ms ?? base.immersive.crossfade_ms,
+        dither: base.immersive.dither,
+    }
+    let glass = preet_theme.GlassSpec {
+        enabled: overrides.glass_enabled ?? base.glass.enabled,
+        strength: overrides.glass_strength ?? base.glass.strength,
+        tint: overrides.glass_tint ?? base.glass.tint,
+    }
+    let merged = preet_theme.ThemeSpec {
+        id: base.id.clone(),
+        is_default: base.is_default,
+        appearance: overrides.appearance ?? base.appearance,
+        browse: browse,
+        immersive: immersive,
+        glass: glass,
+    }
+    validate_theme_id(merged.id)?
+    preet_theme.validate_theme(merged)?
+    merged
+}
+
+pub fn filter_by_source(items: Vec<ThemeManifest>, source: ThemeSource) -> Vec<ThemeManifest> {
+    let out: Vec<ThemeManifest> = []
+    for m in items {
+        if m.source == source {
+            out.push(clone_manifest(m))
+        }
+    }
+    out
+}
+
+pub fn filter_by_appearance(
+    items: Vec<ThemeManifest>,
+    filter: AppearanceFilter,
+) -> Vec<ThemeManifest> {
+    let out: Vec<ThemeManifest> = []
+    for m in items {
+        let keep = match filter {
+            .All => true,
+            .Dark => m.has_dark,
+            .Light => m.has_light,
+            .Dual => m.has_dark && m.has_light,
+        }
+        if keep {
+            out.push(clone_manifest(m))
+        }
+    }
+    out
+}
+
+/// Built-in theme manifests matching `preet_theme.builtin_themes()` and `config/appearance/themes.json`.
+pub fn builtin_manifests() -> Vec<ThemeManifest> {
+    let specs = preet_theme.builtin_themes()
+    let out: Vec<ThemeManifest> = []
+    for s in specs {
+        match s.id {
+            "studio" => out.push(ThemeManifest {
+                id: "studio",
+                name: "Studio",
+                author: "preet",
+                version: "1.0.0",
+                description: "Default adaptive Kawarp studio theme for dark and light modes.",
+                downloads: 0,
+                source: .Builtin,
+                has_dark: true,
+                has_light: true,
+                palette_id: .Terracotta,
+                spec: clone_spec(s),
+            }),
+            "paper" => out.push(ThemeManifest {
+                id: "paper",
+                name: "Paper",
+                author: "preet",
+                version: "1.0.0",
+                description: "Warm light editorial paper theme with opaque surfaces and zero glass blur.",
+                downloads: 0,
+                source: .Builtin,
+                has_dark: false,
+                has_light: true,
+                palette_id: .Terracotta,
+                spec: clone_spec(s),
+            }),
+            "nocturne" => out.push(ThemeManifest {
+                id: "nocturne",
+                name: "Nocturne",
+                author: "preet",
+                version: "1.0.0",
+                description: "Deep dark listening room with accent gradients and restrained frost.",
+                downloads: 0,
+                source: .Builtin,
+                has_dark: true,
+                has_light: false,
+                palette_id: .Cobalt,
+                spec: clone_spec(s),
+            }),
+            "sleeve" => out.push(ThemeManifest {
+                id: "sleeve",
+                name: "Sleeve",
+                author: "preet",
+                version: "1.0.0",
+                description: "Full-bleed album sleeve immersion for both dark and light appearances.",
+                downloads: 0,
+                source: .Builtin,
+                has_dark: true,
+                has_light: true,
+                palette_id: .Garnet,
+                spec: clone_spec(s),
+            }),
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Curated declarative community themes mirroring `config/appearance/community_themes.json`.
+pub fn community_manifests() -> Vec<ThemeManifest> {
+    [
+        ThemeManifest {
+            id: "dynamic-bg",
+            name: "Dynamic BG",
+            author: "ytm-community",
+            version: "1.2.0",
+            description: "Album-reactive Kawarp backdrop with restrained frosted glass across dark and light modes.",
+            downloads: 18420,
+            source: .Community,
+            has_dark: true,
+            has_light: true,
+            palette_id: .Cobalt,
+            spec: preet_theme.ThemeSpec {
+                id: "dynamic-bg",
+                is_default: false,
+                appearance: .System,
+                browse: preet_theme.SurfaceSpec { bg_mode: .AccentGradient, mix: 0.22 },
+                immersive: preet_theme.SurfaceSpec {
+                    bg_mode: .Kawarp,
+                    mix: 0.84,
+                    zoom: 1.38,
+                    warp: 0.12,
+                    sat: 1.15,
+                    blur_sigma: 0.0,
+                    pulse: 0.025,
+                    crossfade_ms: 900,
+                    dither: 0.72,
+                },
+                glass: preet_theme.GlassSpec { enabled: true, strength: 0.85, tint: 0.66 },
+            },
+        },
+        ThemeManifest {
+            id: "grayspin",
+            name: "Grayspin",
+            author: "aeri-themes",
+            version: "1.0.4",
+            description: "Monochrome graphite shell inspired by spinning vinyl in low studio light.",
+            downloads: 12950,
+            source: .Community,
+            has_dark: true,
+            has_light: false,
+            palette_id: .Graphite,
+            spec: preet_theme.ThemeSpec {
+                id: "grayspin",
+                is_default: false,
+                appearance: .Dark,
+                browse: preet_theme.SurfaceSpec { bg_mode: .Solid, mix: 0.0 },
+                immersive: preet_theme.SurfaceSpec {
+                    bg_mode: .CoverStatic,
+                    mix: 0.45,
+                    zoom: 1.04,
+                    warp: 0.0,
+                    sat: 0.18,
+                    blur_sigma: 12.0,
+                    pulse: 0.0,
+                    crossfade_ms: 600,
+                    dither: 0.45,
+                },
+                glass: preet_theme.GlassSpec { enabled: true, strength: 0.55, tint: 0.84 },
+            },
+        },
+        ThemeManifest {
+            id: "annie",
+            name: "Annie",
+            author: "aeri-themes",
+            version: "2.1.0",
+            description: "Warm garnet rose accents with crisp full-bleed cover framing and balanced frost.",
+            downloads: 15310,
+            source: .Community,
+            has_dark: true,
+            has_light: true,
+            palette_id: .Garnet,
+            spec: preet_theme.ThemeSpec {
+                id: "annie",
+                is_default: false,
+                appearance: .Dark,
+                browse: preet_theme.SurfaceSpec { bg_mode: .CoverStatic, mix: 0.14 },
+                immersive: preet_theme.SurfaceSpec {
+                    bg_mode: .CoverFullbleed,
+                    mix: 0.70,
+                    zoom: 1.12,
+                    warp: 0.04,
+                    sat: 1.08,
+                    blur_sigma: 4.0,
+                    pulse: 0.018,
+                    crossfade_ms: 750,
+                    dither: 0.55,
+                },
+                glass: preet_theme.GlassSpec { enabled: true, strength: 0.78, tint: 0.72 },
+            },
+        },
+        ThemeManifest {
+            id: "frotia",
+            name: "Frotia",
+            author: "ytm-community",
+            version: "1.4.2",
+            description: "Crisp coastal daylight surface with airy atlantic accents and frosted chrome.",
+            downloads: 9840,
+            source: .Community,
+            has_dark: false,
+            has_light: true,
+            palette_id: .Atlantic,
+            spec: preet_theme.ThemeSpec {
+                id: "frotia",
+                is_default: false,
+                appearance: .Light,
+                browse: preet_theme.SurfaceSpec { bg_mode: .AccentGradient, mix: 0.16 },
+                immersive: preet_theme.SurfaceSpec {
+                    bg_mode: .AccentGradient,
+                    mix: 0.42,
+                    zoom: 1.0,
+                    warp: 0.0,
+                    sat: 0.92,
+                    blur_sigma: 8.0,
+                    pulse: 0.0,
+                    crossfade_ms: 650,
+                    dither: 0.35,
+                },
+                glass: preet_theme.GlassSpec { enabled: true, strength: 0.70, tint: 0.88 },
+            },
+        },
+        ThemeManifest {
+            id: "everforest-dark",
+            name: "Everforest Dark",
+            author: "sainnhe-port",
+            version: "1.1.0",
+            description: "Calm forest-olive palette tuned for late-night listening and solid ink contrast.",
+            downloads: 14180,
+            source: .Community,
+            has_dark: true,
+            has_light: false,
+            palette_id: .Olive,
+            spec: preet_theme.ThemeSpec {
+                id: "everforest-dark",
+                is_default: false,
+                appearance: .Dark,
+                browse: preet_theme.SurfaceSpec { bg_mode: .Solid, mix: 0.0 },
+                immersive: preet_theme.SurfaceSpec {
+                    bg_mode: .Kawarp,
+                    mix: 0.56,
+                    zoom: 1.24,
+                    warp: 0.075,
+                    sat: 0.88,
+                    blur_sigma: 2.0,
+                    pulse: 0.012,
+                    crossfade_ms: 800,
+                    dither: 0.60,
+                },
+                glass: preet_theme.GlassSpec { enabled: true, strength: 0.62, tint: 0.82 },
+            },
+        },
+        ThemeManifest {
+            id: "daylight-paper",
+            name: "Daylight Paper",
+            author: "preet-community",
+            version: "1.0.0",
+            description: "Warm parchment light theme with editorial terracotta accents and opaque reading surfaces.",
+            downloads: 7630,
+            source: .Community,
+            has_dark: false,
+            has_light: true,
+            palette_id: .Terracotta,
+            spec: preet_theme.ThemeSpec {
+                id: "daylight-paper",
+                is_default: false,
+                appearance: .Light,
+                browse: preet_theme.SurfaceSpec { bg_mode: .Solid, mix: 0.0 },
+                immersive: preet_theme.SurfaceSpec {
+                    bg_mode: .CoverStatic,
+                    mix: 0.28,
+                    zoom: 1.0,
+                    warp: 0.0,
+                    sat: 0.80,
+                    blur_sigma: 6.0,
+                    pulse: 0.0,
+                    crossfade_ms: 500,
+                    dither: 0.25,
+                },
+                glass: preet_theme.GlassSpec { enabled: false, strength: 0.0, tint: 0.96 },
+            },
+        },
+    ]
+}
+
+priv fn seeded_manifests() -> Vec<ThemeManifest> {
+    let out: Vec<ThemeManifest> = []
+    for m in builtin_manifests() {
+        out.push(clone_manifest(m))
+    }
+    for m in community_manifests() {
+        out.push(clone_manifest(m))
+    }
+    out
+}
+
+struct RegistryState {
+    items: Vec<ThemeManifest>,
+    active_id: str,
+    overrides: Map<str, ThemeOverrides>,
+}
+
+priv fn default_state() -> RegistryState {
+    RegistryState {
+        items: seeded_manifests(),
+        active_id: "studio",
+        overrides: Map.new(),
+    }
+}
+
+priv fn find_index(items: [ThemeManifest], id: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Effectful theme registry managing Built-in, Installed, and Community themes
+/// plus per-theme declarative overrides.
+pub service ThemeRegistry {
+    fn list_all() -> Vec<ThemeManifest>;
+    fn active_id() -> str;
+    fn set_active(id: str) -> () fails { preet_contract.ParseErr };
+    fn install(manifest: ThemeManifest) -> () fails { preet_contract.ParseErr };
+    fn uninstall(id: str) -> () fails { preet_contract.ParseErr };
+    fn save_overrides(id: str, overrides: ThemeOverrides) -> () fails { preet_contract.ParseErr };
+    fn load_overrides(id: str) -> Option<ThemeOverrides>;
+}
+
+/// In-memory ThemeRegistry seeded with 4 built-in themes and 6 community themes.
+pub layer ThemeRegistry.InMemory: ThemeRegistry {
+    let state: std.sync.Shared<std.sync.Mutex<RegistryState>> =
+        std.sync.Shared.new_mutex<RegistryState>(default_state())
+
+    fn list_all() -> Vec<ThemeManifest> {
+        std.sync.Shared.with_mutex<RegistryState, Vec<ThemeManifest>>(state) { cur => {
+            let out: Vec<ThemeManifest> = []
+            for m in cur.items {
+                out.push(clone_manifest(m))
+            }
+            out
+        }}
+    }
+
+    fn active_id() -> str {
+        std.sync.Shared.with_mutex<RegistryState, str>(state) { cur => {
+            cur.active_id.clone()
+        }}
+    }
+
+    fn set_active(id: str) -> () fails { preet_contract.ParseErr } {
+        validate_theme_id(id)?
+        std.sync.Shared.with_mutex<RegistryState, Result<(), preet_contract.ParseErr>>(state) { mut cur => {
+            if find_index(cur.items.view_of(), id).is_none() {
+                .Err(preet_contract.ParseErr {
+                    field: "id",
+                    message: "theme not found in registry",
+                })
+            } else {
+                cur.active_id = id.clone()
+                .Ok(())
+            }
+        }}?
+    }
+
+    fn install(manifest: ThemeManifest) -> () fails { preet_contract.ParseErr } {
+        validate_theme_id(manifest.id)?
+        if manifest.id != manifest.spec.id {
+            fail preet_contract.ParseErr {
+                field: "spec.id",
+                message: "manifest id must match spec.id",
+            }
+        }
+        preet_theme.validate_theme(manifest.spec)?
+        let installed = ThemeManifest {
+            id: manifest.id.clone(),
+            name: manifest.name.clone(),
+            author: manifest.author.clone(),
+            version: manifest.version.clone(),
+            description: manifest.description.clone(),
+            downloads: manifest.downloads,
+            source: .Installed,
+            has_dark: manifest.has_dark,
+            has_light: manifest.has_light,
+            palette_id: manifest.palette_id,
+            spec: clone_spec(manifest.spec),
+        }
+        std.sync.Shared.with_mutex<RegistryState, Result<(), preet_contract.ParseErr>>(state) { mut cur => {
+            match find_index(cur.items.view_of(), installed.id) {
+                .Some(idx) => {
+                    if cur.items[idx].source == .Builtin {
+                        .Err(preet_contract.ParseErr {
+                            field: "id",
+                            message: "cannot overwrite built-in theme",
+                        })
+                    } else {
+                        cur.items[idx] = clone_manifest(installed)
+                        .Ok(())
+                    }
+                }
+                .None => {
+                    cur.items.push(clone_manifest(installed))
+                    .Ok(())
+                }
+            }
+        }}?
+    }
+
+    fn uninstall(id: str) -> () fails { preet_contract.ParseErr } {
+        validate_theme_id(id)?
+        std.sync.Shared.with_mutex<RegistryState, Result<(), preet_contract.ParseErr>>(state) { mut cur => {
+            match find_index(cur.items.view_of(), id) {
+                .None => .Err(preet_contract.ParseErr {
+                    field: "id",
+                    message: "theme not found in registry",
+                }),
+                .Some(idx) => {
+                    match cur.items[idx].source {
+                        .Builtin => .Err(preet_contract.ParseErr {
+                            field: "id",
+                            message: "cannot uninstall built-in theme",
+                        }),
+                        .Community => .Err(preet_contract.ParseErr {
+                            field: "id",
+                            message: "cannot uninstall theme that is not installed",
+                        }),
+                        .Installed => {
+                            let next_items: Vec<ThemeManifest> = []
+                            for i in 0..cur.items.len() {
+                                if i != idx {
+                                    next_items.push(clone_manifest(cur.items[i]))
+                                }
+                            }
+                            cur.items = next_items
+                            let _ = cur.overrides.remove(id)
+                            if cur.active_id == id {
+                                cur.active_id = "studio"
+                            }
+                            .Ok(())
+                        }
+                    }
+                }
+            }
+        }}?
+    }
+
+    fn save_overrides(id: str, overrides: ThemeOverrides) -> () fails { preet_contract.ParseErr } {
+        validate_theme_id(id)?
+        std.sync.Shared.with_mutex<RegistryState, Result<(), preet_contract.ParseErr>>(state) { mut cur => {
+            match find_index(cur.items.view_of(), id) {
+                .None => .Err(preet_contract.ParseErr {
+                    field: "id",
+                    message: "theme not found in registry",
+                }),
+                .Some(idx) => {
+                    let check: Result<(), preet_contract.ParseErr> = try {
+                        let _ = apply_overrides(cur.items[idx].spec, overrides)?
+                        .Ok(())
+                    } catch {
+                        preet_contract.ParseErr { field, message } => .Err(preet_contract.ParseErr {
+                            field: field,
+                            message: message,
+                        }),
+                    }
+                    match check {
+                        .Ok(_) => {
+                            cur.overrides.insert(id.clone(), clone_overrides(overrides))
+                            .Ok(())
+                        }
+                        .Err(e) => .Err(e),
+                    }
+                }
+            }
+        }}?
+    }
+
+    fn load_overrides(id: str) -> Option<ThemeOverrides> {
+        std.sync.Shared.with_mutex<RegistryState, Option<ThemeOverrides>>(state) { cur => {
+            match cur.overrides.get_view(id) {
+                .Some(o) => .Some(clone_overrides(o)),
+                .None => .None,
+            }
+        }}
+    }
+}

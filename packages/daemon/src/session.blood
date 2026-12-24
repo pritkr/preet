@@ -1,0 +1,328 @@
+namespace preet_daemon;
+
+// Shared daemon session state: one queue, one player, one video lease, many clients.
+// All mutations are fenced by monotonic epoch/seq and expected_queue_rev.
+
+pub const PROTOCOL_VERSION: u32 = 1
+pub const AUDIO_LEVELS_HZ: u32 = 15
+
+@derive(Copy, Eq)
+pub struct ClientState {
+    pub client_id: u64,
+    pub kind: preet_contract.ClientKind,
+    pub subscribe_audio_levels: bool,
+    pub last_acknowledged_seq: u64,
+    pub needs_resync: bool,
+}
+
+pub struct VideoPresentationLease {
+    pub lease_id: u64,
+    pub video_id: str,
+    pub owner_client_id: u64,
+}
+
+pub struct Handshake {
+    pub client_id: u64,
+    pub ready: preet_contract.ReadyResponse,
+    pub needs_resync: bool,
+}
+
+pub struct DaemonSession {
+    pub epoch: u64,
+    pub seq: u64,
+    pub protocol_version: u32,
+    pub audio_caps: preet_contract.AudioCaps,
+    pub revisions: preet_contract.DomainRevisions,
+    pub player: preet_contract.PlayerState,
+    pub queue: preet_contract.QueueSnapshot,
+    pub clients: Vec<ClientState>,
+    pub next_client_id: u64,
+    pub next_lease_id: u64,
+    pub video_lease: Option<VideoPresentationLease>,
+}
+
+pub fn default_audio_caps() -> preet_contract.AudioCaps {
+    preet_contract.AudioCaps {
+        max_volume: preet_contract.MAX_VOLUME,
+        has_limiter: true,
+        limiter_ceiling_dbtp: preet_contract.LIMITER_CEILING_DBTP,
+        sample_rate_hz: 48_000,
+        presentation_latency_ms: 0,
+    }
+}
+
+pub fn default_player_state() -> preet_contract.PlayerState {
+    preet_contract.PlayerState {
+        status: preet_contract.PlayerStatus.Stopped,
+        current_item_id: .None,
+        current_track_id: .None,
+        media_generation: 1,
+        discontinuity_id: 0,
+        requested_volume: preet_contract.UNITY_VOLUME,
+        backend_max_volume: preet_contract.MAX_VOLUME,
+        muted: false,
+        repeat: preet_contract.RepeatMode.Off,
+        shuffle: false,
+        duration_ms: 0,
+        error_message: .None,
+    }
+}
+
+pub fn DaemonSession.new() -> DaemonSession {
+    let revisions = preet_contract.DomainRevisions {
+        queue_rev: 1,
+        account_generation: 1,
+        artwork_rev: 0,
+        lyrics_rev: 0,
+        resource_revision: 0,
+    }
+    DaemonSession {
+        epoch: 1,
+        seq: 0,
+        protocol_version: PROTOCOL_VERSION,
+        audio_caps: default_audio_caps(),
+        revisions,
+        player: default_player_state(),
+        queue: preet_contract.QueueSnapshot {
+            queue_rev: 1,
+            current_index: .None,
+            entries: [],
+        },
+        clients: [],
+        next_client_id: 1,
+        next_lease_id: 1,
+        video_lease: .None,
+    }
+}
+
+pub fn next_sequence(mut s: DaemonSession) -> u64 {
+    let next = if s.seq == std.u64.MAX { s.seq } else { s.seq + 1 }
+    s.seq = next
+    next
+}
+
+pub fn rotate_epoch(mut s: DaemonSession) -> u64 {
+    let next = if s.epoch == std.u64.MAX { s.epoch } else { s.epoch + 1 }
+    s.epoch = next
+    s.seq = 0
+    next
+}
+
+pub fn emit_event(mut s: DaemonSession, move event: preet_contract.Event) -> preet_contract.EventEnvelope {
+    let seq = next_sequence(mut s)
+    preet_contract.EventEnvelope { epoch: s.epoch, seq, event }
+}
+
+pub fn supports_version(versions: Vec<u32>, target: u32) -> bool {
+    versions.contains(target)
+}
+
+fn ensure_client(s: DaemonSession, client_id: u64) -> () fails { preet_contract.IpcErr } {
+    if find_client(s, client_id).is_none() {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.Disconnected,
+            message: "unknown client id",
+        }
+    }
+}
+
+pub fn find_client(s: DaemonSession, client_id: u64) -> Option<u64> {
+    for i in 0..s.clients.len() {
+        if s.clients[i].client_id == client_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn client_count(s: DaemonSession) -> u64 {
+    s.clients.len()
+}
+
+pub fn client_state(s: DaemonSession, client_id: u64) -> Option<ClientState> {
+    match find_client(s, client_id) {
+        .Some(i) => .Some(s.clients[i]),
+        .None => .None,
+    }
+}
+
+// N38: a client must resync when it presents a prior epoch that differs from the daemon's current epoch.
+pub fn needs_resync(known_epoch: Option<u64>, current_epoch: u64) -> bool {
+    match known_epoch {
+        .Some(prev) => prev != current_epoch,
+        .None => false,
+    }
+}
+
+// Hello -> Ready (or VersionMismatch). Ready always carries a fresh monotonic seq.
+pub fn handshake(mut s: DaemonSession, hello: preet_contract.HelloRequest) -> Handshake fails { preet_contract.IpcErr } {
+    if !supports_version(hello.supported_versions, s.protocol_version) {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.VersionMismatch,
+            message: "no overlapping protocol version",
+        }
+    }
+    if s.next_client_id == std.u64.MAX {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.Disconnected,
+            message: "client id space exhausted",
+        }
+    }
+    let client_id = s.next_client_id
+    s.next_client_id = client_id + 1
+    let resync_required = needs_resync(hello.known_epoch, s.epoch)
+    let acked = if resync_required {
+        0
+    } else {
+        match hello.last_sequence {
+            .Some(v) => v,
+            .None => 0,
+        }
+    }
+    let state = ClientState {
+        client_id,
+        kind: hello.client_kind,
+        subscribe_audio_levels: hello.subscribe_audio_levels,
+        last_acknowledged_seq: acked,
+        needs_resync: resync_required,
+    }
+    s.clients.push(state)
+    let seq = next_sequence(mut s)
+    let ready = preet_contract.ReadyResponse {
+        protocol_version: s.protocol_version,
+        epoch: s.epoch,
+        seq,
+        audio_caps: s.audio_caps,
+        revisions: s.revisions,
+        player: s.player.clone(),
+        queue: s.queue.clone(),
+    }
+    Handshake { client_id, ready, needs_resync: resync_required }
+}
+
+// ---------- AudioLevels opt-in (15 Hz only while playing) ----------
+
+pub fn set_audio_levels_subscription(mut s: DaemonSession, client_id: u64, enabled: bool) -> () fails { preet_contract.IpcErr } {
+    let idx = match find_client(s, client_id) {
+        .Some(i) => i,
+        .None => fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.Disconnected,
+            message: "unknown client id",
+        },
+    }
+    let state = s.clients[idx]
+    state.subscribe_audio_levels = enabled
+    s.clients.items.set(idx, state)
+}
+
+pub fn audio_levels_hz(s: DaemonSession, client_id: u64) -> u32 fails { preet_contract.IpcErr } {
+    let idx = match find_client(s, client_id) {
+        .Some(i) => i,
+        .None => fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.Disconnected,
+            message: "unknown client id",
+        },
+    }
+    let state = s.clients[idx]
+    if !state.subscribe_audio_levels {
+        0
+    } else if s.player.status != preet_contract.PlayerStatus.Playing {
+        0
+    } else {
+        AUDIO_LEVELS_HZ
+    }
+}
+
+pub fn set_player_status(mut s: DaemonSession, status: preet_contract.PlayerStatus) {
+    s.player.status = status
+}
+
+// ---------- VideoPresentationLease (single active owner) ----------
+
+pub fn active_video_lease(s: DaemonSession) -> Option<VideoPresentationLease> {
+    s.video_lease.clone()
+}
+
+pub fn acquire_video_lease(mut s: DaemonSession, client_id: u64, video_id: str) -> u64 fails { preet_contract.IpcErr } {
+    ensure_client(s, client_id)?
+    if s.video_lease.is_some() {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.LeaseDenied,
+            message: "video presentation lease already held",
+        }
+    }
+    if s.next_lease_id == std.u64.MAX {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.LeaseDenied,
+            message: "video presentation lease id space exhausted",
+        }
+    }
+    let lease_id = s.next_lease_id
+    s.next_lease_id = lease_id + 1
+    s.video_lease = .Some(VideoPresentationLease {
+        lease_id,
+        video_id: video_id.clone(),
+        owner_client_id: client_id,
+    })
+    lease_id
+}
+
+pub fn release_video_lease(mut s: DaemonSession, client_id: u64, lease_id: u64) -> () fails { preet_contract.IpcErr } {
+    ensure_client(s, client_id)?
+    match active_video_lease(s) {
+        .Some(lease) => {
+            if lease.lease_id != lease_id || lease.owner_client_id != client_id {
+                fail preet_contract.IpcErr {
+                    kind: preet_contract.IpcErrKind.LeaseDenied,
+                    message: "lease is not held by this client",
+                }
+            }
+            s.video_lease = .None
+        },
+        .None => fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.LeaseDenied,
+            message: "no active video lease",
+        },
+    }
+}
+
+// ---------- queue revision fencing ----------
+
+pub fn queue_snapshot(s: DaemonSession) -> preet_contract.QueueSnapshot {
+    s.queue.clone()
+}
+
+pub fn expected_queue_rev(mutation: preet_contract.QueueMutation) -> u64 {
+    match mutation {
+        preet_contract.QueueMutation.SetQueue { expected_queue_rev, .. } => expected_queue_rev,
+        preet_contract.QueueMutation.Append { expected_queue_rev, .. } => expected_queue_rev,
+        preet_contract.QueueMutation.PlayNext { expected_queue_rev, .. } => expected_queue_rev,
+        preet_contract.QueueMutation.Remove { expected_queue_rev, .. } => expected_queue_rev,
+        preet_contract.QueueMutation.Move { expected_queue_rev, .. } => expected_queue_rev,
+        preet_contract.QueueMutation.JumpTo { expected_queue_rev, .. } => expected_queue_rev,
+        preet_contract.QueueMutation.Clear { expected_queue_rev } => expected_queue_rev,
+    }
+}
+
+pub fn validate_queue_revision(s: DaemonSession, expected_queue_rev: u64) -> () fails { preet_contract.IpcErr } {
+    if expected_queue_rev != s.queue.queue_rev {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.QueueRevisionConflict,
+            message: "expected_queue_rev does not match current queue_rev",
+        }
+    }
+}
+
+pub fn validate_queue_mutation(s: DaemonSession, mutation: preet_contract.QueueMutation) -> () fails { preet_contract.IpcErr } {
+    validate_queue_revision(s, expected_queue_rev(mutation))?
+}
+
+// Validates expected_queue_rev, then advances the shared queue revision.
+// Queue entry semantics live in core/queue; this is the daemon generation fence.
+pub fn commit_queue_mutation(mut s: DaemonSession, mutation: preet_contract.QueueMutation) -> u64 fails { preet_contract.IpcErr } {
+    validate_queue_mutation(s, mutation)?
+    let next = if s.queue.queue_rev == std.u64.MAX { s.queue.queue_rev } else { s.queue.queue_rev + 1 }
+    s.queue.queue_rev = next
+    s.revisions.queue_rev = next
+    next
+}

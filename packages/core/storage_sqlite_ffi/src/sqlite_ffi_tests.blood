@@ -1,0 +1,336 @@
+namespace preet_storage_sqlite_ffi;
+
+priv const TEST_DB_PATH: str = "/tmp/preet_sqlite_ffi_test.db"
+priv const OVERWRITE_DB_PATH: str = "/tmp/preet_sqlite_ffi_overwrite_test.db"
+priv const REOPEN_DB_PATH: str = "/tmp/preet_sqlite_ffi_reopen_test.db"
+
+priv fn cleanup_db_files(db_path: str, wal_path: str, shm_path: str) -> bool needs { std.sys.Fs } {
+    let paths = [db_path.clone(), wal_path.clone(), shm_path.clone()]
+    let all_clean = true
+    for p in paths {
+        let removed = try {
+            if std.sys.Fs.exists(p)? {
+                std.sys.Fs.remove(p)?
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !removed {
+            all_clean = false
+        }
+    }
+    all_clean
+}
+
+priv fn cleanup_test_db() -> bool needs { std.sys.Fs } {
+    cleanup_db_files(
+        TEST_DB_PATH,
+        "/tmp/preet_sqlite_ffi_test.db-wal",
+        "/tmp/preet_sqlite_ffi_test.db-shm",
+    )
+}
+
+priv fn cleanup_overwrite_db() -> bool needs { std.sys.Fs } {
+    cleanup_db_files(
+        OVERWRITE_DB_PATH,
+        "/tmp/preet_sqlite_ffi_overwrite_test.db-wal",
+        "/tmp/preet_sqlite_ffi_overwrite_test.db-shm",
+    )
+}
+
+priv fn cleanup_reopen_db() -> bool needs { std.sys.Fs } {
+    cleanup_db_files(
+        REOPEN_DB_PATH,
+        "/tmp/preet_sqlite_ffi_reopen_test.db-wal",
+        "/tmp/preet_sqlite_ffi_reopen_test.db-shm",
+    )
+}
+
+test "sqlite_ffi open, user_version, settings round-trip, secret rejection, theme override" {
+    provide { std.sys.Host, SqliteC } {
+        cleanup_test_db()
+        defer { cleanup_test_db() }
+
+        let store = try {
+            SqliteStore.open(TEST_DB_PATH)?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+        defer { store.close() }
+
+        // Schema v1 check.
+        let version = try {
+            store.user_version()?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+        assert version == 1
+
+        // Missing key returns None.
+        let missing = try {
+            store.get_setting("theme.mode")?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+        assert missing.is_none()
+
+        // set_setting / get_setting / delete_setting round-trip.
+        try {
+            store.set_setting("theme.mode", "oled_dark")?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+
+        let got = try {
+            store.get_setting("theme.mode")?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+        assert got is .Some(v) && v == "oled_dark"
+
+        // Overwrite with a value larger than INITIAL_GET_CAP (256) to exercise resize retry.
+        let big = std.bytes.Bytes.new()
+        for _ in 0..40 {
+            big.push_str("0123456789")
+        }
+        let big_str = big.to_str()?
+        assert big_str.len() == 400
+        try {
+            store.set_setting("layout.big", big_str)?
+            let got_big = store.get_setting("layout.big")?
+            assert got_big is .Some(bv) && bv == big_str
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+
+        let deleted = try {
+            store.delete_setting("theme.mode")?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+        assert deleted
+
+        let deleted_again = try {
+            store.delete_setting("theme.mode")?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+        assert !deleted_again
+
+        let after_del = try {
+            store.get_setting("theme.mode")?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+        assert after_del.is_none()
+
+        // Mixed-case secret rejection in settings.
+        let rejected_sapisid = try {
+            store.set_setting("auth.hint", "sApIsId=secret-value")?
+            false
+        } catch {
+            preet_contract.ParseErr { .. } => true
+        }
+        assert rejected_sapisid
+
+        let rejected_potoken = try {
+            store.set_setting("Po_Token=abc", "value")?
+            false
+        } catch {
+            preet_contract.ParseErr { .. } => true
+        }
+        assert rejected_potoken
+
+        // Theme override round-trip + secret rejection.
+        let override_json = "{\"accent\":\"#ff5500\",\"glass\":\"subtle\"}"
+        try {
+            store.set_theme_override("midnight", override_json)?
+            let got_theme = store.get_theme_override("midnight")?
+            assert got_theme is .Some(tv) && tv == override_json
+            let missing_theme = store.get_theme_override("nonexistent")?
+            assert missing_theme.is_none()
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+
+        let rejected_theme_secret = try {
+            store.set_theme_override("bad", "{\"header\":\"CoOkIe=xyz\"}")?
+            false
+        } catch {
+            preet_contract.ParseErr { .. } => true
+        }
+        assert rejected_theme_secret
+    }
+}
+
+test "sqlite_ffi rejects empty and NUL-containing paths with typed errors" {
+    provide { std.sys.Host, SqliteC } {
+        let empty_rejected = try {
+            let opened = SqliteStore.open("")?
+            opened.close()
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "path"
+        }
+        assert empty_rejected
+
+        let nul_rejected = try {
+            let opened = SqliteStore.open("bad\0path.db")?
+            opened.close()
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "path"
+        }
+        assert nul_rejected
+    }
+}
+
+test "sqlite_ffi returns typed ParseErr for nonexistent parent directory" {
+    provide { std.sys.Host, SqliteC } {
+        let missing_dir_rejected = try {
+            let opened = SqliteStore.open("/tmp/preet_sqlite_ffi_missing_dir_9f3c/db.sqlite")?
+            opened.close()
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "path"
+        }
+        assert missing_dir_rejected
+
+        let handle: Option<std.ffi.MutPtr<u8>> = .None
+        let status = SqliteC.open(c"", mut handle)
+        assert status == STATUS_ERR_INVALID_ARG
+        assert handle.is_none()
+    }
+}
+
+test "sqlite_ffi setting overwrite, missing key, and Devanagari value round-trip" {
+    provide { std.sys.Host, SqliteC } {
+        cleanup_overwrite_db()
+        defer { cleanup_overwrite_db() }
+
+        let store = try {
+            SqliteStore.open(OVERWRITE_DB_PATH)?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+        defer { store.close() }
+
+        let missing = try {
+            store.get_setting("ui.missing.key")?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+        assert missing.is_none()
+
+        try {
+            store.set_setting("ui.accent", "amber")?
+            let first = store.get_setting("ui.accent")?
+            assert first is .Some(first_v) && first_v == "amber"
+
+            store.set_setting("ui.accent", "crimson")?
+            let second = store.get_setting("ui.accent")?
+            assert second is .Some(second_v) && second_v == "crimson"
+
+            let devanagari = "राग-प्रीत-हिन्दी"
+            store.set_setting("lyrics.language_label", devanagari)?
+            let got_devanagari = store.get_setting("lyrics.language_label")?
+            assert got_devanagari is .Some(devanagari_v) && devanagari_v == devanagari
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+    }
+}
+
+test "sqlite_ffi persists settings across close and reopen" {
+    provide { std.sys.Host, SqliteC } {
+        cleanup_reopen_db()
+        defer { cleanup_reopen_db() }
+
+        let store = try {
+            SqliteStore.open(REOPEN_DB_PATH)?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+
+        try {
+            store.set_setting("persist.accent", "saffron")?
+            store.set_setting("persist.greeting", "नमस्ते")?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                store.close()
+                assert false
+                return
+            }
+        }
+        store.close()
+
+        let reopened = try {
+            SqliteStore.open(REOPEN_DB_PATH)?
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+        defer { reopened.close() }
+
+        try {
+            let version = reopened.user_version()?
+            assert version == 1
+            let accent = reopened.get_setting("persist.accent")?
+            assert accent is .Some(accent_v) && accent_v == "saffron"
+            let greeting = reopened.get_setting("persist.greeting")?
+            assert greeting is .Some(greeting_v) && greeting_v == "नमस्ते"
+            let absent = reopened.get_setting("persist.absent")?
+            assert absent.is_none()
+        } catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                return
+            }
+        }
+    }
+}

@@ -1,0 +1,169 @@
+import { describe, expect, test } from "bun:test";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  isAudioRtFunctionName,
+  scanAudioRtSource,
+  stripCCommentsAndStrings,
+} from "./check_audio_rt";
+
+const RT_FILE = "packages/audio_rt/boost_limiter.c";
+
+describe("audio_rt RT-safety scanner", () => {
+  test("recognizes process and rt_callback function names", () => {
+    expect(isAudioRtFunctionName("preet_limiter_process_interleaved")).toBe(true);
+    expect(isAudioRtFunctionName("preet_audio_rt_callback")).toBe(true);
+    expect(isAudioRtFunctionName("process")).toBe(true);
+    expect(isAudioRtFunctionName("rt_callback")).toBe(true);
+    expect(isAudioRtFunctionName("preet_limiter_init")).toBe(false);
+    expect(isAudioRtFunctionName("preet_limiter_reset")).toBe(false);
+    expect(isAudioRtFunctionName("preprocess")).toBe(false);
+    expect(isAudioRtFunctionName("preet_audio_mailbox_read_levels")).toBe(false);
+  });
+
+  test("clean RT function passes", () => {
+    const source = `
+      static float helper(float x) { return x * 0.5f; }
+
+      void preet_limiter_process_interleaved(
+          PreetBoostLimiter *lim,
+          float *interleaved_lr,
+          size_t frames
+      ) {
+          for (size_t i = 0u; i < frames; ++i) {
+              interleaved_lr[i] = helper(interleaved_lr[i]);
+          }
+      }
+
+      void preet_audio_rt_callback(PreetBoostLimiter *lim, float *lr, size_t frames) {
+          preet_limiter_process_interleaved(lim, lr, frames);
+      }
+    `;
+    expect(scanAudioRtSource(source, RT_FILE)).toEqual([]);
+  });
+
+  test.each([
+    ["malloc(", "alloc", "malloc"],
+    ["calloc(", "alloc", "calloc"],
+    ["realloc(", "alloc", "realloc"],
+    ["free(", "alloc", "free"],
+    ["pthread_mutex_lock(", "lock", "pthread_mutex_lock"],
+    ["pthread_rwlock_rdlock(", "lock", "pthread_rwlock_rdlock"],
+    ["mtx_lock(", "lock", "mtx_lock"],
+    ["printf(", "log", "printf"],
+    ["fprintf(", "log", "fprintf"],
+    ["puts(", "log", "puts"],
+    ["syslog(", "log", "syslog"],
+    ["send(", "ipc", "send"],
+    ["recv(", "ipc", "recv"],
+    ["fopen(", "io", "fopen"],
+    ["open(", "io", "open"],
+  ] as const)("flags %s inside RT process function body", (call, kind, token) => {
+    const source = `
+      static void preet_limiter_process_interleaved(PreetBoostLimiter *lim) {
+          void *p = 0;
+          p = ${call}0);
+      }
+    `;
+    const violations = scanAudioRtSource(source, RT_FILE);
+    expect(violations).toHaveLength(1);
+    expect(violations[0]).toMatchObject({ file: RT_FILE, kind, token });
+  });
+
+  test("flags alloc, lock, log and IPC inside rt_callback body", () => {
+    const source = `#include <stdlib.h>
+
+void preet_audio_rt_callback(
+    PreetBoostLimiter *lim,
+    float *interleaved_lr,
+    size_t frames
+) {
+    void *scratch = malloc(1024);
+    pthread_mutex_lock(&g_lock);
+    printf("tick\\n");
+    send(g_fd, scratch, 16, 0);
+    free(scratch);
+}
+`;
+    const violations = scanAudioRtSource(source, RT_FILE);
+    expect(violations.map((violation) => [violation.line, violation.token, violation.kind])).toEqual([
+      [8, "malloc", "alloc"],
+      [9, "pthread_mutex_lock", "lock"],
+      [10, "printf", "log"],
+      [11, "send", "ipc"],
+      [12, "free", "alloc"],
+    ]);
+  });
+
+  test("allocations in non-RT setup/teardown functions are allowed", () => {
+    const source = `
+      bool preet_limiter_create(PreetBoostLimiter **out, uint32_t sample_rate) {
+          PreetBoostLimiter *lim = malloc(sizeof(*lim));
+          if (!lim) return false;
+          *out = lim;
+          return preet_limiter_init(lim, sample_rate);
+      }
+
+      void preet_limiter_destroy(PreetBoostLimiter *lim) {
+          free(lim);
+      }
+
+      static void *rt_scratch(void) {
+          return calloc(1, 32);
+      }
+    `;
+    expect(scanAudioRtSource(source, RT_FILE)).toEqual([]);
+  });
+
+  test("comments, string literals and char literals are stripped", () => {
+    const source = `
+      // malloc( printf( pthread_mutex_lock(
+      /* free( send( fopen( mtx_lock( */
+      void preet_limiter_process_interleaved(PreetBoostLimiter *lim) {
+          const char *literal = "malloc( printf( send( open(";
+          const char quote = '"';
+          const char brace = '{';
+          float clean = 1.0f;
+      }
+    `;
+    expect(scanAudioRtSource(source, RT_FILE)).toEqual([]);
+    const stripped = stripCCommentsAndStrings('a // x\nb /* y */ "c"');
+    expect(stripped.length).toBe('a // x\nb /* y */ "c"'.length);
+    expect(stripped).not.toContain("malloc");
+  });
+
+  test("lock, log and IO calls in helpers outside RT functions are still flagged", () => {
+    const source = `
+      static float fir_true_peak_4x(const PreetBoostLimiter *lim) {
+          syslog(0, "bad");
+          return 0.0f;
+      }
+
+      void preet_limiter_process_interleaved(PreetBoostLimiter *lim) {
+          fir_true_peak_4x(lim);
+      }
+    `;
+    expect(scanAudioRtSource(source, RT_FILE)).toEqual([
+      { file: RT_FILE, line: 3, token: "syslog", kind: "log" },
+    ]);
+  });
+
+  test("does not double-report fopen as open or fprintf as printf", () => {
+    const source = `
+      void preet_audio_rt_callback(void) {
+          fopen("x", "r");
+          fprintf((void *)0, "x");
+      }
+    `;
+    expect(scanAudioRtSource(source, RT_FILE).map((violation) => violation.token)).toEqual([
+      "fopen",
+      "fprintf",
+    ]);
+  });
+
+  test("packages/audio_rt/boost_limiter.c passes", async () => {
+    const filePath = join(import.meta.dir, "..", RT_FILE);
+    const source = await readFile(filePath, "utf8");
+    expect(scanAudioRtSource(source, RT_FILE)).toEqual([]);
+  });
+});

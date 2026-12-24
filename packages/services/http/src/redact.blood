@@ -1,0 +1,242 @@
+namespace preet_http;
+
+const REDACTED: str = "[REDACTED]"
+
+fn is_value_delim(b: u8) -> bool {
+    // Stop at whitespace, ';', '&', '"', '\'', ',', ')', ']', '}', '#'
+    b == 32 || b == 9 || b == 10 || b == 13
+        || b == 59 || b == 38 || b == 34 || b == 39
+        || b == 44 || b == 41 || b == 93 || b == 125 || b == 35
+}
+
+fn is_key_boundary_before(input: str, idx: u64) -> bool {
+    if idx == 0 {
+        return true
+    }
+    let b = input.byte(idx - 1)
+    // Non-alphanumeric and not '_' or '-'
+    let is_alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    !is_alnum && b != 95 && b != 45
+}
+
+fn match_ascii_ci(input: str, pos: u64, needle_lower: str) -> bool {
+    if pos + needle_lower.len() > input.len() {
+        return false
+    }
+    for i in 0..needle_lower.len() {
+        let b = input.byte(pos + i)
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if lb != needle_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+fn skip_ws(input: str, start: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= input.len() {
+            break i
+        }
+        let b = input.byte(i)
+        if b == 32 || b == 9 {
+            continue(i + 1)
+        }
+        break i
+    }
+}
+
+fn skip_until_delim(input: str, start: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= input.len() || is_value_delim(input.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+fn skip_json_string_end(input: str, start: u64) -> u64 {
+    // Assumes `start` is just after the opening '"'.
+    loop (i: u64 = start, escaped: bool = false) {
+        if i >= input.len() {
+            break i
+        }
+        let b = input.byte(i)
+        if escaped {
+            continue(i + 1, false)
+        }
+        if b == 92 {
+            continue(i + 1, true)
+        }
+        if b == 34 {
+            break i
+        }
+        continue(i + 1, false)
+    }
+}
+
+// Structured redactor for logs, error messages, crash reports, and F12 diagnostics.
+// Scrubs on ANY host:
+// - Cookie keys: SID=, SAPISID=, APISID=, SSID=, HSID=, LSID=, PAPISID=, SIDCC=, LOGIN_INFO=, __Secure-*=, __Host-*=
+// - JSON fields: "Authorization": "...", "po_token": "...", "poToken": "..."
+// - Auth schemes: Bearer <tok>, Basic <tok>, SAPISIDHASH <tok>, SAPISID1PHASH <tok>, SAPISID3PHASH <tok>
+// - Unquoted colon secrets: po_token: <tok>, X-Goog-Signature: <tok>
+// - Signed/token query params: sig=, n=, pot=, expire=, po_token=, poToken=, api_key=, key=, sparams=, signature=, lsig=, X-Goog-Signature=
+pub fn redact_secrets(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let at_boundary = is_key_boundary_before(input, i)
+
+        // 1. Auth schemes: Bearer, Basic, SAPISIDHASH, SAPISID1PHASH, SAPISID3PHASH + space/tab (case-insensitive)
+        if at_boundary {
+            let auth_len: u64 =
+                if match_ascii_ci(input, i, "sapisid1phash") { 13 }
+                else if match_ascii_ci(input, i, "sapisid3phash") { 13 }
+                else if match_ascii_ci(input, i, "sapisidhash") { 11 }
+                else if match_ascii_ci(input, i, "bearer") { 6 }
+                else if match_ascii_ci(input, i, "basic") { 5 }
+                else { 0 }
+            if auth_len > 0 && i + auth_len < input.len() {
+                let sep = input.byte(i + auth_len)
+                if sep == 32 || sep == 9 {
+                    out.push_str(input[i..(i + auth_len + 1)])
+                    out.push_str(REDACTED)
+                    let vstart = skip_ws(input, i + auth_len + 1)
+                    i = skip_until_delim(input, vstart)
+                    continue
+                }
+            }
+        }
+
+        // 2. JSON "Authorization": "...", "po_token": "...", "poToken": "..."
+        if input.byte(i) == 34 {
+            let matched_key: u64 =
+                if match_ascii_ci(input, i, "\"authorization\"") { 15 }
+                else if match_ascii_ci(input, i, "\"po_token\"") { 10 }
+                else if match_ascii_ci(input, i, "\"potoken\"") { 9 }
+                else { 0 }
+            if matched_key > 0 {
+                let after_key = skip_ws(input, i + matched_key)
+                if after_key < input.len() && input.byte(after_key) == 58 {
+                    let after_colon = skip_ws(input, after_key + 1)
+                    if after_colon < input.len() && input.byte(after_colon) == 34 {
+                        out.push_str(input[i..(after_colon + 1)])
+                        out.push_str(REDACTED)
+                        out.push_byte(34)
+                        let val_end = skip_json_string_end(input, after_colon + 1)
+                        i = if val_end < input.len() { val_end + 1 } else { val_end }
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 3. __Secure-<name>=<value> and __Host-<name>=<value>
+        if at_boundary {
+            let prefix_len: u64 =
+                if match_ascii_ci(input, i, "__secure-") { 9 }
+                else if match_ascii_ci(input, i, "__host-") { 7 }
+                else { 0 }
+            if prefix_len > 0 {
+                let eq = loop (j: u64 = i + prefix_len) {
+                    if j >= input.len() {
+                        break input.len()
+                    }
+                    let b = input.byte(j)
+                    if b == 61 {
+                        break j
+                    }
+                    if is_value_delim(b) {
+                        break input.len()
+                    }
+                    continue(j + 1)
+                }
+                if eq < input.len() {
+                    out.push_str(input[i..(eq + 1)])
+                    out.push_str(REDACTED)
+                    i = skip_until_delim(input, eq + 1)
+                    continue
+                }
+            }
+        }
+
+        // 4. Key:Value secrets (unquoted log/header lines: po_token:, X-Goog-Signature:)
+        if at_boundary {
+            let colon_len: u64 =
+                if match_ascii_ci(input, i, "x-goog-signature:") { 17 }
+                else if match_ascii_ci(input, i, "po_token:") { 9 }
+                else { 0 }
+            if colon_len > 0 {
+                let vstart = skip_ws(input, i + colon_len)
+                if vstart < input.len() && input.byte(vstart) == 34 {
+                    out.push_str(input[i..(vstart + 1)])
+                    out.push_str(REDACTED)
+                    out.push_byte(34)
+                    let val_end = skip_json_string_end(input, vstart + 1)
+                    i = if val_end < input.len() { val_end + 1 } else { val_end }
+                } else {
+                    out.push_str(input[i..vstart])
+                    out.push_str(REDACTED)
+                    i = skip_until_delim(input, vstart)
+                }
+                continue
+            }
+        }
+
+        // 5. Key=Value secrets (cookies & signed query params on ANY host)
+        if at_boundary {
+            let kv_len: u64 =
+                if match_ascii_ci(input, i, "x-goog-signature=") { 17 }
+                else if match_ascii_ci(input, i, "login_info=") { 11 }
+                else if match_ascii_ci(input, i, "signature=") { 10 }
+                else if match_ascii_ci(input, i, "po_token=") { 9 }
+                else if match_ascii_ci(input, i, "sapisid=") { 8 }
+                else if match_ascii_ci(input, i, "papisid=") { 8 }
+                else if match_ascii_ci(input, i, "potoken=") { 8 }
+                else if match_ascii_ci(input, i, "api_key=") { 8 }
+                else if match_ascii_ci(input, i, "sparams=") { 8 }
+                else if match_ascii_ci(input, i, "apisid=") { 7 }
+                else if match_ascii_ci(input, i, "expire=") { 7 }
+                else if match_ascii_ci(input, i, "sidcc=") { 6 }
+                else if match_ascii_ci(input, i, "hsid=") { 5 }
+                else if match_ascii_ci(input, i, "ssid=") { 5 }
+                else if match_ascii_ci(input, i, "lsid=") { 5 }
+                else if match_ascii_ci(input, i, "lsig=") { 5 }
+                else if match_ascii_ci(input, i, "sid=") { 4 }
+                else if match_ascii_ci(input, i, "sig=") { 4 }
+                else if match_ascii_ci(input, i, "pot=") { 4 }
+                else if match_ascii_ci(input, i, "key=") { 4 }
+                else if match_ascii_ci(input, i, "n=") { 2 }
+                else { 0 }
+            if kv_len > 0 {
+                out.push_str(input[i..(i + kv_len)])
+                out.push_str(REDACTED)
+                i = skip_until_delim(input, i + kv_len)
+                continue
+            }
+        }
+
+        out.push_byte(input.byte(i))
+        i = i + 1
+    }
+    out.to_str() catch { std.Malformed { .. } => REDACTED }
+}
+
+// Redact an HTTP header value by header name (case-insensitive).
+pub fn redact_header(name: str, value: str) -> str {
+    let lower = to_ascii_lower(name.trim())
+    if lower == "cookie"
+        || lower == "set-cookie"
+        || lower == "authorization"
+        || lower == "proxy-authorization"
+        || lower == "sapisid"
+        || lower == "x-goog-authuser"
+        || lower == "x-goog-pageid"
+        || lower == "x-youtube-client-auth"
+        || lower == "x-goog-signature"
+    {
+        return REDACTED
+    }
+    redact_secrets(value)
+}

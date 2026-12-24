@@ -1,0 +1,183 @@
+namespace preet_local_folders;
+
+fn make_entry(rel_path: str, size_bytes: u64, is_symlink: bool, ext: str) -> LocalFileEntry {
+    LocalFileEntry { rel_path: rel_path.clone(), size_bytes, is_symlink, ext: ext.clone() }
+}
+
+test "supported audio extensions are case-insensitive" {
+    assert(is_supported_audio_ext("song.flac"))
+    assert(is_supported_audio_ext("song.FLAC"))
+    assert(is_supported_audio_ext("dir/Track.Mp3"))
+    assert(is_supported_audio_ext("a/b/c.m4a"))
+    assert(is_supported_audio_ext("a/b/c.M4A"))
+    assert(is_supported_audio_ext("podcast.ogg"))
+    assert(is_supported_audio_ext("voice.OpUs"))
+    assert(is_supported_audio_ext("master.WaV"))
+    assert(is_supported_audio_ext("music\\track.flac"))
+}
+
+test "unsupported and degenerate extensions are rejected" {
+    assert(!is_supported_audio_ext(""))
+    assert(!is_supported_audio_ext("dir/"))
+    assert(!is_supported_audio_ext("song"))
+    assert(!is_supported_audio_ext("song.txt"))
+    assert(!is_supported_audio_ext("song.mp3.bak"))
+    assert(!is_supported_audio_ext("video.mp4"))
+    assert(!is_supported_audio_ext("image.flac.png"))
+    assert(!is_supported_audio_ext(".mp3"))
+    assert(!is_supported_audio_ext("dir/.flac"))
+}
+
+test "path traversal and nul bytes are rejected" {
+    assert(has_path_traversal(".."))
+    assert(has_path_traversal("../secret.flac"))
+    assert(has_path_traversal("a/../b.mp3"))
+    assert(has_path_traversal("a/.."))
+    assert(has_path_traversal("a\\..\\b.wav"))
+    assert(has_path_traversal("\0"))
+    assert(has_path_traversal("music/track\0.mp3"))
+
+    assert(!has_path_traversal(""))
+    assert(!has_path_traversal("music/album/track.flac"))
+    assert(!has_path_traversal("music/foo..bar.mp3"))
+    assert(!has_path_traversal("music/...mp3"))
+    assert(!has_path_traversal("music/a..b/c.ogg"))
+}
+
+test "filter_safe_audio_entries drops symlinks traversal zero-byte and unsupported" {
+    let entries: Vec<LocalFileEntry> = [
+        make_entry("artist/good.FLAC", 1024, false, ".FLAC"),
+        make_entry("artist/link.mp3", 2048, true, ".mp3"),
+        make_entry("../escape.wav", 4096, false, ".wav"),
+        make_entry("artist/empty.opus", 0, false, ".opus"),
+        make_entry("artist/notes.txt", 512, false, ".txt"),
+        make_entry("artist/bad\0name.m4a", 512, false, ".m4a"),
+        make_entry("artist/safe.ogg", 256, false, ".ogg"),
+    ]
+    let safe = filter_safe_audio_entries(entries.view_of())
+    assert(safe.len() == 2)
+    assert(safe[0].rel_path == "artist/good.FLAC")
+    assert(safe[1].rel_path == "artist/safe.ogg")
+}
+
+test "derive_title_from_path strips directory and extension safely" {
+    assert(derive_title_from_path("") == "")
+    assert(derive_title_from_path("dir/") == "")
+    assert(derive_title_from_path("track.flac") == "track")
+    assert(derive_title_from_path("artist/album/01 - Song.MP3") == "01 - Song")
+    assert(derive_title_from_path("artist\\album\\Track.wav") == "Track")
+    assert(derive_title_from_path("artist/no_ext") == "no_ext")
+    assert(derive_title_from_path(".mp3") == ".mp3")
+    assert(derive_title_from_path("dir/.hidden") == ".hidden")
+    assert(derive_title_from_path("dir/.hidden.opus") == ".hidden")
+    assert(derive_title_from_path("संगीत/कुन फाया कुन.flac") == "कुन फाया कुन")
+}
+
+test "unicode and Devanagari names and paths are handled byte-safely" {
+    assert(is_supported_audio_ext("संगीत/कुन फाया कुन.flac"))
+    assert(is_supported_audio_ext("संगीत/कुन फाया कुन.FLAC"))
+    assert(is_supported_audio_ext("हिन्दी/गाना.mp3"))
+    assert(is_supported_audio_ext("🎵/album/ट्रैक.opus"))
+    assert(!has_path_traversal("संगीत/कुन फाया कुन.flac"))
+    assert(!has_path_traversal("हिन्दी/गाना..mp3"))
+    assert(has_path_traversal("संगीत/../गाना.mp3"))
+    assert(derive_title_from_path("संगीत/कुन फाया कुन.flac") == "कुन फाया कुन")
+    assert(derive_title_from_path("हिन्दी/०१. गाना.MP3") == "०१. गाना")
+    assert(derive_title_from_path("🎵/album/ट्रैक.opus") == "ट्रैक")
+
+    let entries: Vec<LocalFileEntry> = [
+        make_entry("संगीत/कुन फाया कुन.flac", 100, false, ".flac"),
+        make_entry("हिन्दी/गाना.mp3", 200, false, ".mp3"),
+        make_entry("🎵/album/ट्रैक.opus", 300, false, ".opus"),
+    ]
+    let safe = filter_safe_audio_entries(entries.view_of())
+    assert(safe.len() == 3)
+    assert(safe[0].rel_path == "संगीत/कुन फाया कुन.flac")
+    assert(safe[1].rel_path == "हिन्दी/गाना.mp3")
+    assert(safe[2].rel_path == "🎵/album/ट्रैक.opus")
+}
+
+test "filter_safe_audio_entries deduplicates paths preserving first-seen entry" {
+    let entries: Vec<LocalFileEntry> = [
+        make_entry("artist/dupe.flac", 111, false, ".flac"),
+        make_entry("artist/unique.mp3", 222, false, ".mp3"),
+        make_entry("artist/dupe.flac", 999, false, ".flac"),
+        make_entry("artist/unique.mp3", 333, false, ".mp3"),
+        make_entry("artist/dupe.flac", 444, true, ".flac"),
+        make_entry("artist/other.ogg", 555, false, ".ogg"),
+        make_entry("artist/other.ogg", 666, false, ".ogg"),
+    ]
+    let safe = filter_safe_audio_entries(entries.view_of())
+    assert(safe.len() == 3)
+    assert(safe[0].rel_path == "artist/dupe.flac")
+    assert(safe[0].size_bytes == 111)
+    assert(safe[1].rel_path == "artist/unique.mp3")
+    assert(safe[1].size_bytes == 222)
+    assert(safe[2].rel_path == "artist/other.ogg")
+    assert(safe[2].size_bytes == 555)
+}
+
+test "hidden dotfiles and unsupported extensions are skipped" {
+    assert(!is_supported_audio_ext(".hidden.flac"))
+    assert(!is_supported_audio_ext("dir/.hidden.flac"))
+    assert(!is_supported_audio_ext(".hidden.flac.mp3"))
+    assert(!is_supported_audio_ext(".DS_Store"))
+    assert(!is_supported_audio_ext(".hidden/track.mp3"))
+    assert(!is_supported_audio_ext("dir/.thumb/track.opus"))
+    assert(is_supported_audio_ext("dir/track.mp3"))
+
+    let entries: Vec<LocalFileEntry> = [
+        make_entry("dir/visible.flac", 100, false, ".flac"),
+        make_entry(".DS_Store", 10, false, ".DS_Store"),
+        make_entry("dir/.hidden.mp3", 20, false, ".mp3"),
+        make_entry(".hidden/track.ogg", 30, false, ".ogg"),
+        make_entry("dir/.cache/track.m4a", 40, false, ".m4a"),
+        make_entry("dir/notes.txt", 50, false, ".txt"),
+        make_entry("dir/cover.jpg", 60, false, ".jpg"),
+        make_entry("dir/archive.flac.bak", 70, false, ".bak"),
+        make_entry("dir/song.mp3", 80, false, ".mp3"),
+    ]
+    let safe = filter_safe_audio_entries(entries.view_of())
+    assert(safe.len() == 2)
+    assert(safe[0].rel_path == "dir/visible.flac")
+    assert(safe[1].rel_path == "dir/song.mp3")
+}
+
+test "scan_folder uses FolderReader.Empty and rejects invalid roots" {
+    provide { FolderReader.Empty } {
+        let ok: Vec<LocalFileEntry> = scan_folder("/Music") catch {
+            preet_contract.ParseErr { .. } => {
+                assert(false)
+                []
+            }
+        }
+        assert(ok.len() == 0)
+
+        let empty_rejected = false
+        let _e: Vec<LocalFileEntry> = scan_folder("") catch {
+            preet_contract.ParseErr { .. } => {
+                empty_rejected = true
+                []
+            }
+        }
+        assert(empty_rejected)
+
+        let ws_rejected = false
+        let _w: Vec<LocalFileEntry> = scan_folder("   ") catch {
+            preet_contract.ParseErr { .. } => {
+                ws_rejected = true
+                []
+            }
+        }
+        assert(ws_rejected)
+
+        let trav_rejected = false
+        let _t: Vec<LocalFileEntry> = scan_folder("/Music/../etc") catch {
+            preet_contract.ParseErr { .. } => {
+                trav_rejected = true
+                []
+            }
+        }
+        assert(trav_rejected)
+    }
+}

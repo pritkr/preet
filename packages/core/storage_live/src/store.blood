@@ -1,0 +1,164 @@
+namespace preet_storage_live;
+
+pub struct RecordedMigration {
+    pub pragmas_applied: Vec<str>,
+    pub versions_applied: Vec<u32>,
+    pub ddl_statements_count: u64,
+}
+
+pub fn empty_recorded_migration() -> RecordedMigration {
+    RecordedMigration {
+        pragmas_applied: [],
+        versions_applied: [],
+        ddl_statements_count: 0,
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i += 1
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+pub fn validate_pragma_plan(pragmas: [str]) -> () fails { preet_contract.ParseErr } {
+    if pragmas.is_empty() {
+        fail preet_contract.ParseErr {
+            field: "pragmas",
+            message: "pragma plan must not be empty",
+        }
+    }
+    let has_wal: bool = false
+    let has_fk: bool = false
+    let has_busy: bool = false
+    for raw in pragmas {
+        let stmt = to_ascii_lower(raw.trim())
+        if stmt.is_empty() {
+            fail preet_contract.ParseErr {
+                field: "pragmas",
+                message: "pragma statement must not be empty",
+            }
+        }
+        if stmt.contains("journal_mode") && stmt.contains("wal") {
+            has_wal = true
+        }
+        if stmt.contains("foreign_keys = on") {
+            has_fk = true
+        }
+        if stmt.contains("busy_timeout") {
+            has_busy = true
+        }
+    }
+    if !has_wal {
+        fail preet_contract.ParseErr {
+            field: "pragmas",
+            message: "pragma plan must enable WAL journal_mode",
+        }
+    }
+    if !has_fk {
+        fail preet_contract.ParseErr {
+            field: "pragmas",
+            message: "pragma plan must enable foreign_keys = ON",
+        }
+    }
+    if !has_busy {
+        fail preet_contract.ParseErr {
+            field: "pragmas",
+            message: "pragma plan must configure busy_timeout",
+        }
+    }
+}
+
+pub fn check_store_ddl_clean(ddl: [str]) -> () fails { preet_contract.ParseErr } {
+    for stmt in ddl {
+        if preet_db_schema.contains_forbidden_secret_column(stmt) {
+            fail preet_contract.ParseErr {
+                field: "ddl",
+                message: "DDL contains forbidden secret column name",
+            }
+        }
+    }
+}
+
+pub service StoreBackend {
+    fn record_pragma(sql: str) -> () fails { preet_contract.ParseErr };
+    fn apply_step(version: u32, name: str, statements: [str]) -> () fails { preet_contract.ParseErr };
+}
+
+pub layer StoreBackend.InMemory: StoreBackend {
+    let state: std.sync.Shared<std.sync.Mutex<RecordedMigration>> =
+        std.sync.Shared.new_mutex<RecordedMigration>(empty_recorded_migration())
+
+    fn record_pragma(sql: str) -> () fails { preet_contract.ParseErr } {
+        if sql.trim().is_empty() {
+            fail preet_contract.ParseErr {
+                field: "pragma",
+                message: "pragma SQL must be non-empty",
+            }
+        }
+        std.sync.Shared.with_mutex<RecordedMigration, ()>(state) { mut rec => {
+            rec.pragmas_applied.push(sql.clone())
+        }}
+    }
+
+    fn apply_step(version: u32, name: str, statements: [str]) -> () fails { preet_contract.ParseErr } {
+        if version == 0 || name.trim().is_empty() {
+            fail preet_contract.ParseErr {
+                field: "migration",
+                message: "migration version must be >= 1 and name must be non-empty",
+            }
+        }
+        if statements.is_empty() {
+            fail preet_contract.ParseErr {
+                field: "sql_statements",
+                message: "migration must contain at least one SQL statement",
+            }
+        }
+        check_store_ddl_clean(statements)?
+        std.sync.Shared.with_mutex<RecordedMigration, ()>(state) { mut rec => {
+            rec.versions_applied.push(version)
+            rec.ddl_statements_count += statements.len()
+        }}
+    }
+}
+
+pub fn bootstrap_store(current_version: u32) -> u32 needs { StoreBackend } fails { preet_contract.ParseErr } {
+    let all = preet_db_schema.all_migrations()
+    preet_db_schema.validate_monotonic_versions(all.view_of()) catch {
+        preet_db_schema.SchemaErr { message, .. } => fail preet_contract.ParseErr {
+            field: "migrations",
+            message: message.clone(),
+        },
+    }
+
+    let pragmas = preet_db_schema.pragma_statements()
+    validate_pragma_plan(pragmas.view_of())?
+    for sql in pragmas {
+        StoreBackend.record_pragma(sql)?
+    }
+
+    let pending = preet_db_schema.pending_migrations(current_version)
+    let latest: u32 = current_version
+    let i: u64 = 0
+    while i < pending.len() {
+        match pending.get_view(i) {
+            .Some(step) => {
+                check_store_ddl_clean(step.sql_statements.view_of())?
+                StoreBackend.apply_step(step.version, step.name, step.sql_statements.view_of())?
+                latest = step.version
+            },
+            .None => (),
+        }
+        i += 1
+    }
+    latest
+}

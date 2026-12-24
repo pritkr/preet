@@ -1,0 +1,24 @@
+namespace preet_services;
+
+pub service AudioOut {
+    fn caps() -> preet_contract.AudioCaps;
+}
+
+pub layer AudioOut.Mock(max_volume: f32, presentation_latency_ms: u32): AudioOut {
+    fn caps() -> preet_contract.AudioCaps {
+        let reported: f32 = if max_volume < 0.0 {
+            0.0
+        } else if max_volume > preet_contract.MAX_VOLUME {
+            preet_contract.MAX_VOLUME
+        } else {
+            max_volume
+        }
+        preet_contract.AudioCaps {
+            max_volume: reported,
+            has_limiter: true,
+            limiter_ceiling_dbtp: preet_contract.LIMITER_CEILING_DBTP,
+            sample_rate_hz: 48_000,
+            presentation_latency_ms: presentation_latency_ms,
+        }
+    }
+}

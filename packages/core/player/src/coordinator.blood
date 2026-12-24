@@ -1,0 +1,187 @@
+namespace preet_player;
+
+pub const MAX_VOLUME_PCT: u16 = 200
+pub const DEFAULT_VOLUME_PCT: u16 = 100
+
+pub struct PlaybackSnapshot {
+    pub queue: preet_queue.QueueEngine,
+    pub status: preet_contract.PlayerStatus,
+    pub pos_ms: u64,
+    pub volume_pct: u16,
+    pub active_client: Option<preet_contract.InnerTubeClientId>,
+    pub active_lyrics: Option<preet_lyrics.PreparedLyricsDocument>,
+}
+
+pub fn PlaybackSnapshot.new() -> PlaybackSnapshot {
+    PlaybackSnapshot {
+        queue: preet_queue.QueueEngine.new(),
+        status: .Stopped,
+        pos_ms: 0,
+        volume_pct: DEFAULT_VOLUME_PCT,
+        active_client: .None,
+        active_lyrics: .None,
+    }
+}
+
+priv fn current_track_id(snap: PlaybackSnapshot) -> Option<str> {
+    let .Some(idx) = snap.queue.snapshot.current_index else {
+        return .None
+    }
+    match snap.queue.snapshot.entries.get_view(idx) {
+        .Some(entry) => .Some(entry.track.id.clone()),
+        .None => .None,
+    }
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Applies a revision-fenced queue mutation to the snapshot.
+/// Fails with `IpcErr { kind: .QueueRevisionConflict, .. }` on stale revision.
+pub fn apply_queue_mutation(
+    move snap: PlaybackSnapshot,
+    move mutation: preet_contract.QueueMutation,
+    expected_rev: u64,
+) -> PlaybackSnapshot fails { preet_contract.IpcErr } {
+    if expected_rev != snap.queue.snapshot.queue_rev {
+        fail preet_contract.IpcErr {
+            kind: .QueueRevisionConflict,
+            message: "expected_rev does not match current queue_rev",
+        }
+    }
+    let queue = move snap.queue
+    let _ = preet_queue.apply_mutation(mut queue, move mutation)?
+    PlaybackSnapshot {
+        queue,
+        status: snap.status,
+        pos_ms: snap.pos_ms,
+        volume_pct: snap.volume_pct,
+        active_client: snap.active_client,
+        active_lyrics: snap.active_lyrics,
+    }
+}
+
+/// Sets playback volume percentage, clamped to `0..=200`.
+pub fn set_volume_pct(move snap: PlaybackSnapshot, pct: u16) -> PlaybackSnapshot {
+    let clamped = if pct > MAX_VOLUME_PCT {
+        MAX_VOLUME_PCT
+    } else {
+        pct
+    }
+    PlaybackSnapshot {
+        queue: snap.queue,
+        status: snap.status,
+        pos_ms: snap.pos_ms,
+        volume_pct: clamped,
+        active_client: snap.active_client,
+        active_lyrics: snap.active_lyrics,
+    }
+}
+
+/// Advances playback position when playing and evaluates SponsorBlock skip segments.
+/// Returns `(next_snapshot, did_skip)`. When `suppressed_undo` is true, skips are suppressed.
+pub fn advance_position(
+    move snap: PlaybackSnapshot,
+    delta_ms: u64,
+    skip_segments: [preet_features.Segment],
+    suppressed_undo: bool,
+) -> (PlaybackSnapshot, bool) {
+    if snap.status != .Playing {
+        return (snap, false)
+    }
+    let next_pos = saturating_add_u64(snap.pos_ms, delta_ms)
+    let final_pos = next_pos
+    let did_skip = false
+
+    if !suppressed_undo {
+        let decision = preet_features.match_skip_segment(skip_segments, next_pos, .None)
+        match decision {
+            .SkipTo { target_ms, .. } => {
+                final_pos = target_ms
+                did_skip = true
+            },
+            .None => {},
+        }
+    }
+
+    let next_snap = PlaybackSnapshot {
+        queue: snap.queue,
+        status: snap.status,
+        pos_ms: final_pos,
+        volume_pct: snap.volume_pct,
+        active_client: snap.active_client,
+        active_lyrics: snap.active_lyrics,
+    }
+    (next_snap, did_skip)
+}
+
+/// Resolves the best audio candidate for the current queue entry using the existing
+/// InnerTube, PO-token, and StreamSource effect boundaries without leaking secrets.
+pub fn resolve_current_audio(
+    snap: PlaybackSnapshot,
+) -> Option<preet_innertube.StreamCandidate>
+    needs { preet_innertube.InnerTubeTransport, preet_potoken.TokenMinter, preet_transport.StreamSource }
+    fails { preet_contract.ParseErr }
+{
+    let .Some(video_id) = current_track_id(snap) else {
+        return .None
+    }
+    let client_id = snap.active_client ?? .Ios
+    let requested_auth: preet_contract.AuthMode = .AnonymousOnly
+
+    // Optional PO token minting: tolerated when unavailable (e.g. anonymous/offline paths).
+    // Raw tokens are never logged or embedded in error messages.
+    let po_cache = preet_potoken.new_cache()
+    let po_key = preet_potoken.PoKey {
+        scope: .Player,
+        client: client_id,
+        identity_hash: 0,
+        video_id: .Some(video_id.clone()),
+    }
+    let _po_available: bool = try {
+        let _ = preet_potoken.get_or_mint(mut po_cache, po_key, 0)?
+        true
+    } catch {
+        preet_contract.AuthErr { .. } => false,
+    }
+
+    let body_json = r#"{"videoId":""#
+    body_json.push(video_id)
+    body_json.push(r#""}"#)
+
+    let env = preet_innertube.build_envelope(client_id, "player", body_json, requested_auth, []) catch {
+        preet_contract.AuthErr { .. } => fail preet_contract.ParseErr {
+            field: "auth",
+            message: "player request rejected by auth isolation policy",
+        },
+    }
+
+    let resp = preet_innertube.InnerTubeTransport.post(env) catch {
+        preet_contract.NetErr { .. } => fail preet_contract.ParseErr {
+            field: "player",
+            message: "player transport request failed",
+        },
+        preet_contract.AuthErr { .. } => fail preet_contract.ParseErr {
+            field: "auth",
+            message: "player transport rejected request auth",
+        },
+    }
+
+    let candidates = preet_innertube.parse_player_candidates(std.bytes.of_str(resp.body).view_of())?
+    let best = preet_innertube.pick_best_audio(candidates.view_of())
+    let _ = preet_transport.StreamSource.duration_ms()
+    best
+}
+
+/// Computes the whole-word, Devanagari-safe lyric cursor for the current snapshot.
+pub fn lyric_cursor_for(snap: PlaybackSnapshot) -> Option<preet_contract.LyricCursor> {
+    match snap.active_lyrics {
+        .Some(doc) => .Some(preet_lyrics.cursor_at(doc, snap.pos_ms, 0, 0)),
+        .None => .None,
+    }
+}

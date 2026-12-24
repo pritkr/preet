@@ -1,0 +1,380 @@
+namespace preet_features;
+
+pub enum DownloadState {
+    Queued,
+    Downloading {
+        bytes_done: u64,
+        total_bytes: u64,
+    },
+    Completed,
+    Failed {
+        reason: str,
+    },
+}
+
+pub struct PartProgress {
+    pub track_id: str,
+    pub part_path: str,
+    pub state: DownloadState,
+}
+
+pub struct OfflineEntry {
+    pub track_id: str,
+    pub size_bytes: u64,
+    pub last_played_ms: u64,
+}
+
+/// Starts or resumes a `.part` download.
+/// Existing bytes equal to a known total are complete; an overrun part is a
+/// typed failure rather than silently publishing an oversized file.
+pub fn begin_or_resume(existing_part_bytes: u64, total_bytes: u64) -> DownloadState {
+    if total_bytes > 0 {
+        if existing_part_bytes > total_bytes {
+            return .Failed { reason: "part file exceeds declared total size" }
+        }
+        if existing_part_bytes == total_bytes {
+            return .Completed
+        }
+    }
+    .Downloading {
+        bytes_done: existing_part_bytes,
+        total_bytes: total_bytes,
+    }
+}
+
+pub fn advance_download(state: DownloadState, chunk_bytes: u64) -> DownloadState {
+    match state {
+        .Queued => .Downloading {
+            bytes_done: chunk_bytes,
+            total_bytes: 0,
+        },
+        .Downloading { bytes_done, total_bytes } => {
+            let next = if std.u64.MAX - bytes_done < chunk_bytes {
+                std.u64.MAX
+            } else {
+                bytes_done + chunk_bytes
+            }
+            if total_bytes > 0 && next >= total_bytes {
+                .Completed
+            } else {
+                .Downloading {
+                    bytes_done: next,
+                    total_bytes: total_bytes,
+                }
+            }
+        },
+        .Completed => .Completed,
+        .Failed { reason } => .Failed { reason: reason.clone() },
+    }
+}
+
+pub fn fail_download(reason: str) -> DownloadState {
+    .Failed { reason: reason.clone() }
+}
+
+pub fn resume_offset(state: DownloadState) -> u64 {
+    match state {
+        .Downloading { bytes_done, total_bytes: _ } => bytes_done,
+        .Queued => 0,
+        .Completed => 0,
+        .Failed { reason: _ } => 0,
+    }
+}
+
+pub fn part_file_name(final_path: str) -> str {
+    let out = final_path.clone()
+    out.push(".part")
+    out
+}
+
+/// Selects oldest-first evictions until the remaining set fits `quota_bytes`.
+/// Uses a two-limb total so sums beyond `u64.MAX` still compare correctly
+/// against a quota of `u64.MAX`, and zero-byte entries are never evicted.
+pub fn select_evictions(items: [OfflineEntry], quota_bytes: u64) -> Vec<str> {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let sorted: Vec<OfflineEntry> = []
+    for item in items {
+        let size = item.size_bytes
+        let room = std.u64.MAX - lo
+        if room < size {
+            lo = size - room - 1
+            if hi < std.u64.MAX {
+                hi += 1
+            }
+        } else {
+            lo += size
+        }
+        sorted.push(OfflineEntry {
+            track_id: item.track_id.clone(),
+            size_bytes: item.size_bytes,
+            last_played_ms: item.last_played_ms,
+        })
+    }
+    if hi == 0 && lo <= quota_bytes {
+        return []
+    }
+    sorted.sort_by { a, b =>
+        if a.last_played_ms < b.last_played_ms {
+            .Less
+        } else if a.last_played_ms > b.last_played_ms {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let evicted: Vec<str> = []
+    for item in sorted {
+        if hi == 0 && lo <= quota_bytes {
+            break
+        }
+        if item.size_bytes == 0 {
+            continue
+        }
+        evicted.push(item.track_id.clone())
+        let size = item.size_bytes
+        if lo >= size {
+            lo -= size
+        } else if hi > 0 {
+            let borrow = size - lo
+            hi -= 1
+            lo = std.u64.MAX - borrow + 1
+        } else {
+            lo = 0
+        }
+    }
+    evicted
+}
+
+// ---------------------------------------------------------------------------
+// Offline retention pools (P2/P3 consensus §2.3)
+// ---------------------------------------------------------------------------
+
+/// Strict storage pool boundary: explicitly retained (pinned offline
+/// downloads) is never silently LRU-evicted, while ephemeral cache content
+/// (stream segments, artwork, lyrics) is evictable within its quota.
+@derive(Copy, Eq)
+pub enum StoragePool {
+    ExplicitlyRetained,
+    EphemeralCache,
+}
+
+/// Result of a storage quota check. Retained overflow is surfaced as a typed
+/// QuotaExceeded so the UI can prompt, never resolved by silent eviction.
+@derive(Copy)
+pub enum QuotaCheckResult {
+    Fits,
+    QuotaExceeded {
+        needed_bytes: u64,
+        available_bytes: u64,
+    },
+}
+
+/// Checks whether needed_bytes fit in quota_bytes.
+/// Explicitly retained usage must fit directly; ephemeral cache usage can be
+/// LRU-evicted first, so only an item larger than the entire cache quota fails.
+pub fn check_storage_quota(
+    pool: StoragePool,
+    used_bytes: u64,
+    quota_bytes: u64,
+    needed_bytes: u64,
+) -> QuotaCheckResult {
+    match pool {
+        .ExplicitlyRetained => {
+            let available = if used_bytes >= quota_bytes {
+                0
+            } else {
+                quota_bytes - used_bytes
+            }
+            if used_bytes > quota_bytes || needed_bytes > available {
+                .QuotaExceeded {
+                    needed_bytes: needed_bytes,
+                    available_bytes: available,
+                }
+            } else {
+                .Fits
+            }
+        }
+        .EphemeralCache => {
+            if needed_bytes > quota_bytes {
+                .QuotaExceeded {
+                    needed_bytes: needed_bytes,
+                    available_bytes: quota_bytes,
+                }
+            } else {
+                .Fits
+            }
+        }
+    }
+}
+
+/// An offline entry tagged with its retention pool.
+pub struct PooledOfflineEntry {
+    pub track_id: str,
+    pub size_bytes: u64,
+    pub last_played_ms: u64,
+    pub pool: StoragePool,
+}
+
+priv fn saturating_add_bytes(total: u64, add: u64) -> u64 {
+    if total > std.u64.MAX - add {
+        std.u64.MAX
+    } else {
+        total + add
+    }
+}
+
+/// Selects oldest-first LRU evictions from the ephemeral pool only.
+/// Explicitly retained entries are never returned, even when the retained
+/// bytes alone exceed the quota (callers surface that via check_storage_quota).
+pub fn select_pool_evictions(items: [PooledOfflineEntry], quota_bytes: u64) -> Vec<str> {
+    let retained_bytes: u64 = 0
+    let ephemerals: Vec<PooledOfflineEntry> = []
+    for item in items {
+        match item.pool {
+            .ExplicitlyRetained => {
+                retained_bytes = saturating_add_bytes(retained_bytes, item.size_bytes)
+            }
+            .EphemeralCache => {
+                ephemerals.push(PooledOfflineEntry {
+                    track_id: item.track_id.clone(),
+                    size_bytes: item.size_bytes,
+                    last_played_ms: item.last_played_ms,
+                    pool: item.pool,
+                })
+            }
+        }
+    }
+    let ephemeral_budget = if retained_bytes >= quota_bytes {
+        0
+    } else {
+        quota_bytes - retained_bytes
+    }
+    let used: u64 = 0
+    for item in ephemerals {
+        used = saturating_add_bytes(used, item.size_bytes)
+    }
+    let evicted: Vec<str> = []
+    if used <= ephemeral_budget {
+        return evicted
+    }
+    ephemerals.sort_by { a, b =>
+        if a.last_played_ms < b.last_played_ms {
+            .Less
+        } else if a.last_played_ms > b.last_played_ms {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    for item in ephemerals {
+        if used <= ephemeral_budget {
+            break
+        }
+        if item.size_bytes == 0 {
+            continue
+        }
+        evicted.push(item.track_id.clone())
+        used -= item.size_bytes
+    }
+    evicted
+}
+
+// ---------------------------------------------------------------------------
+// Safe orphan .part sweep rule (P2/P3 consensus §2.3)
+// ---------------------------------------------------------------------------
+
+/// Orphaned .part files must be strictly older than 24h to be swept.
+pub const PART_SWEEP_AGE_MS: u64 = 86_400_000
+
+/// Local .part state considered by the startup sweep.
+@derive(Copy, Eq)
+pub struct PartFileState {
+    pub referenced_in_db: bool,
+    pub age_ms: u64,
+}
+
+/// Paused/interrupted .part files referenced in the DB survive the 24h
+/// sweep indefinitely. Only unreferenced orphaned .part files strictly
+/// older than 24h are swept.
+pub fn should_sweep_part_file(state: PartFileState) -> bool {
+    if state.referenced_in_db {
+        return false
+    }
+    state.age_ms > PART_SWEEP_AGE_MS
+}
+
+// ---------------------------------------------------------------------------
+// N32 safe .part resume identity validation
+// ---------------------------------------------------------------------------
+
+/// Identity of a .part download as recorded locally or returned by the
+/// server on a range response. Missing (None) validators never append.
+pub struct ResumeValidator {
+    pub track_id: str,
+    pub itag: u32,
+    pub expected_bytes: u64,
+    pub etag_or_modified: Option<str>,
+}
+
+/// Returned range boundary for a resume request (inclusive byte offsets).
+@derive(Copy, Eq)
+pub struct ResumeRange {
+    pub start_inclusive: u64,
+    pub end_inclusive: u64,
+    pub total_bytes: u64,
+}
+
+@derive(Copy, Eq)
+pub enum ResumeDecision {
+    Append,
+    RestartFromZero,
+}
+
+/// N32: append only when the local .part identity, server validator and
+/// returned range boundary all match exactly. Any missing or contradictory
+/// validator/range triggers a clean restart from byte 0.
+pub fn decide_resume(
+    local: ResumeValidator,
+    remote: ResumeValidator,
+    part_bytes: u64,
+    range: ResumeRange,
+) -> ResumeDecision {
+    let expected_bytes = local.expected_bytes
+    if local.track_id != remote.track_id {
+        return .RestartFromZero
+    }
+    if local.itag != remote.itag {
+        return .RestartFromZero
+    }
+    if expected_bytes != remote.expected_bytes {
+        return .RestartFromZero
+    }
+    if expected_bytes == 0 || part_bytes == 0 || part_bytes >= expected_bytes {
+        return .RestartFromZero
+    }
+    let local_validator = match local.etag_or_modified {
+        .Some(value) => value,
+        .None => return .RestartFromZero,
+    }
+    let remote_validator = match remote.etag_or_modified {
+        .Some(value) => value,
+        .None => return .RestartFromZero,
+    }
+    if local_validator != remote_validator {
+        return .RestartFromZero
+    }
+    if range.total_bytes != expected_bytes {
+        return .RestartFromZero
+    }
+    if range.start_inclusive != part_bytes {
+        return .RestartFromZero
+    }
+    if range.end_inclusive < range.start_inclusive {
+        return .RestartFromZero
+    }
+    if range.end_inclusive >= expected_bytes {
+        return .RestartFromZero
+    }
+    .Append
+}

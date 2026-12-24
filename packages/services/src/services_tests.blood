@@ -1,0 +1,540 @@
+namespace preet_services;
+
+priv fn bytes_equal(value: Vec<u8>, expected: [u8]) -> bool {
+    if value.len() != expected.len() {
+        return false
+    }
+    for i in 0..expected.len() {
+        match value.get_cloned(i) {
+            .Some(b) => if b != expected[i] { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+priv fn test_cookie(name: str, value: str, domain: str, path: str) -> Cookie {
+    Cookie {
+        name: name.clone(),
+        value: value.clone(),
+        domain: domain.clone(),
+        path: path.clone(),
+        secure: true,
+        http_only: true,
+        same_site: SameSite.Lax,
+        expires_ms: .None,
+    }
+}
+
+test "Clock.Fixed reports its configured instant" {
+    provide { Clock.Fixed(1_700_000_000_000) } {
+        assert Clock.now_ms() == 1_700_000_000_000
+    }
+}
+
+test "Db.Memory scopes records, updates and lists prefixes" {
+    provide { Db.Memory } {
+        let ok: bool = try {
+            Db.put("tracks", "b", [2, 3])?
+            Db.put("tracks", "a", [1])?
+            Db.put("playlists", "a", [9, 9])?
+            let got = Db.get("tracks", "b")?
+            let got_ok: bool = match got { .Some(v) => bytes_equal(v, [2, 3]), .None => false }
+            assert got_ok
+            assert (Db.get("tracks", "missing")?).is_none()
+            assert (Db.get("playlists", "b")?).is_none()
+            let page = Db.list_prefix("tracks", "")?
+            assert page.len() == 2
+            assert page[0].key == "b" && bytes_equal(page[0].value, [2, 3])
+            assert page[1].key == "a" && bytes_equal(page[1].value, [1])
+            let one = Db.list_prefix("tracks", "a")?
+            assert one.len() == 1 && one[0].key == "a"
+            Db.put("tracks", "b", [7, 8, 9])?
+            let updated = Db.get("tracks", "b")?
+            let updated_ok: bool = match updated { .Some(v2) => bytes_equal(v2, [7, 8, 9]), .None => false }
+            assert updated_ok
+            assert Db.delete("tracks", "a")?
+            assert !(Db.delete("tracks", "a")?)
+            assert (Db.get("tracks", "a")?).is_none()
+            assert (Db.list_prefix("tracks", "")?).len() == 1
+            true
+        } catch {
+            preet_contract.DbErr { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "Db.Memory rejects empty table or key" {
+    provide { Db.Memory } {
+        let put_rejected: bool = try {
+            Db.put("", "k", [1])?
+            false
+        } catch {
+            preet_contract.DbErr { code, .. } => code == 1,
+        }
+        assert put_rejected
+        let get_rejected: bool = try {
+            let _ = Db.get("tracks", "")?
+            false
+        } catch {
+            preet_contract.DbErr { code, .. } => code == 1,
+        }
+        assert get_rejected
+        let list_rejected: bool = try {
+            let _ = Db.list_prefix("", "")?
+            false
+        } catch {
+            preet_contract.DbErr { code, .. } => code == 1,
+        }
+        assert list_rejected
+    }
+}
+
+test "CookieStore.Memory scopes domains, paths and cookie headers" {
+    provide { CookieStore.Memory } {
+        let ok: bool = try {
+            CookieStore.put(test_cookie("SAPISID", "abc", "music.youtube.com", "/"), 1_000)?
+            let hit = CookieStore.get("music.youtube.com", "/watch", "SAPISID", 1_000)?
+            let hit_ok: bool = match hit { .Some(c) => c.value == "abc", .None => false }
+            assert hit_ok
+            assert (CookieStore.get("www.youtube.com", "/", "SAPISID", 1_000)?).is_none()
+            CookieStore.put(test_cookie("PREF", "f6=8", ".youtube.com", "/"), 1_000)?
+            let sub = CookieStore.get("music.youtube.com", "/", "PREF", 1_000)?
+            let sub_ok: bool = match sub { .Some(c2) => c2.value == "f6=8", .None => false }
+            assert sub_ok
+            let apex = CookieStore.get("youtube.com", "/", "PREF", 1_000)?
+            let apex_ok: bool = match apex { .Some(c3) => c3.value == "f6=8", .None => false }
+            assert apex_ok
+            CookieStore.put(test_cookie("SCOPED", "yes", "music.youtube.com", "/browse"), 1_000)?
+            assert (CookieStore.get("music.youtube.com", "/browse/feed", "SCOPED", 1_000)?).is_some()
+            assert (CookieStore.get("music.youtube.com", "/watch", "SCOPED", 1_000)?).is_none()
+            let all = CookieStore.cookies_for("music.youtube.com", "/browse/feed", 1_000)?
+            assert all.len() == 3
+            let some = CookieStore.cookies_for("www.youtube.com", "/", 1_000)?
+            assert some.len() == 1 && some[0].name == "PREF"
+            true
+        } catch {
+            preet_contract.AuthErr { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "CookieStore.Memory prefers specific paths, expires and deletes cookies" {
+    provide { CookieStore.Memory } {
+        let ok: bool = try {
+            CookieStore.put(test_cookie("P", "root", "music.youtube.com", "/"), 1_000)?
+            CookieStore.put(test_cookie("P", "specific", "music.youtube.com", "/browse"), 1_000)?
+            let chosen = CookieStore.get("music.youtube.com", "/browse/feed", "P", 1_000)?
+            let chosen_ok: bool = match chosen { .Some(c) => c.value == "specific", .None => false }
+            assert chosen_ok
+            let expiring = test_cookie("EXP", "v", "music.youtube.com", "/")
+            expiring.expires_ms = .Some(2_000)
+            CookieStore.put(expiring, 1_000)?
+            assert (CookieStore.get("music.youtube.com", "/", "EXP", 1_999)?).is_some()
+            assert (CookieStore.get("music.youtube.com", "/", "EXP", 2_000)?).is_none()
+            let doomed = test_cookie("DEL", "v", "music.youtube.com", "/")
+            CookieStore.put(doomed, 1_000)?
+            let delete_now = test_cookie("DEL", "", "music.youtube.com", "/")
+            delete_now.expires_ms = .Some(1_000)
+            CookieStore.put(delete_now, 1_000)?
+            assert (CookieStore.get("music.youtube.com", "/", "DEL", 1_000)?).is_none()
+            assert CookieStore.remove("music.youtube.com", "/", "P")?
+            assert !(CookieStore.remove("music.youtube.com", "/", "P")?)
+            CookieStore.clear()?
+            assert (CookieStore.cookies_for("music.youtube.com", "/", 1_000)?).len() == 0
+            true
+        } catch {
+            preet_contract.AuthErr { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "CookieStore.Memory rejects absent names and hosts" {
+    provide { CookieStore.Memory } {
+        let bad_put: bool = try {
+            CookieStore.put(test_cookie("", "v", "music.youtube.com", "/"), 0)?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, .. } => match kind { .MissingCookies => true, _ => false },
+        }
+        assert bad_put
+        let bad_get: bool = try {
+            let _ = CookieStore.get("", "/", "SAPISID", 0)?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, .. } => match kind { .MissingCookies => true, _ => false },
+        }
+        assert bad_get
+    }
+}
+
+test "CookieStore.Memory enforces __Host-, __Secure-, and SameSite=None rules" {
+    provide { CookieStore.Memory } {
+        let host_domain_rejected: bool = try {
+            CookieStore.put(test_cookie("__Host-d", "1", ".youtube.com", "/"), 1_000)?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, .. } => match kind { .MissingCookies => true, _ => false },
+        }
+        assert host_domain_rejected
+
+        let host_path_rejected: bool = try {
+            CookieStore.put(test_cookie("__Host-p", "2", "music.youtube.com", "/api"), 1_000)?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, .. } => match kind { .MissingCookies => true, _ => false },
+        }
+        assert host_path_rejected
+
+        let host_insecure = test_cookie("__Host-s", "3", "music.youtube.com", "/")
+        host_insecure.secure = false
+        let host_insecure_rejected: bool = try {
+            CookieStore.put(host_insecure, 1_000)?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, .. } => match kind { .MissingCookies => true, _ => false },
+        }
+        assert host_insecure_rejected
+
+        let secure_insecure = test_cookie("__Secure-s", "4", ".youtube.com", "/")
+        secure_insecure.secure = false
+        let secure_rejected: bool = try {
+            CookieStore.put(secure_insecure, 1_000)?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, .. } => match kind { .MissingCookies => true, _ => false },
+        }
+        assert secure_rejected
+
+        let samesite_insecure = test_cookie("SS", "5", "music.youtube.com", "/")
+        samesite_insecure.secure = false
+        samesite_insecure.same_site = SameSite.None
+        let samesite_rejected: bool = try {
+            CookieStore.put(samesite_insecure, 1_000)?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, .. } => match kind { .MissingCookies => true, _ => false },
+        }
+        assert samesite_rejected
+
+        let accepted: bool = try {
+            CookieStore.put(test_cookie("__Host-ok", "1", "music.youtube.com", ""), 1_000)?
+            CookieStore.put(test_cookie("__Secure-ok", "2", ".youtube.com", "/"), 1_000)?
+            let ss_ok = test_cookie("SS_OK", "3", "music.youtube.com", "/")
+            ss_ok.same_site = SameSite.None
+            CookieStore.put(ss_ok, 1_000)?
+            assert (CookieStore.get("music.youtube.com", "/", "__Host-ok", 1_000)?).is_some()
+            assert (CookieStore.get("music.youtube.com", "/", "__Secure-ok", 1_000)?).is_some()
+            assert (CookieStore.get("music.youtube.com", "/", "SS_OK", 1_000)?).is_some()
+            true
+        } catch {
+            preet_contract.AuthErr { .. } => false,
+        }
+        assert accepted
+    }
+}
+
+test "CookieStore.Memory sorts cookies_for longest path first per RFC 6265 §5.4" {
+    provide { CookieStore.Memory } {
+        let ok: bool = try {
+            CookieStore.put(test_cookie("ROOT", "1", "music.youtube.com", "/"), 1_000)?
+            CookieStore.put(test_cookie("DEEP", "3", "music.youtube.com", "/youtubei/v1/browse"), 1_000)?
+            CookieStore.put(test_cookie("MID", "2", "music.youtube.com", "/youtubei"), 1_000)?
+            let matched = CookieStore.cookies_for("music.youtube.com", "/youtubei/v1/browse", 1_000)?
+            assert matched.len() == 3
+            assert matched[0].name == "DEEP"
+            assert matched[1].name == "MID"
+            assert matched[2].name == "ROOT"
+            assert build_cookie_header(matched) == "DEEP=3; MID=2; ROOT=1"
+            true
+        } catch {
+            preet_contract.AuthErr { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "CookieStore.Memory has_valid_session requires both SAPISID-family and SID-family" {
+    provide { CookieStore.Memory } {
+        let ok: bool = try {
+            assert !has_valid_session("music.youtube.com", 1_000)?
+            CookieStore.put(test_cookie("SAPISID", "abc", ".youtube.com", "/"), 1_000)?
+            assert !has_valid_session("music.youtube.com", 1_000)?
+            CookieStore.put(test_cookie("SID", "xyz", ".youtube.com", "/"), 1_000)?
+            assert has_valid_session("music.youtube.com", 1_000)?
+
+            let exp_sapisid = test_cookie("SAPISID", "abc", ".youtube.com", "/")
+            exp_sapisid.expires_ms = .Some(2_000)
+            CookieStore.put(exp_sapisid, 1_000)?
+            assert has_valid_session("music.youtube.com", 1_999)?
+            assert !has_valid_session("music.youtube.com", 2_000)?
+
+            CookieStore.clear()?
+            CookieStore.put(test_cookie("__Secure-3PAPISID", "a3", ".youtube.com", "/"), 1_000)?
+            CookieStore.put(test_cookie("__Secure-3PSID", "s3", ".youtube.com", "/"), 1_000)?
+            assert has_valid_session("music.youtube.com", 1_000)?
+
+            CookieStore.clear()?
+            CookieStore.put(test_cookie("__Secure-1PAPISID", "", ".youtube.com", "/"), 1_000)?
+            CookieStore.put(test_cookie("__Secure-1PSID", "s1", ".youtube.com", "/"), 1_000)?
+            assert !has_valid_session("music.youtube.com", 1_000)?
+            CookieStore.put(test_cookie("__Secure-1PAPISID", "a1", ".youtube.com", "/"), 1_000)?
+            assert has_valid_session("music.youtube.com", 1_000)?
+            true
+        } catch {
+            preet_contract.AuthErr { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "clear_cookie_draft and sapisid_auth_header match canonical semantics" {
+    let draft = "SAPISID=secret; SID=secret2"
+    draft = clear_cookie_draft(move draft)
+    assert draft.is_empty()
+    assert sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert epoch_ms_to_s(1_700_000_000_500) == 1_700_000_000
+    let from_ms = sapisid_auth_header("test_sapisid", "https://music.youtube.com", 1_700_000_000_500)
+    let from_s = format_sapisidhash("test_sapisid", "https://music.youtube.com", 1_700_000_000)
+    assert from_ms == from_s
+    assert from_ms.starts_with("SAPISIDHASH 1700000000_")
+    assert sapisid_auth_header("", "https://music.youtube.com", 1_700_000_000_500) == ""
+    assert sapisid_auth_header("test_sapisid", "", 1_700_000_000_500) == ""
+}
+
+test "SecretVault.Memory stores, overwrites and deletes secrets" {
+    provide { SecretVault.Memory } {
+        let ok: bool = try {
+            SecretVault.put("session", [1, 2, 3])?
+            let got = SecretVault.get("session")?
+            let got_ok: bool = match got { .Some(v) => bytes_equal(v, [1, 2, 3]), .None => false }
+            assert got_ok
+            SecretVault.put("session", [9])?
+            let got2 = SecretVault.get("session")?
+            let got2_ok: bool = match got2 { .Some(v2) => bytes_equal(v2, [9]), .None => false }
+            assert got2_ok
+            assert (SecretVault.get("missing")?).is_none()
+            assert SecretVault.delete("session")?
+            assert !(SecretVault.delete("session")?)
+            assert (SecretVault.get("session")?).is_none()
+            true
+        } catch {
+            preet_contract.AuthErr { .. } => false,
+        }
+        assert ok
+        let rejected: bool = try {
+            SecretVault.put("", [1])?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, .. } => match kind { .VaultUnavailable => true, _ => false },
+        }
+        assert rejected
+    }
+}
+
+test "JsSolver.Mock solves deterministically and rejects empty challenges" {
+    provide { JsSolver.Mock } {
+        let ok: bool = try {
+            assert JsSolver.solve(SolverOp.N, "abc")? == "n:abc"
+            assert JsSolver.solve(SolverOp.N, "abc")? == "n:abc"
+            assert JsSolver.solve(SolverOp.Sig, "xyz")? == "sig:xyz"
+            true
+        } catch {
+            preet_contract.SolverErr { .. } => false,
+        }
+        assert ok
+        let rejected: bool = try {
+            let _ = JsSolver.solve(SolverOp.Sig, "")?
+            false
+        } catch {
+            preet_contract.SolverErr { kind, .. } => match kind { .VmFailed => true, _ => false },
+        }
+        assert rejected
+    }
+}
+
+test "PoTokenProvider.Memory keys by video_id and invalidates exactly" {
+    provide { PoTokenProvider.Memory } {
+        let ok: bool = try {
+            let key_a = PoKey {
+                scope: PoScope.Gvs,
+                client: preet_contract.ClientKind.BloodUi,
+                identity_hash: 7,
+                video_id: .Some("video-a"),
+            }
+            let key_b = PoKey {
+                scope: PoScope.Gvs,
+                client: preet_contract.ClientKind.BloodUi,
+                identity_hash: 7,
+                video_id: .Some("video-b"),
+            }
+            let key_none = PoKey {
+                scope: PoScope.Gvs,
+                client: preet_contract.ClientKind.BloodUi,
+                identity_hash: 7,
+                video_id: .None,
+            }
+            let a1 = PoTokenProvider.get(key_a)?
+            let a2 = PoTokenProvider.get(key_a)?
+            assert a1.value == a2.value
+            let b1 = PoTokenProvider.get(key_b)?
+            assert b1.value != a1.value
+            let n1 = PoTokenProvider.get(key_none)?
+            assert n1.value != a1.value && n1.value != b1.value
+            PoTokenProvider.invalidate_it(key_a)
+            let a3 = PoTokenProvider.get(key_a)?
+            assert a3.value != a1.value
+            let b2 = PoTokenProvider.get(key_b)?
+            assert b2.value == b1.value
+            let subs = PoKey {
+                scope: PoScope.Subs,
+                client: preet_contract.ClientKind.BloodUi,
+                identity_hash: 7,
+                video_id: .Some("video-b"),
+            }
+            let s1 = PoTokenProvider.get(subs)?
+            assert s1.value != b1.value
+            true
+        } catch {
+            preet_contract.AuthErr { .. } => false,
+        }
+        assert ok
+        let bad = PoKey {
+            scope: PoScope.Player,
+            client: preet_contract.ClientKind.BloodUi,
+            identity_hash: 1,
+            video_id: .Some(""),
+        }
+        let rejected: bool = try {
+            let _ = PoTokenProvider.get(bad)?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, .. } => match kind { .RateLimited => true, _ => false },
+        }
+        assert rejected
+    }
+}
+
+test "StreamSource.Memory serves bounded reads and closes handles" {
+    let payload: Vec<u8> = []
+    payload.push_bytes([10, 20, 30, 40, 50])
+    provide { StreamSource.Memory(move payload) } {
+        let ok: bool = try {
+            let h = StreamSource.open(StreamRequest { uri: "mock://track" })?
+            assert h.id == 1
+            let head: Vec<u8> = []
+            head.push_bytes([0, 0, 0, 0])
+            let n = StreamSource.read_at(h, 0, mut head)?
+            assert n == 4
+            assert head[0] == 10 && head[1] == 20 && head[2] == 30 && head[3] == 40
+            let tail: Vec<u8> = []
+            tail.push_bytes([0, 0, 0, 0, 0, 0])
+            let n2 = StreamSource.read_at(h, 3, mut tail)?
+            assert n2 == 2
+            assert tail[0] == 40 && tail[1] == 50 && tail[2] == 0
+            let eof: Vec<u8> = []
+            eof.push_bytes([0, 0])
+            let n3 = StreamSource.read_at(h, 5, mut eof)?
+            assert n3 == 0
+            let beyond: bool = try {
+                let probe: Vec<u8> = []
+                probe.push_bytes([0])
+                let _ = StreamSource.read_at(h, 6, mut probe)?
+                false
+            } catch {
+                preet_contract.StreamErr { kind, http_status, .. } => match kind {
+                    .RangeRejected => http_status == 416,
+                    _ => false,
+                },
+            }
+            assert beyond
+            StreamSource.close(h)
+            let after_close: bool = try {
+                let probe: Vec<u8> = []
+                probe.push_bytes([0])
+                let _ = StreamSource.read_at(h, 0, mut probe)?
+                false
+            } catch {
+                preet_contract.StreamErr { kind, .. } => match kind { .NotFound => true, _ => false },
+            }
+            assert after_close
+            let big: Vec<u8> = []
+            let i: u64 = 0
+            while i <= STREAM_READ_MAX {
+                big.push(0)
+                i += 1
+            }
+            let h2 = StreamSource.open(StreamRequest { uri: "mock://other" })?
+            assert h2.id == 2
+            let too_big: bool = try {
+                let _ = StreamSource.read_at(h2, 0, mut big)?
+                false
+            } catch {
+                preet_contract.StreamErr { kind, http_status, .. } => match kind {
+                    .RangeRejected => http_status == 416,
+                    _ => false,
+                },
+            }
+            assert too_big
+            StreamSource.close(h2)
+            true
+        } catch {
+            preet_contract.StreamErr { .. } => false,
+        }
+        assert ok
+        let bad_open: bool = try {
+            let _ = StreamSource.open(StreamRequest { uri: "" })?
+            false
+        } catch {
+            preet_contract.StreamErr { kind, http_status, .. } => match kind {
+                .NotFound => http_status == 404,
+                _ => false,
+            },
+        }
+        assert bad_open
+    }
+}
+
+test "AudioOut.Mock publishes boost caps and presentation latency" {
+    provide { AudioOut.Mock(2.0, 24) } {
+        let caps = AudioOut.caps()
+        assert caps.max_volume == 2.0
+        assert caps.has_limiter
+        assert caps.limiter_ceiling_dbtp == -1.0
+        assert caps.sample_rate_hz == 48_000
+        assert caps.presentation_latency_ms == 24
+        let s = preet_contract.split_volume(1.75, caps.max_volume)
+        assert s.player_gain == 1.0 && s.dsp_pre_gain == 1.75 && s.applied_volume == 1.75
+        let anchor = preet_contract.PlaybackAnchor {
+            epoch: 1,
+            sequence: 7,
+            media_generation: 2,
+            discontinuity_id: 0,
+            position_ms: 1_234,
+            wall_time_ms: 50_000,
+            presentation_latency_ms: caps.presentation_latency_ms,
+            rate: 1.0,
+            playing: true,
+        }
+        assert anchor.presentation_latency_ms == caps.presentation_latency_ms
+    }
+}
+
+test "AudioOut.Mock clamps cap to the volume contract" {
+    provide { AudioOut.Mock(1.0, 12) } {
+        let caps = AudioOut.caps()
+        assert caps.max_volume == 1.0
+        assert caps.presentation_latency_ms == 12
+        let s = preet_contract.split_volume(1.8, caps.max_volume)
+        assert s.player_gain == 1.0 && s.dsp_pre_gain == 1.0 && s.applied_volume == 1.0
+    }
+    provide { AudioOut.Mock(5.0, 0) } {
+        assert AudioOut.caps().max_volume == preet_contract.MAX_VOLUME
+    }
+    provide { AudioOut.Mock(-1.0, 0) } {
+        assert AudioOut.caps().max_volume == 0.0
+    }
+}

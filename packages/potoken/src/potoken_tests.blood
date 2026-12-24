@@ -1,0 +1,354 @@
+namespace preet_potoken;
+
+priv fn mk_key(scope: PoScope, client: preet_contract.InnerTubeClientId, identity_hash: u64, video_id: Option<str>) -> PoKey {
+    PoKey {
+        scope: scope,
+        client: client,
+        identity_hash: identity_hash,
+        video_id: match video_id {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        },
+    }
+}
+
+priv layer TokenMinter.Fixed(token: str, ttl_ms: u64): TokenMinter {
+    fn mint(key: PoKey, now_ms: u64) -> PoTokenEntry fails { preet_contract.AuthErr } {
+        PoTokenEntry {
+            key: PoKey {
+                scope: key.scope,
+                client: key.client,
+                identity_hash: key.identity_hash,
+                video_id: match key.video_id {
+                    .Some(v) => .Some(v.clone()),
+                    .None => .None,
+                },
+            },
+            token: token.clone(),
+            expires_ms: now_ms + ttl_ms,
+        }
+    }
+}
+
+priv layer TokenMinter.WrongKey(token: str, ttl_ms: u64): TokenMinter {
+    fn mint(key: PoKey, now_ms: u64) -> PoTokenEntry fails { preet_contract.AuthErr } {
+        PoTokenEntry {
+            key: PoKey {
+                scope: key.scope,
+                client: key.client,
+                identity_hash: key.identity_hash + 1,
+                video_id: match key.video_id {
+                    .Some(v) => .Some(v.clone()),
+                    .None => .None,
+                },
+            },
+            token: token.clone(),
+            expires_ms: now_ms + ttl_ms,
+        }
+    }
+}
+
+test "strict keying across scope, client, identity_hash, and video_id" {
+    let cache: PoTokenCache = new_cache()
+    let base: PoKey = mk_key(.Gvs, .WebRemix, 1001, .Some("vid_a"))
+    let diff_scope: PoKey = mk_key(.Player, .WebRemix, 1001, .Some("vid_a"))
+    let diff_subs: PoKey = mk_key(.Subs, .WebRemix, 1001, .Some("vid_a"))
+    let diff_client: PoKey = mk_key(.Gvs, .Web, 1001, .Some("vid_a"))
+    let diff_ident: PoKey = mk_key(.Gvs, .WebRemix, 2002, .Some("vid_a"))
+    let diff_video: PoKey = mk_key(.Gvs, .WebRemix, 1001, .Some("vid_b"))
+    let no_video: PoKey = mk_key(.Gvs, .WebRemix, 1001, .None)
+
+    insert(mut cache, move mk_key(.Gvs, .WebRemix, 1001, .Some("vid_a")), "tok-base", 5000)
+    insert(mut cache, move mk_key(.Player, .WebRemix, 1001, .Some("vid_a")), "tok-player", 5000)
+    insert(mut cache, move mk_key(.Gvs, .Web, 1001, .Some("vid_a")), "tok-web", 5000)
+    insert(mut cache, move mk_key(.Gvs, .WebRemix, 2002, .Some("vid_a")), "tok-ident", 5000)
+    insert(mut cache, move mk_key(.Gvs, .WebRemix, 1001, .Some("vid_b")), "tok-vid-b", 5000)
+    insert(mut cache, move mk_key(.Gvs, .WebRemix, 1001, .None), "tok-none", 5000)
+
+    assert cache_len(cache) == 6
+    assert get_valid(cache, base, 1000) == .Some("tok-base")
+    assert get_valid(cache, diff_scope, 1000) == .Some("tok-player")
+    assert get_valid(cache, diff_subs, 1000) == .None
+    assert get_valid(cache, diff_client, 1000) == .Some("tok-web")
+    assert get_valid(cache, diff_ident, 1000) == .Some("tok-ident")
+    assert get_valid(cache, diff_video, 1000) == .Some("tok-vid-b")
+    assert get_valid(cache, no_video, 1000) == .Some("tok-none")
+}
+
+test "insert overwrites matching key in place logically" {
+    let cache: PoTokenCache = new_cache()
+    let k1: PoKey = mk_key(.Player, .MWeb, 7, .Some("abc"))
+    let k2: PoKey = mk_key(.Player, .MWeb, 7, .Some("def"))
+    insert(mut cache, move mk_key(.Player, .MWeb, 7, .Some("abc")), "old-tok", 2000)
+    insert(mut cache, move mk_key(.Player, .MWeb, 7, .Some("def")), "keep-tok", 2000)
+    insert(mut cache, move mk_key(.Player, .MWeb, 7, .Some("abc")), "new-tok", 9000)
+
+    assert cache_len(cache) == 2
+    assert get_valid(cache, k1, 5000) == .Some("new-tok")
+    assert get_valid(cache, k2, 1000) == .Some("keep-tok")
+}
+
+test "exact invalidate_it removes only matching key" {
+    let cache: PoTokenCache = new_cache()
+    insert(mut cache, move mk_key(.Gvs, .WebRemix, 42, .Some("v1")), "t1", 5000)
+    insert(mut cache, move mk_key(.Gvs, .WebRemix, 42, .Some("v2")), "t2", 5000)
+    insert(mut cache, move mk_key(.Gvs, .Web, 42, .Some("v1")), "t3", 5000)
+
+    assert !(invalidate_it(mut cache, mk_key(.Subs, .WebRemix, 42, .Some("v1"))))
+    assert !(invalidate_it(mut cache, mk_key(.Gvs, .WebRemix, 99, .Some("v1"))))
+    assert !(invalidate_it(mut cache, mk_key(.Gvs, .WebRemix, 42, .None)))
+    assert cache_len(cache) == 3
+
+    assert invalidate_it(mut cache, mk_key(.Gvs, .WebRemix, 42, .Some("v1")))
+    assert !(invalidate_it(mut cache, mk_key(.Gvs, .WebRemix, 42, .Some("v1"))))
+    assert cache_len(cache) == 2
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 42, .Some("v1")), 1000) == .None
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 42, .Some("v2")), 1000) == .Some("t2")
+    assert get_valid(cache, mk_key(.Gvs, .Web, 42, .Some("v1")), 1000) == .Some("t3")
+}
+
+test "TTL expiry and prune_expired" {
+    let cache: PoTokenCache = new_cache()
+    insert(mut cache, move mk_key(.Gvs, .WebRemix, 1, .Some("expired")), "t-exp", 1000)
+    insert(mut cache, move mk_key(.Gvs, .WebRemix, 1, .Some("boundary")), "t-bnd", 2000)
+    insert(mut cache, move mk_key(.Gvs, .WebRemix, 1, .Some("live")), "t-live", 2001)
+
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 1, .Some("expired")), 2000) == .None
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 1, .Some("boundary")), 2000) == .None
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 1, .Some("live")), 2000) == .Some("t-live")
+
+    let pruned: u64 = prune_expired(mut cache, 2000)
+    assert pruned == 2
+    assert cache_len(cache) == 1
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 1, .Some("live")), 2000) == .Some("t-live")
+}
+
+test "get_or_mint cache hit succeeds under TokenMinter.Unavailable" {
+    let cache: PoTokenCache = new_cache()
+    let key: PoKey = mk_key(.Player, .WebRemix, 11, .Some("hit"))
+    insert(mut cache, move mk_key(.Player, .WebRemix, 11, .Some("hit")), "cached-secret", 5000)
+
+    provide { TokenMinter.Unavailable } {
+        let got: str = get_or_mint(mut cache, key, 1000) catch {
+            preet_contract.AuthErr { .. } => "UNEXPECTED_ERR",
+        }
+        assert got == "cached-secret"
+    }
+}
+
+test "get_or_mint cache miss fails under TokenMinter.Unavailable" {
+    let cache: PoTokenCache = new_cache()
+    let key: PoKey = mk_key(.Gvs, .WebRemix, 11, .Some("miss"))
+
+    provide { TokenMinter.Unavailable } {
+        let failed: bool = try {
+            let _ = get_or_mint(mut cache, key, 1000)?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, message } => {
+                kind == .VaultUnavailable && !message.contains("miss")
+            },
+        }
+        assert failed
+    }
+    assert cache_len(cache) == 0
+}
+
+test "get_or_mint mints on miss and caches for subsequent calls" {
+    let cache: PoTokenCache = new_cache()
+    let key: PoKey = mk_key(.Subs, .Web, 55, .Some("v-mint"))
+
+    provide { TokenMinter.Fixed("minted-token-xyz", 4000) } {
+        let first: str = get_or_mint(mut cache, key, 1000) catch {
+            preet_contract.AuthErr { .. } => "UNEXPECTED_ERR",
+        }
+        assert first == "minted-token-xyz"
+    }
+    assert cache_len(cache) == 1
+
+    provide { TokenMinter.Unavailable } {
+        let second: str = get_or_mint(mut cache, key, 4999) catch {
+            preet_contract.AuthErr { .. } => "UNEXPECTED_ERR",
+        }
+        assert second == "minted-token-xyz"
+    }
+}
+
+test "get_or_mint rejects mismatched key from minter" {
+    let cache: PoTokenCache = new_cache()
+    let key: PoKey = mk_key(.Gvs, .WebRemix, 10, .Some("v-wrong"))
+
+    provide { TokenMinter.WrongKey("leaked-secret-tok", 4000) } {
+        let rejected: bool = try {
+            let _ = get_or_mint(mut cache, key, 1000)?
+            false
+        } catch {
+            preet_contract.AuthErr { message, .. } => {
+                !message.contains("leaked-secret-tok")
+            },
+        }
+        assert rejected
+    }
+    assert cache_len(cache) == 0
+}
+
+test "redact_token never leaks raw token bytes" {
+    assert redact_token("") == ""
+    let secret: str = "po-token-super-secret-value-12345"
+    let redacted: str = redact_token(secret)
+    assert redacted == "[REDACTED]"
+    assert !(redacted.contains("super-secret"))
+    assert !(redacted.contains("12345"))
+}
+test "video_id binding prevents cross-video cache reuse" {
+    let cache: PoTokenCache = new_cache()
+    insert(mut cache, move mk_key(.Gvs, .WebRemix, 303, .Some("vid-alpha")), "tok-alpha", 5000)
+
+    assert cache_len(cache) == 1
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 303, .Some("vid-alpha")), 1000) == .Some("tok-alpha")
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 303, .Some("vid-beta")), 1000) == .None
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 303, .Some("vid-alpha-2")), 1000) == .None
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 303, .Some("")), 1000) == .None
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 303, .None), 1000) == .None
+
+    insert(mut cache, move mk_key(.Gvs, .WebRemix, 303, .Some("")), "tok-empty-video", 5000)
+    assert cache_len(cache) == 2
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 303, .Some("")), 1000) == .Some("tok-empty-video")
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 303, .None), 1000) == .None
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 303, .Some("vid-alpha")), 1000) == .Some("tok-alpha")
+
+    provide { TokenMinter.Unavailable } {
+        let alpha_hit: str = get_or_mint(mut cache, mk_key(.Gvs, .WebRemix, 303, .Some("vid-alpha")), 1000) catch {
+            preet_contract.AuthErr { .. } => "UNEXPECTED_ERR",
+        }
+        assert alpha_hit == "tok-alpha"
+
+        let beta_reused: bool = try {
+            let _ = get_or_mint(mut cache, mk_key(.Gvs, .WebRemix, 303, .Some("vid-beta")), 1000)?
+            true
+        } catch {
+            preet_contract.AuthErr { .. } => false,
+        }
+        assert !(beta_reused)
+
+        let prefix_reused: bool = try {
+            let _ = get_or_mint(mut cache, mk_key(.Gvs, .WebRemix, 303, .Some("vid-alpha-2")), 1000)?
+            true
+        } catch {
+            preet_contract.AuthErr { .. } => false,
+        }
+        assert !(prefix_reused)
+    }
+    assert cache_len(cache) == 2
+
+    provide { TokenMinter.Fixed("tok-beta", 5000) } {
+        let minted: str = get_or_mint(mut cache, mk_key(.Gvs, .WebRemix, 303, .Some("vid-beta")), 1000) catch {
+            preet_contract.AuthErr { .. } => "UNEXPECTED_ERR",
+        }
+        assert minted == "tok-beta"
+    }
+    assert cache_len(cache) == 3
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 303, .Some("vid-alpha")), 1000) == .Some("tok-alpha")
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 303, .Some("vid-beta")), 1000) == .Some("tok-beta")
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 303, .Some("")), 1000) == .Some("tok-empty-video")
+}
+
+test "expiry boundary handles exact, past, future, and backwards clock" {
+    let cache: PoTokenCache = new_cache()
+    insert(mut cache, move mk_key(.Player, .WebRemix, 77, .Some("clock-edge")), "clock-token", 10_000)
+
+    // Future deadline and clock earlier than mint remain valid.
+    assert get_valid(cache, mk_key(.Player, .WebRemix, 77, .Some("clock-edge")), 0) == .Some("clock-token")
+    assert get_valid(cache, mk_key(.Player, .WebRemix, 77, .Some("clock-edge")), 9_999) == .Some("clock-token")
+    // Exact deadline and any later instant are expired.
+    assert get_valid(cache, mk_key(.Player, .WebRemix, 77, .Some("clock-edge")), 10_000) == .None
+    assert get_valid(cache, mk_key(.Player, .WebRemix, 77, .Some("clock-edge")), 10_001) == .None
+    assert get_valid(cache, mk_key(.Player, .WebRemix, 77, .Some("clock-edge")), 25_000) == .None
+    // Backwards clock does not panic or underflow; validity follows the deadline.
+    assert get_valid(cache, mk_key(.Player, .WebRemix, 77, .Some("clock-edge")), 9_000) == .Some("clock-token")
+
+    let prune_cache: PoTokenCache = new_cache()
+    insert(mut prune_cache, move mk_key(.Subs, .WebRemix, 77, .Some("p1")), "prune-one", 5_000)
+    insert(mut prune_cache, move mk_key(.Subs, .WebRemix, 77, .Some("p2")), "prune-two", 5_001)
+
+    assert prune_expired(mut prune_cache, 4_999) == 0
+    assert cache_len(prune_cache) == 2
+    assert prune_expired(mut prune_cache, 5_000) == 1
+    assert cache_len(prune_cache) == 1
+    assert prune_expired(mut prune_cache, 5_000) == 0
+    assert prune_expired(mut prune_cache, 5_001) == 1
+    assert cache_len(prune_cache) == 0
+    assert get_valid(prune_cache, mk_key(.Subs, .WebRemix, 77, .Some("p2")), 0) == .None
+}
+
+test "overwrite evicts stale token and honors latest expiry" {
+    let cache: PoTokenCache = new_cache()
+    insert(mut cache, move mk_key(.Player, .MWeb, 8, .Some("evict-vid")), "stale-token", 9_000)
+    insert(mut cache, move mk_key(.Player, .MWeb, 8, .Some("evict-vid")), "fresh-token", 5_000)
+
+    assert cache_len(cache) == 1
+    assert get_valid(cache, mk_key(.Player, .MWeb, 8, .Some("evict-vid")), 4_999) == .Some("fresh-token")
+    assert get_valid(cache, mk_key(.Player, .MWeb, 8, .Some("evict-vid")), 5_000) == .None
+    // The evicted token's longer original deadline must not resurface.
+    assert get_valid(cache, mk_key(.Player, .MWeb, 8, .Some("evict-vid")), 8_000) == .None
+    assert get_valid(cache, mk_key(.Player, .MWeb, 8, .Some("evict-vid")), 1_000) == .Some("fresh-token")
+
+    insert(mut cache, move mk_key(.Player, .MWeb, 8, .Some("evict-vid")), "fresh-token", 6_000)
+    assert cache_len(cache) == 1
+    assert get_valid(cache, mk_key(.Player, .MWeb, 8, .Some("evict-vid")), 5_999) == .Some("fresh-token")
+    assert get_valid(cache, mk_key(.Player, .MWeb, 8, .Some("evict-vid")), 6_000) == .None
+
+    assert invalidate_it(mut cache, mk_key(.Player, .MWeb, 8, .Some("evict-vid")))
+    assert cache_len(cache) == 0
+    assert get_valid(cache, mk_key(.Player, .MWeb, 8, .Some("evict-vid")), 1_000) == .None
+    insert(mut cache, move mk_key(.Player, .MWeb, 8, .Some("evict-vid")), "revived-token", 7_000)
+    assert cache_len(cache) == 1
+    assert get_valid(cache, mk_key(.Player, .MWeb, 8, .Some("evict-vid")), 6_000) == .Some("revived-token")
+}
+
+test "empty minted token is rejected and never cached" {
+    let cache: PoTokenCache = new_cache()
+    provide { TokenMinter.Fixed("", 4000) } {
+        let rejected: bool = try {
+            let _ = get_or_mint(mut cache, mk_key(.Gvs, .WebRemix, 21, .Some("empty-token-vid")), 1000)?
+            false
+        } catch {
+            preet_contract.AuthErr { .. } => true,
+        }
+        assert rejected
+    }
+    assert cache_len(cache) == 0
+    assert get_valid(cache, mk_key(.Gvs, .WebRemix, 21, .Some("empty-token-vid")), 1000) == .None
+}
+
+test "redact_token edge inputs never leak raw token bytes" {
+    assert redact_token("") == ""
+    let short_secret: str = "x"
+    let short_redacted: str = redact_token(short_secret)
+    assert short_redacted == "[REDACTED]"
+    assert !(short_redacted.contains(short_secret))
+
+    let whitespace_secret: str = "   "
+    let whitespace_redacted: str = redact_token(whitespace_secret)
+    assert whitespace_redacted == "[REDACTED]"
+    assert !(whitespace_redacted.contains(whitespace_secret))
+
+    let long_secret: str = "po-token-super-secret-Query987654321-ZYXWVUTSRQPONMLKJIHGFEDCBA"
+    let long_redacted: str = redact_token(long_secret)
+    assert long_redacted == "[REDACTED]"
+    assert long_redacted == short_redacted
+    assert !(long_redacted.contains("po-token"))
+    assert !(long_redacted.contains("secret"))
+    assert !(long_redacted.contains("987654321"))
+    assert !(long_redacted.contains("ZYXWVUTSRQPONMLKJIHGFEDCBA"))
+
+    let devanagari_secret: str = "गुप्त-टोकन-सीक्रेट"
+    let devanagari_redacted: str = redact_token(devanagari_secret)
+    assert devanagari_redacted == "[REDACTED]"
+    assert !(devanagari_redacted.contains("गुप्त"))
+    assert !(devanagari_redacted.contains("सीक्रेट"))
+
+    let marker_secret: str = "[REDACTED]"
+    assert redact_token(marker_secret) == marker_secret
+}
+

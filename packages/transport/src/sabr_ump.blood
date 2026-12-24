@@ -1,0 +1,119 @@
+namespace preet_transport;
+
+pub const MAX_UMP_PART_BYTES: u64 = 1_048_576
+
+@derive(Copy, Eq)
+pub struct VarintDecoded {
+    pub value: u64,
+    pub bytes_read: u64,
+}
+
+@derive(Copy, Eq)
+pub struct UmpPartHeader {
+    pub part_type: u32,
+    pub size: u32,
+    pub header_len: u64,
+}
+
+@derive(Copy, Eq)
+pub struct SabrState {
+    pub seq: u64,
+    pub byte_offset: u64,
+    pub total_bytes: Option<u64>,
+    pub eof: bool,
+}
+
+/// Decodes an unsigned LEB128 varint (max 10 bytes, overflow-checked for u64).
+pub fn decode_varint_u64(data: [u8], offset: u64) -> VarintDecoded fails { TransportErr } {
+    if offset >= data.len() {
+        fail transport_err(.SabrRequired, 0, "truncated ump varint")
+    }
+    let value: u64 = 0
+    let shift: u64 = 0
+    let count: u64 = 0
+    loop (pos: u64 = offset) {
+        if pos >= data.len() {
+            fail transport_err(.SabrRequired, 0, "truncated ump varint")
+        }
+        if count >= 10 {
+            fail transport_err(.SabrRequired, 0, "ump varint exceeds u64")
+        }
+        let b: u8 = data[pos]
+        if count == 9 && b > 1 {
+            fail transport_err(.SabrRequired, 0, "ump varint overflows u64")
+        }
+        let payload: u64 = (b & 0x7F).to_u64()
+        value = value | (payload << shift)
+        count += 1
+        if (b & 0x80) == 0 {
+            return VarintDecoded {
+                value: value,
+                bytes_read: count,
+            }
+        }
+        shift += 7
+        continue(pos + 1)
+    }
+}
+
+/// Decodes an unsigned LEB128 varint constrained to u32 (max 5 bytes).
+pub fn decode_varint_u32(data: [u8], offset: u64) -> VarintDecoded fails { TransportErr } {
+    let decoded: VarintDecoded = decode_varint_u64(data, offset)?
+    if decoded.bytes_read > 5 || decoded.value > std.u32.MAX.to_u64() {
+        fail transport_err(.SabrRequired, 0, "ump varint exceeds u32")
+    }
+    decoded
+}
+
+/// Parses a UMP part header (`part_type`, `size`) and rejects oversized parts.
+pub fn parse_ump_part_header(data: [u8], offset: u64) -> UmpPartHeader fails { TransportErr } {
+    let type_var: VarintDecoded = decode_varint_u32(data, offset)?
+    let size_offset: u64 = offset + type_var.bytes_read
+    let size_var: VarintDecoded = decode_varint_u32(data, size_offset)?
+    if size_var.value > MAX_UMP_PART_BYTES {
+        fail transport_err(.SabrRequired, 0, "ump part exceeds maximum allowed bytes")
+    }
+    UmpPartHeader {
+        part_type: type_var.value.to_u32(),
+        size: size_var.value.to_u32(),
+        header_len: type_var.bytes_read + size_var.bytes_read,
+    }
+}
+
+pub fn sabr_init(total_bytes: Option<u64>) -> SabrState {
+    SabrState {
+        seq: 0,
+        byte_offset: 0,
+        total_bytes: total_bytes,
+        eof: false,
+    }
+}
+
+/// Advances SABR stream state by one validated part payload.
+pub fn sabr_advance(state: SabrState, part_size: u64, is_end_of_stream: bool) -> SabrState fails { TransportErr } {
+    if state.eof {
+        fail transport_err(.SabrRequired, 0, "cannot advance sabr stream past eof")
+    }
+    if part_size > MAX_UMP_PART_BYTES {
+        fail transport_err(.SabrRequired, 0, "sabr part exceeds maximum allowed bytes")
+    }
+    if state.byte_offset > std.u64.MAX - part_size {
+        fail transport_err(.SabrRequired, 0, "sabr byte offset overflow")
+    }
+    let next_offset: u64 = state.byte_offset + part_size
+    let reached_total: bool = match state.total_bytes {
+        .Some(total) => {
+            if next_offset > total {
+                fail transport_err(.SabrRequired, 0, "sabr part exceeds declared total bytes")
+            }
+            next_offset == total
+        },
+        .None => false,
+    }
+    SabrState {
+        seq: state.seq + 1,
+        byte_offset: next_offset,
+        total_bytes: state.total_bytes,
+        eof: is_end_of_stream || reached_total,
+    }
+}

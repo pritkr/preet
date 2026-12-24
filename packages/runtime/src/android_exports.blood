@@ -1,0 +1,351 @@
+namespace preet_runtime;
+
+// Thin @export C ABI for Android arm64-v8a (libpreet_core.so / preet-core.aar).
+// Mirrors packages/runtime/preet_core_abi.h and proto/preet_ipc.proto (preet.ipc.v1).
+//
+// Invariants:
+// - Exact 8 exported symbols; ZERO heap ownership crosses the ABI.
+// - All input/output buffers are caller-owned.
+// - No Blood generics or `fails` rows escape across `@export`.
+// - No secrets (cookies, SAPISID, PO tokens, signed URLs) cross this boundary.
+// - No `static mut` or unsafe global mutable state.
+//
+// Multi-call C FFI note:
+// Blood 0.0.22 has no `static mut` global registry, and `preet_core_abi.h` does
+// not pass an opaque host-owned HandleTable pointer into each call. The pure
+// `abi_*` dispatch functions below implement the full HandleTable-backed lifecycle
+// with exact status codes from `preet_core_abi.h`. The `@export("preet_*")`
+// wrappers share the exact same argument-validation helpers and avoid UB/traps;
+// for live multi-call C FFI state across calls, the Android/C host shim should
+// own a single-instance mutex-guarded table or pass a host registry pointer.
+
+pub const PREET_ABI_VERSION: u32 = 1
+pub const PREET_MAX_CONTROL_FRAME_BYTES: u64 = 1_048_576
+
+pub const PREET_OK: i32 = 0
+pub const PREET_STATUS_EMPTY: i32 = 1
+pub const PREET_ERR_INVALID_ARG: i32 = -1
+pub const PREET_ERR_INVALID_HANDLE: i32 = -2
+pub const PREET_ERR_BUFFER_TOO_SMALL: i32 = -3
+pub const PREET_ERR_FRAME_TOO_LARGE: i32 = -4
+pub const PREET_ERR_SHUTTING_DOWN: i32 = -5
+pub const PREET_ERR_NOT_FOUND: i32 = -6
+pub const PREET_ERR_INTERNAL: i32 = -7
+
+// ---------------------------------------------------------------------------
+// Shared argument validators (exact status codes from preet_core_abi.h)
+// ---------------------------------------------------------------------------
+
+priv fn validate_create_args(
+    config_present: bool,
+    config_len: u64,
+    out_handle_present: bool,
+) -> i32 {
+    if !out_handle_present {
+        return PREET_ERR_INVALID_ARG
+    }
+    if config_len > 0 && !config_present {
+        return PREET_ERR_INVALID_ARG
+    }
+    if config_len > PREET_MAX_CONTROL_FRAME_BYTES {
+        return PREET_ERR_FRAME_TOO_LARGE
+    }
+    PREET_OK
+}
+
+priv fn validate_submit_args(
+    handle: u64,
+    req_present: bool,
+    req_len: u64,
+    out_request_id_present: bool,
+) -> i32 {
+    if handle == 0 || !out_request_id_present || req_len == 0 || !req_present {
+        return PREET_ERR_INVALID_ARG
+    }
+    if req_len > PREET_MAX_CONTROL_FRAME_BYTES {
+        return PREET_ERR_FRAME_TOO_LARGE
+    }
+    PREET_OK
+}
+
+priv fn validate_poll_args(
+    handle: u64,
+    out_buf_present: bool,
+    out_cap: u64,
+    out_len_present: bool,
+) -> i32 {
+    if handle == 0 || !out_len_present {
+        return PREET_ERR_INVALID_ARG
+    }
+    if out_cap > 0 && !out_buf_present {
+        return PREET_ERR_INVALID_ARG
+    }
+    PREET_OK
+}
+
+priv fn validate_resource_read_args(
+    handle: u64,
+    out_buf_present: bool,
+    out_cap: u64,
+    out_len_present: bool,
+) -> i32 {
+    if handle == 0 || !out_len_present {
+        return PREET_ERR_INVALID_ARG
+    }
+    if out_cap > 0 && !out_buf_present {
+        return PREET_ERR_INVALID_ARG
+    }
+    PREET_OK
+}
+
+priv fn validate_cancel_args(handle: u64, request_id: u64) -> i32 {
+    if handle == 0 || request_id == 0 {
+        return PREET_ERR_INVALID_ARG
+    }
+    PREET_OK
+}
+
+pub fn validate_handle_arg(handle: u64) -> i32 {
+    if handle == 0 {
+        return PREET_ERR_INVALID_ARG
+    }
+    PREET_OK
+}
+
+// ---------------------------------------------------------------------------
+// Safe, testable HandleTable-backed dispatch helpers (no static mut, no traps)
+// ---------------------------------------------------------------------------
+
+/// Creates a runtime handle in `table`.
+/// Returns `(table, status, handle)`. `handle` is 0 on error.
+pub fn abi_create(
+    move table: HandleTable,
+    config_present: bool,
+    config_len: u64,
+    out_handle_present: bool,
+) -> (HandleTable, i32, u64) {
+    let valid = validate_create_args(config_present, config_len, out_handle_present)
+    if valid != PREET_OK {
+        return (table, valid, 0)
+    }
+    let (next_table, h_opt) = alloc(move table, 0)
+    let .Some(handle) = h_opt else {
+        return (next_table, PREET_ERR_INTERNAL, 0)
+    }
+    (next_table, PREET_OK, handle)
+}
+
+/// Submits a validated control frame on `handle`.
+/// Returns `(status, request_id)`. `request_id` is 0 on error.
+pub fn abi_submit(
+    mut table: HandleTable,
+    handle: u64,
+    req_present: bool,
+    req_len: u64,
+    out_request_id_present: bool,
+) -> (i32, u64) {
+    let valid = validate_submit_args(handle, req_present, req_len, out_request_id_present)
+    if valid != PREET_OK {
+        return (valid, 0)
+    }
+    match next_request_id(mut table, handle) {
+        .Assigned(req_id) => (PREET_OK, req_id),
+        .InvalidHandle => (PREET_ERR_INVALID_HANDLE, 0),
+        .ShuttingDown => (PREET_ERR_SHUTTING_DOWN, 0),
+        .Exhausted => (PREET_ERR_INTERNAL, 0),
+    }
+}
+
+/// Polls the next queued EventEnvelope on `handle`.
+/// Returns `(status, bytes_written)`. Returns `PREET_STATUS_EMPTY` and `0` when idle.
+pub fn abi_poll(
+    table: HandleTable,
+    handle: u64,
+    out_buf_present: bool,
+    out_cap: u64,
+    out_len_present: bool,
+) -> (i32, u64) {
+    let valid = validate_poll_args(handle, out_buf_present, out_cap, out_len_present)
+    if valid != PREET_OK {
+        return (valid, 0)
+    }
+    if !is_valid(table, handle) {
+        return (PREET_ERR_INVALID_HANDLE, 0)
+    }
+    (PREET_STATUS_EMPTY, 0)
+}
+
+/// Reads a slice of a revisioned resource on `handle`.
+/// Returns `(status, bytes_copied)`. Unknown revisions return `PREET_ERR_NOT_FOUND`.
+pub fn abi_resource_read(
+    table: HandleTable,
+    handle: u64,
+    resource_revision: u64,
+    offset: u64,
+    out_buf_present: bool,
+    out_cap: u64,
+    out_len_present: bool,
+) -> (i32, u64) {
+    let _ = resource_revision
+    let _ = offset
+    let valid = validate_resource_read_args(handle, out_buf_present, out_cap, out_len_present)
+    if valid != PREET_OK {
+        return (valid, 0)
+    }
+    if !is_valid(table, handle) {
+        return (PREET_ERR_INVALID_HANDLE, 0)
+    }
+    (PREET_ERR_NOT_FOUND, 0)
+}
+
+/// Requests cooperative cancellation of a previously submitted `request_id`.
+pub fn abi_cancel(table: HandleTable, handle: u64, request_id: u64) -> i32 {
+    let valid = validate_cancel_args(handle, request_id)
+    if valid != PREET_OK {
+        return valid
+    }
+    if !is_valid(table, handle) {
+        return PREET_ERR_INVALID_HANDLE
+    }
+    if !has_request(table, handle, request_id) {
+        return PREET_ERR_NOT_FOUND
+    }
+    PREET_OK
+}
+
+/// Begins orderly shutdown on `handle`. Idempotent.
+pub fn abi_shutdown(mut table: HandleTable, handle: u64) -> i32 {
+    let valid = validate_handle_arg(handle)
+    if valid != PREET_OK {
+        return valid
+    }
+    if !begin_shutdown(mut table, handle) {
+        return PREET_ERR_INVALID_HANDLE
+    }
+    PREET_OK
+}
+
+/// Releases `handle` and bumps its slot generation so stale handles fail.
+pub fn abi_destroy(move table: HandleTable, handle: u64) -> (HandleTable, i32) {
+    let valid = validate_handle_arg(handle)
+    if valid != PREET_OK {
+        return (table, valid)
+    }
+    let (next_table, ok) = release(move table, handle)
+    if !ok {
+        return (next_table, PREET_ERR_INVALID_HANDLE)
+    }
+    (next_table, PREET_OK)
+}
+
+// ---------------------------------------------------------------------------
+// Exported C ABI symbols (exact 8 symbols matching preet_core_abi.h)
+// ---------------------------------------------------------------------------
+
+@export("preet_abi_version")
+pub fn preet_abi_version() -> u32 {
+    PREET_ABI_VERSION
+}
+
+@export("preet_create")
+pub fn preet_create(
+    config: Option<std.ffi.Ptr<u8>>,
+    config_len: std.ffi.CSize,
+    out_handle: std.ffi.MutPtr<u64>,
+) -> i32 {
+    let valid = validate_create_args(config.is_some(), config_len.to_u64(), !out_handle.is_null())
+    if valid != PREET_OK {
+        return valid
+    }
+    // No global `static mut` HandleTable exists in pure Blood 0.0.22; callers
+    // requiring multi-call C FFI state must host a table pointer externally.
+    PREET_ERR_INTERNAL
+}
+
+@export("preet_submit")
+pub fn preet_submit(
+    handle: u64,
+    req: Option<std.ffi.Ptr<u8>>,
+    req_len: std.ffi.CSize,
+    out_request_id: std.ffi.MutPtr<u64>,
+) -> i32 {
+    let valid = validate_submit_args(
+        handle,
+        req.is_some(),
+        req_len.to_u64(),
+        !out_request_id.is_null(),
+    )
+    if valid != PREET_OK {
+        return valid
+    }
+    PREET_ERR_INVALID_HANDLE
+}
+
+@export("preet_poll")
+pub fn preet_poll(
+    handle: u64,
+    out_buf: Option<std.ffi.MutPtr<u8>>,
+    out_cap: std.ffi.CSize,
+    out_len: std.ffi.MutPtr<u64>,
+) -> i32 {
+    let valid = validate_poll_args(handle, out_buf.is_some(), out_cap.to_u64(), !out_len.is_null())
+    if valid != PREET_OK {
+        return valid
+    }
+    PREET_ERR_INVALID_HANDLE
+}
+
+@export("preet_resource_read")
+pub fn preet_resource_read(
+    handle: u64,
+    resource_revision: u64,
+    offset: u64,
+    out_buf: Option<std.ffi.MutPtr<u8>>,
+    out_cap: std.ffi.CSize,
+    out_len: std.ffi.MutPtr<u64>,
+) -> i32 {
+    let _ = resource_revision
+    let _ = offset
+    let valid = validate_resource_read_args(
+        handle,
+        out_buf.is_some(),
+        out_cap.to_u64(),
+        !out_len.is_null(),
+    )
+    if valid != PREET_OK {
+        return valid
+    }
+    PREET_ERR_INVALID_HANDLE
+}
+
+@export("preet_cancel")
+pub fn preet_cancel(handle: u64, request_id: u64) -> i32 {
+    let valid = validate_cancel_args(handle, request_id)
+    if valid != PREET_OK {
+        return valid
+    }
+    PREET_ERR_INVALID_HANDLE
+}
+
+@export("preet_shutdown")
+pub fn preet_shutdown(handle: u64) -> i32 {
+    let valid = validate_handle_arg(handle)
+    if valid != PREET_OK {
+        return valid
+    }
+    PREET_ERR_INVALID_HANDLE
+}
+
+@export("preet_destroy")
+pub fn preet_destroy(handle: u64) -> i32 {
+    let valid = validate_handle_arg(handle)
+    if valid != PREET_OK {
+        return valid
+    }
+    PREET_ERR_INVALID_HANDLE
+}
+
+test "abi version and frame cap match preet_ipc.proto" {
+    assert preet_abi_version() == 1
+    assert PREET_MAX_CONTROL_FRAME_BYTES == 1_048_576
+}

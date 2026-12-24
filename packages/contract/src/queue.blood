@@ -1,0 +1,45 @@
+namespace preet_contract;
+
+pub struct QueueEntry {
+    pub item_id: u64,
+    pub track: Track,
+    pub added_by_user: bool,
+}
+
+pub struct QueueSnapshot {
+    pub queue_rev: u64,
+    pub current_index: Option<u64>,
+    pub entries: Vec<QueueEntry>,
+}
+
+pub enum QueueMutation {
+    SetQueue {
+        expected_queue_rev: u64,
+        tracks: Vec<Track>,
+        start_index: u64,
+    },
+    Append {
+        expected_queue_rev: u64,
+        tracks: Vec<Track>,
+    },
+    PlayNext {
+        expected_queue_rev: u64,
+        tracks: Vec<Track>,
+    },
+    Remove {
+        expected_queue_rev: u64,
+        item_id: u64,
+    },
+    Move {
+        expected_queue_rev: u64,
+        item_id: u64,
+        to_index: u64,
+    },
+    JumpTo {
+        expected_queue_rev: u64,
+        item_id: u64,
+    },
+    Clear {
+        expected_queue_rev: u64,
+    },
+}

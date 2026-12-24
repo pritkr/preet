@@ -1,0 +1,156 @@
+namespace preet_playlist_ops;
+
+pub struct PlaylistItem {
+    pub track_id: str,
+    pub title: str,
+    pub artist: str,
+    pub album: str,
+    pub duration_ms: u64,
+}
+
+priv fn clone_item(item: PlaylistItem) -> PlaylistItem {
+    PlaylistItem {
+        track_id: item.track_id.clone(),
+        title: item.title.clone(),
+        artist: item.artist.clone(),
+        album: item.album.clone(),
+        duration_ms: item.duration_ms,
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if (b >= 65 && b <= 90) {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    // Only ASCII 'A'..'Z' bytes are modified; all other UTF-8 bytes are copied verbatim.
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn parse_err(field: str, message: str) -> preet_contract.ParseErr {
+    preet_contract.ParseErr {
+        field: field.clone(),
+        message: message.clone(),
+    }
+}
+
+/// Remove duplicate items by `track_id`, preserving first-seen order.
+pub fn dedupe_by_track_id(items: [PlaylistItem]) -> Vec<PlaylistItem> {
+    let seen = Set.new<str>()
+    let out: Vec<PlaylistItem> = Vec.with_capacity(items.len())
+    for item in items {
+        if (seen.insert(item.track_id.clone())) {
+            out.push(clone_item(item))
+        }
+    }
+    out
+}
+
+/// Filter items using a trimmed, ASCII case-insensitive substring match against
+/// `title`, `artist`, and `album` (matching `tracks_fts` columns).
+/// An empty or whitespace-only query returns all items.
+pub fn filter_by_query(items: [PlaylistItem], query: str) -> Vec<PlaylistItem> {
+    let trimmed = query.trim()
+    if (trimmed.is_empty()) {
+        let all: Vec<PlaylistItem> = Vec.with_capacity(items.len())
+        for item in items {
+            all.push(clone_item(item))
+        }
+        return all
+    }
+    let needle = ascii_lower(trimmed)
+    let out: Vec<PlaylistItem> = Vec.new()
+    for item in items {
+        let title_l = ascii_lower(item.title)
+        let artist_l = ascii_lower(item.artist)
+        let album_l = ascii_lower(item.album)
+        if (title_l.contains(needle) || artist_l.contains(needle) || album_l.contains(needle)) {
+            out.push(clone_item(item))
+        }
+    }
+    out
+}
+
+/// Return the saturating sum of `duration_ms` across all items.
+pub fn total_duration_ms(items: [PlaylistItem]) -> u64 {
+    let total: u64 = 0
+    for item in items {
+        if (std.u64.MAX - total < item.duration_ms) {
+            return std.u64.MAX
+        }
+        total += item.duration_ms
+    }
+    total
+}
+
+/// Validate and normalize a playlist name:
+/// trimmed, non-empty, at most 128 Unicode scalar values, and free of embedded
+/// NUL or newline characters.
+pub fn validate_playlist_name(name: str) -> str fails { preet_contract.ParseErr } {
+    for c in name.chars() {
+        if (c == 0 || c == 10 || c == 13) {
+            fail parse_err("name", "playlist name must not contain NUL or newline characters")
+        }
+    }
+    let trimmed = name.trim()
+    if (trimmed.is_empty()) {
+        fail parse_err("name", "playlist name must not be empty")
+    }
+    let char_count: u64 = 0
+    for _c in trimmed.chars() {
+        char_count += 1
+        if (char_count > 128) {
+            fail parse_err("name", "playlist name must be at most 128 Unicode characters")
+        }
+    }
+    trimmed
+}
+
+/// Return a reordered copy of `items` with the element at `from_idx` moved to
+/// `to_idx`. Fails with `ParseErr` when either index is out of bounds.
+pub fn move_item(items: [PlaylistItem], from_idx: u64, to_idx: u64) -> Vec<PlaylistItem> fails { preet_contract.ParseErr } {
+    let n = items.len()
+    if (from_idx >= n) {
+        fail parse_err("from_idx", "source index out of bounds")
+    }
+    if (to_idx >= n) {
+        fail parse_err("to_idx", "target index out of bounds")
+    }
+    let out: Vec<PlaylistItem> = Vec.with_capacity(n)
+    if (from_idx == to_idx) {
+        for item in items {
+            out.push(clone_item(item))
+        }
+        return out
+    }
+    if (from_idx < to_idx) {
+        for i in 0..n {
+            if (i < from_idx || i > to_idx) {
+                out.push(clone_item(items[i]))
+            } else if (i < to_idx) {
+                out.push(clone_item(items[i + 1]))
+            } else {
+                out.push(clone_item(items[from_idx]))
+            }
+        }
+    } else {
+        for i in 0..n {
+            if (i < to_idx || i > from_idx) {
+                out.push(clone_item(items[i]))
+            } else if (i == to_idx) {
+                out.push(clone_item(items[from_idx]))
+            } else {
+                out.push(clone_item(items[i - 1]))
+            }
+        }
+    }
+    out
+}

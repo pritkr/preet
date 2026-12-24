@@ -1,0 +1,217 @@
+namespace preet_daemon_uds_ffi;
+
+pub const MAX_FRAME_BYTES: u64 = 1_048_576
+pub const HEADER_BYTES: u64 = 4
+
+pub const UDS_OK: i32 = 0
+pub const UDS_ERR_INVALID_ARG: i32 = -1
+pub const UDS_ERR_PATH_TOO_LONG: i32 = -2
+pub const UDS_ERR_SYS: i32 = -3
+pub const UDS_ERR_PEER_AUTH: i32 = -4
+pub const UDS_ERR_FRAME_EMPTY: i32 = -5
+pub const UDS_ERR_FRAME_TOO_LARGE: i32 = -6
+pub const UDS_ERR_BUFFER_TOO_SMALL: i32 = -7
+pub const UDS_ERR_EOF: i32 = -8
+
+/// Low-level C ABI bindings for `packages/daemon/uds_shim.c`.
+///
+/// Parameter mapping:
+/// - `std.ffi.CStr` -> `const char *`
+/// - `mut out_fd: i32` -> `int *`
+/// - `[u8]` -> `(const uint8_t *, size_t)`
+/// - `mut [u8]` -> `(uint8_t *, size_t)`
+/// - `mut out_len: u64` -> `size_t *`
+pub extern service UdsC {
+    fn preet_uds_listen(path: std.ffi.CStr, backlog: i32, mut out_fd: i32) -> i32 = "preet_uds_listen";
+    fn preet_uds_accept(listen_fd: i32, mut out_fd: i32) -> i32 = "preet_uds_accept";
+    fn preet_uds_connect(path: std.ffi.CStr, mut out_fd: i32) -> i32 = "preet_uds_connect";
+    fn preet_uds_verify_peer_uid(fd: i32) -> i32 = "preet_uds_verify_peer_uid";
+    fn preet_uds_send_frame(fd: i32, payload: [u8]) -> i32 = "preet_uds_send_frame";
+    fn preet_uds_recv_frame(fd: i32, mut out_buf: [u8], mut out_len: u64) -> i32 = "preet_uds_recv_frame";
+    fn preet_uds_close(fd: i32) -> () = "preet_uds_close";
+}
+
+/// Maps a `preet_uds_*` status code to a typed `preet_contract.IpcErr`.
+pub fn status_to_ipc_err(code: i32) -> preet_contract.IpcErr {
+    match code {
+        -1 => preet_contract.IpcErr {
+            kind: .MalformedFrame,
+            message: "invalid uds argument",
+        },
+        -2 => preet_contract.IpcErr {
+            kind: .MalformedFrame,
+            message: "uds socket path too long",
+        },
+        -3 => preet_contract.IpcErr {
+            kind: .Disconnected,
+            message: "uds system call failed",
+        },
+        -4 => preet_contract.IpcErr {
+            kind: .UnauthorizedPeer,
+            message: "uds peer uid verification failed",
+        },
+        -5 => preet_contract.IpcErr {
+            kind: .MalformedFrame,
+            message: "uds frame payload is empty",
+        },
+        -6 => preet_contract.IpcErr {
+            kind: .FrameTooLarge,
+            message: "uds frame exceeds 1 MiB limit",
+        },
+        -7 => preet_contract.IpcErr {
+            kind: .FrameTooLarge,
+            message: "uds receive buffer too small for frame",
+        },
+        -8 => preet_contract.IpcErr {
+            kind: .Disconnected,
+            message: "uds peer disconnected (eof)",
+        },
+        _ => preet_contract.IpcErr {
+            kind: .MalformedFrame,
+            message: "unknown uds status code",
+        },
+    }
+}
+
+priv fn check_status(rc: i32) -> () fails { preet_contract.IpcErr } {
+    if rc != UDS_OK {
+        fail status_to_ipc_err(rc)
+    }
+}
+
+priv fn path_to_cstr(path: str) -> std.ffi.CStr needs { std.mem.Arena } fails { preet_contract.IpcErr } {
+    try {
+        std.ffi.CStr.from_str(path)?
+    } catch {
+        std.Malformed { .. } => fail preet_contract.IpcErr {
+            kind: .MalformedFrame,
+            message: "uds socket path contains embedded nul",
+        },
+    }
+}
+
+/// Bind and listen on a Unix domain stream socket at `path` (mode 0600).
+pub fn listen(
+    path: str,
+    backlog: i32,
+) -> i32 needs { UdsC, std.mem.Arena } fails { preet_contract.IpcErr } {
+    let c_path = path_to_cstr(path)?
+    let out_fd: i32 = -1
+    let rc = UdsC.preet_uds_listen(c_path, backlog, mut out_fd)
+    check_status(rc)?
+    out_fd
+}
+
+/// Accept one peer connection on `listen_fd` and verify same-UID credentials.
+pub fn accept(listen_fd: i32) -> i32 needs { UdsC } fails { preet_contract.IpcErr } {
+    let out_fd: i32 = -1
+    let rc = UdsC.preet_uds_accept(listen_fd, mut out_fd)
+    check_status(rc)?
+    out_fd
+}
+
+/// Connect to a Unix domain stream socket at `path` and verify server peer UID.
+pub fn connect(path: str) -> i32 needs { UdsC, std.mem.Arena } fails { preet_contract.IpcErr } {
+    let c_path = path_to_cstr(path)?
+    let out_fd: i32 = -1
+    let rc = UdsC.preet_uds_connect(c_path, mut out_fd)
+    check_status(rc)?
+    out_fd
+}
+
+/// Verify that the peer on a connected AF_UNIX socket has matching UID.
+pub fn verify_peer_uid(fd: i32) -> () needs { UdsC } fails { preet_contract.IpcErr } {
+    let rc = UdsC.preet_uds_verify_peer_uid(fd)
+    check_status(rc)?
+}
+
+/// Send one 4-byte LE length-prefixed frame (1..=1 MiB).
+pub fn send_frame(fd: i32, payload: [u8]) -> () needs { UdsC } fails { preet_contract.IpcErr } {
+    let rc = UdsC.preet_uds_send_frame(fd, payload)
+    check_status(rc)?
+}
+
+/// Receive one 4-byte LE length-prefixed frame into caller-owned `out_buf`.
+/// Returns the number of payload bytes written.
+pub fn recv_frame(
+    fd: i32,
+    mut out_buf: [u8],
+) -> u64 needs { UdsC } fails { preet_contract.IpcErr } {
+    let out_len: u64 = 0
+    let rc = UdsC.preet_uds_recv_frame(fd, mut out_buf, mut out_len)
+    check_status(rc)?
+    out_len
+}
+
+/// Close a socket descriptor if `fd >= 0`.
+pub fn close(fd: i32) -> () needs { UdsC } {
+    UdsC.preet_uds_close(fd)
+}
+
+/// Low-level C ABI bindings for `packages/daemon_uds_ffi/uds_poll.c`
+/// (byte-identical mirror of `packages/daemon/uds_poll.c`).
+pub extern service UdsPollC {
+    fn preet_poll_create(
+        listen_fd: i32,
+        daemon_epoch: u64,
+        on_frame: std.ffi.MutPtr<u8>,
+        on_disconnect: std.ffi.MutPtr<u8>,
+        ctx: std.ffi.MutPtr<u8>,
+        mut out_srv: Option<std.ffi.MutPtr<u8>>,
+    ) -> i32 = "preet_poll_create";
+    fn preet_poll_destroy(srv: std.ffi.MutPtr<u8>) -> () = "preet_poll_destroy";
+    fn preet_poll_next_state_rev(srv: std.ffi.MutPtr<u8>) -> u64 = "preet_poll_next_state_rev";
+}
+
+/// Owned handle to a multi-client `poll()` UDS server backed by `uds_poll.c`.
+/// Call `poll_server_destroy(mut srv)` to close sockets and free queued buffers.
+pub struct PollServer {
+    priv handle: std.ffi.MutPtr<u8>,
+}
+
+/// Create a multi-client `poll()` server over an already-bound listening socket `listen_fd`.
+/// On success, ownership of `listen_fd` transfers to the returned `PollServer`.
+pub fn poll_server_create(
+    listen_fd: i32,
+    daemon_epoch: u64,
+) -> PollServer needs { UdsPollC } fails { preet_contract.IpcErr } {
+    let handle: Option<std.ffi.MutPtr<u8>> = .None
+    let null_cb = std.ffi.MutPtr.null<u8>()
+    let rc = UdsPollC.preet_poll_create(
+        listen_fd,
+        daemon_epoch,
+        null_cb,
+        null_cb,
+        null_cb,
+        mut handle,
+    )
+    if rc != UDS_OK {
+        fail status_to_ipc_err(rc)
+    }
+    match handle {
+        .Some(h) => {
+            if h.is_null() {
+                fail status_to_ipc_err(UDS_ERR_SYS)
+            }
+            PollServer { handle: h }
+        }
+        .None => fail status_to_ipc_err(UDS_ERR_SYS),
+    }
+}
+
+/// Destroy a `PollServer`, closing all client sockets and the listen socket.
+/// Safe to call multiple times.
+pub fn poll_server_destroy(mut srv: PollServer) -> () needs { UdsPollC } {
+    if !srv.handle.is_null() {
+        UdsPollC.preet_poll_destroy(srv.handle)
+        srv.handle = std.ffi.MutPtr.null<u8>()
+    }
+}
+
+/// Advance and return the monotonic `state_rev` counter (0 if handle is null).
+pub fn poll_next_state_rev(srv: PollServer) -> u64 needs { UdsPollC } {
+    if srv.handle.is_null() {
+        return 0u64
+    }
+    UdsPollC.preet_poll_next_state_rev(srv.handle)
+}

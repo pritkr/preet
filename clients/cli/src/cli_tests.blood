@@ -1,0 +1,296 @@
+namespace preet_cli;
+
+priv fn expect_parse_err(args: [str], expected_field: str) {
+    let failed = try {
+        let _ = parse_args(args)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => {
+            assert field == expected_field
+            true
+        },
+    }
+    assert failed
+}
+
+test "parse_args handles all core command variants" {
+    assert parse_args([])? == CliCommand.Help
+    assert parse_args(["play"])? == CliCommand.Play
+    assert parse_args(["pause"])? == CliCommand.Pause
+    assert parse_args(["toggle"])? == CliCommand.Toggle
+    assert parse_args(["next"])? == CliCommand.Next
+    assert parse_args(["prev"])? == CliCommand.Prev
+    assert parse_args(["previous"])? == CliCommand.Prev
+    assert parse_args(["status"])? == CliCommand.Status
+    assert parse_args(["queue"])? == CliCommand.QueueList
+    assert parse_args(["queue", "list"])? == CliCommand.QueueList
+    assert parse_args(["queue", "clear"])? == CliCommand.QueueClear
+    assert parse_args(["version"])? == CliCommand.Version
+    assert parse_args(["--version"])? == CliCommand.Version
+    assert parse_args(["-V"])? == CliCommand.Version
+    assert parse_args(["help"])? == CliCommand.Help
+    assert parse_args(["--help"])? == CliCommand.Help
+    assert parse_args(["-h"])? == CliCommand.Help
+}
+
+test "parse_args validates volume bounds 0..=200" {
+    assert parse_args(["volume", "0"])? == CliCommand.Volume { pct: 0 }
+    assert parse_args(["vol", "100"])? == CliCommand.Volume { pct: 100 }
+    assert parse_args(["volume", "200"])? == CliCommand.Volume { pct: 200 }
+
+    expect_parse_err(["volume", "201"], "volume")
+    expect_parse_err(["volume", "-1"], "volume")
+    expect_parse_err(["volume", "abc"], "volume")
+    expect_parse_err(["volume", ""], "volume")
+    expect_parse_err(["volume"], "volume")
+    expect_parse_err(["volume", "100", "extra"], "volume")
+}
+
+test "parse_args validates seek-ms" {
+    assert parse_args(["seek", "0"])? == CliCommand.SeekMs { pos_ms: 0 }
+    assert parse_args(["seek-ms", "42000"])? == CliCommand.SeekMs { pos_ms: 42000 }
+
+    expect_parse_err(["seek"], "seek")
+    expect_parse_err(["seek", "-5"], "seek")
+    expect_parse_err(["seek", "nope"], "seek")
+    expect_parse_err(["seek", "999999999999999999999999999"], "seek")
+    expect_parse_err(["seek", "100", "extra"], "seek")
+}
+
+test "parse_args rejects unknown commands flags and extra args" {
+    expect_parse_err(["--bogus"], "command")
+    expect_parse_err(["destroy"], "command")
+    expect_parse_err(["queue", "shuffle"], "queue")
+    expect_parse_err(["play", "extra"], "play")
+    expect_parse_err(["status", "extra"], "status")
+    expect_parse_err(["help", "extra"], "help")
+}
+
+test "dispatch works with DaemonClient.Mock" {
+    provide { DaemonClient.Mock } {
+        assert dispatch(CliCommand.Play)? == "ok: play"
+        assert dispatch(CliCommand.SeekMs { pos_ms: 12345 })? == "ok: seek 12345ms"
+        assert dispatch(CliCommand.Volume { pct: 150 })? == "ok: volume 150%"
+        assert dispatch(CliCommand.QueueClear)? == "ok: queue clear"
+        assert dispatch(CliCommand.Version)? == "preet 0.1.0"
+    }
+}
+
+test "format_help and format_status_summary render cleanly" {
+    let help = format_help()
+    assert help.contains("play")
+    assert help.contains("volume <0..200>")
+    assert help.contains("queue clear")
+
+    let state = preet_contract.PlayerState {
+        status: preet_contract.PlayerStatus.Playing,
+        current_item_id: .Some(1),
+        current_track_id: .Some("trk_42"),
+        media_generation: 2,
+        discontinuity_id: 0,
+        requested_volume: 1.5,
+        backend_max_volume: 2.0,
+        muted: false,
+        repeat: preet_contract.RepeatMode.All,
+        shuffle: true,
+        duration_ms: 180000,
+        error_message: .None,
+    }
+    let summary = format_status_summary(state, 5)
+    assert summary == "status: playing | track trk_42 | volume 150% | repeat all | shuffle on | queue 5"
+}
+
+test "parse_args and dispatch handle theme commands and reject invalid ids" {
+    assert parse_args(["theme"])? == CliCommand.ThemeList
+    assert parse_args(["theme", "list"])? == CliCommand.ThemeList
+    assert parse_args(["theme", "get"])? == CliCommand.ThemeGet
+    assert parse_args(["theme", "set", "dynamic-bg"])? == CliCommand.ThemeSet { id: "dynamic-bg" }
+    assert parse_args(["theme", "palette", "atlantic"])? == CliCommand.ThemePalette { id: "atlantic" }
+
+    expect_parse_err(["theme", "set"], "theme")
+    expect_parse_err(["theme", "set", "Bad/ID"], "theme")
+    expect_parse_err(["theme", "palette"], "palette")
+    expect_parse_err(["theme", "palette", "neon"], "palette")
+    expect_parse_err(["theme", "bogus"], "theme")
+
+    provide { DaemonClient.Mock } {
+        assert dispatch(CliCommand.ThemeGet)? == "theme: studio"
+        assert dispatch(CliCommand.ThemeSet { id: "everforest-dark" })? == "ok: theme everforest-dark"
+        assert dispatch(CliCommand.ThemePalette { id: "garnet" })? == "ok: palette garnet"
+    }
+}
+
+test "parse_args supports show-source offline replay and probe" {
+    assert parse_args(["--show-source"])? == CliCommand.ShowSource
+    assert parse_args(["probe"])? == CliCommand.Probe
+    assert parse_args(["-i", "{\"ok\":true}"])? == CliCommand.Replay { input: "{\"ok\":true}" }
+    assert parse_args(["-i", "  {\"ok\": [1, 2]}  "])? == CliCommand.Replay { input: "{\"ok\": [1, 2]}" }
+    assert parse_args(["-i", "null"])? == CliCommand.Replay { input: "null" }
+
+    expect_parse_err(["--show-source", "extra"], "show-source")
+    expect_parse_err(["probe", "extra"], "probe")
+    expect_parse_err(["-i"], "input")
+    expect_parse_err(["-i", ""], "input")
+    expect_parse_err(["-i", "   "], "input")
+    expect_parse_err(["-i", "{bad"], "input")
+    expect_parse_err(["-i", "{\"ok\":true} trailing"], "input")
+    expect_parse_err(["-i", "{\"ok\":true}", "extra"], "input")
+}
+
+test "dispatch mock covers show-source replay and probe without echoing secrets" {
+    provide { DaemonClient.Mock } {
+        assert dispatch(CliCommand.ShowSource)? == "source: none"
+        assert dispatch(CliCommand.Probe)? == "probe: ok"
+
+        let parsed = parse_args(["-i", "{\"po_token\":\"PO_SECRET_1\"}"])?
+        let out = dispatch(parsed)?
+        assert out.contains("replay")
+        assert !out.contains("PO_SECRET_1")
+
+        let replay = dispatch(CliCommand.Replay { input: "{\"ok\":true}" })?
+        assert replay == "ok: replay 11 bytes"
+    }
+}
+
+test "format_help documents new flags without secrets" {
+    let help = format_help()
+    assert help.contains("--show-source")
+    assert help.contains("-i <json>")
+    assert help.contains("probe")
+    assert !contains_secret_marker(help)
+}
+
+test "redact_secrets scrubs SAPISID Cookie Bearer and po_token values" {
+    assert redact_secrets("Cookie: SID=COOKIESECRET; SAPISID=SAPISECRET; __Secure-3PSID=SECURE2") == "Cookie: [redacted]"
+    assert redact_secrets("Authorization: Bearer BEARERSECRET") == "Authorization: [redacted]"
+    assert redact_secrets("SAPISID=SAPISECRET") == "SAPISID=[redacted]"
+    assert redact_secrets("po_token=POTOKENSECRET&sig=SIGSECRET") == "po_token=[redacted]&sig=[redacted]"
+    assert redact_secrets("SID=COOKIESECRET; SAPISID=SAPISECRET; HSID=HSECRET") == "SID=[redacted]; SAPISID=[redacted]; HSID=[redacted]"
+    assert redact_secrets("{\"Authorization\": \"Bearer JSONAUTH\", \"po_token\": \"MNBSECRET\", \"Cookie\": \"SID=JSONCOOKIE\", \"ok\": \"yes\"}") == "{\"Authorization\": \"[redacted]\", \"po_token\": \"[redacted]\", \"Cookie\": \"[redacted]\", \"ok\": \"yes\"}"
+
+    let schemes = redact_secrets("token Bearer BEARERSECRET and SAPISIDHASH 123_hash and po_token: KVPoSecret")
+    assert schemes.contains("Bearer [redacted]")
+    assert schemes.contains("SAPISIDHASH [redacted]")
+    assert schemes.contains("po_token: [redacted]")
+    assert !schemes.contains("BEARERSECRET")
+    assert !schemes.contains("123_hash")
+    assert !schemes.contains("KVPoSecret")
+
+    assert redact_secrets("plain text with no secrets") == "plain text with no secrets"
+    assert redact_secrets("") == ""
+    assert redact_secrets("संगीत SAPISID=SECRET123 के लिए") == "संगीत SAPISID=[redacted] के लिए"
+}
+
+test "format_parse_error never leaks secret-bearing fields or args" {
+    let safe_err = preet_contract.ParseErr { field: "input", message: "missing offline replay JSON" }
+    assert format_parse_error(safe_err) == "error [input]: missing offline replay JSON"
+
+    let redact_cookie = preet_contract.ParseErr { field: "command", message: "unknown command: Cookie: SID=COOKIESECRET" }
+    assert format_parse_error(redact_cookie) == "error: invalid argument [redacted]"
+
+    let redact_bearer = preet_contract.ParseErr { field: "command", message: "Authorization: Bearer BEARERSECRET" }
+    assert format_parse_error(redact_bearer) == "error: invalid argument [redacted]"
+
+    let redact_po = preet_contract.ParseErr { field: "command", message: "po_token=POTOKENSECRET" }
+    assert format_parse_error(redact_po) == "error: invalid argument [redacted]"
+
+    let redact_sapisid = preet_contract.ParseErr { field: "command", message: "SAPISID=SAPISECRET" }
+    assert format_parse_error(redact_sapisid) == "error: invalid argument [redacted]"
+
+    let kv = preet_contract.ParseErr { field: "command", message: "unknown command: session=opaque999" }
+    assert format_parse_error(kv) == "error: unknown command [redacted]"
+
+    expect_secret_safe_parse_err(["SAPISID=supersecretvalue"], "supersecretvalue")
+    expect_secret_safe_parse_err(["Cookie: SID=COOKIESECRET"], "COOKIESECRET")
+    expect_secret_safe_parse_err(["Authorization: Bearer BEARERSECRET"], "BEARERSECRET")
+    expect_secret_safe_parse_err(["po_token=POTOKENSECRET"], "POTOKENSECRET")
+    expect_secret_safe_parse_err(["-i", "Cookie: SID=COOKIESECRET"], "COOKIESECRET")
+}
+
+priv fn expect_secret_safe_parse_err(args: [str], secret: str) {
+    let failed = try {
+        let _ = parse_args(args)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, message } => {
+            assert !message.contains(secret)
+            let formatted = format_parse_error(preet_contract.ParseErr { field: field.clone(), message: message.clone() })
+            assert !formatted.contains(secret)
+            assert !formatted.contains("SAPISID")
+            assert !formatted.contains("Cookie")
+            assert !formatted.contains("Bearer")
+            assert !formatted.contains("po_token")
+            true
+        },
+    }
+    assert failed
+}
+
+test "N35 frozen exit codes match specification" {
+    assert EXIT_OK == 0
+    assert EXIT_RUNTIME == 1
+    assert EXIT_USAGE == 2
+    assert EXIT_AUTH == 3
+    assert EXIT_NOT_FOUND == 4
+    assert EXIT_SECURITY == 5
+    assert JSON_SCHEMA_VERSION == 1
+
+    assert exit_code_value(CliExitCode.Ok) == 0
+    assert exit_code_value(CliExitCode.Runtime) == 1
+    assert exit_code_value(CliExitCode.Usage) == 2
+    assert exit_code_value(CliExitCode.Auth) == 3
+    assert exit_code_value(CliExitCode.NotFound) == 4
+    assert exit_code_value(CliExitCode.Security) == 5
+
+    assert exit_code_for_field("ipc") == EXIT_RUNTIME
+    assert exit_code_for_field("runtime") == EXIT_RUNTIME
+    assert exit_code_for_field("io") == EXIT_RUNTIME
+    assert exit_code_for_field("auth") == EXIT_AUTH
+    assert exit_code_for_field("cookie") == EXIT_AUTH
+    assert exit_code_for_field("not_found") == EXIT_NOT_FOUND
+    assert exit_code_for_field("track") == EXIT_NOT_FOUND
+    assert exit_code_for_field("tls") == EXIT_SECURITY
+    assert exit_code_for_field("security") == EXIT_SECURITY
+    assert exit_code_for_field("cert") == EXIT_SECURITY
+    assert exit_code_for_field("volume") == EXIT_USAGE
+    assert exit_code_for_field("command") == EXIT_USAGE
+
+    let err_auth = preet_contract.ParseErr { field: "auth", message: "login required" }
+    assert exit_code_for_error(err_auth) == EXIT_AUTH
+    let err_tls = preet_contract.ParseErr { field: "tls", message: "cert rejected" }
+    assert exit_code_for_error(err_tls) == EXIT_SECURITY
+}
+
+test "format_json_response emits schema_version 1 valid JSON and redacts secrets" {
+    let ok_json = format_json_response(true, EXIT_OK, "ok: play")
+    assert ok_json == "{\"schema_version\": 1, \"ok\": true, \"exit_code\": 0, \"message\": \"ok: play\"}"
+
+    let ok_bytes = std.bytes.of_str(ok_json)
+    let c = std.json.Cursor.new(ok_bytes.view_of())
+    assert c.field("schema_version")?.as_u64()? == 1
+
+    let escaped = format_json_response(false, EXIT_USAGE, "bad \"arg\"\nline2\\end\t!")
+    let esc_bytes = std.bytes.of_str(escaped)
+    let ec = std.json.Cursor.new(esc_bytes.view_of())
+    ec.skip_value()?
+    assert ec.at_end()
+    assert escaped.contains("\"exit_code\": 2")
+    assert escaped.contains("\"ok\": false")
+    assert escaped.contains("\\\"arg\\\"\\nline2\\\\end\\t!")
+
+    let secret_json = format_json_response(false, EXIT_AUTH, "Cookie: SID=COOKIESECRET; SAPISID=SAPISECRET")
+    assert secret_json.contains("\"schema_version\": 1")
+    assert secret_json.contains("\"exit_code\": 3")
+    assert !secret_json.contains("COOKIESECRET")
+    assert !secret_json.contains("SAPISECRET")
+    assert secret_json.contains("[redacted]")
+
+    let po_json = format_json_response(false, EXIT_SECURITY, "po_token=POTOKEN123")
+    assert po_json.contains("\"exit_code\": 5")
+    assert !po_json.contains("POTOKEN123")
+    assert po_json.contains("[redacted]")
+
+    let indic_json = format_json_response(true, EXIT_OK, "संगीत SAPISID=SEC1 चल रहा है")
+    assert indic_json.contains("संगीत SAPISID=[redacted] चल रहा है")
+    assert !indic_json.contains("SEC1")
+}

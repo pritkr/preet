@@ -1,0 +1,210 @@
+namespace preet_innertube;
+
+@derive(Copy, Eq)
+pub enum HealthState {
+    Healthy,
+    Degraded,
+    Disabled,
+}
+
+@derive(Copy)
+pub struct ClientHealth {
+    pub id: preet_contract.InnerTubeClientId,
+    pub priority: u8,
+    pub state: HealthState,
+    pub consecutive_failures: u32,
+    pub cooldown_until_ms: u64,
+    pub last_canary_ok: u8,
+    pub last_canary_total: u8,
+}
+
+pub struct ClientMatrix {
+    pub entries: Vec<ClientHealth>,
+    pub cooldown_base_ms: u64,
+    pub cooldown_max_ms: u64,
+    pub canary_size: u8,
+}
+
+pub const DEFAULT_CANARY_SIZE: u8 = 3
+pub const DEFAULT_COOLDOWN_BASE_MS: u64 = 30_000
+pub const DEFAULT_COOLDOWN_MAX_MS: u64 = 900_000
+pub const DISABLE_FAILURE_THRESHOLD: u32 = 3
+
+priv fn make_entry(id: preet_contract.InnerTubeClientId, priority: u8) -> ClientHealth {
+    ClientHealth {
+        id,
+        priority,
+        state: .Healthy,
+        consecutive_failures: 0,
+        cooldown_until_ms: 0,
+        last_canary_ok: 0,
+        last_canary_total: 0,
+    }
+}
+
+pub fn default_matrix() -> ClientMatrix {
+    let entries: Vec<ClientHealth> = [
+        make_entry(.WebRemix, 1),
+        make_entry(.Ios, 2),
+        make_entry(.AndroidVr, 3),
+        make_entry(.VisionOs, 4),
+        make_entry(.TvSimply, 5),
+        make_entry(.MWeb, 6),
+        make_entry(.Web, 7),
+    ]
+    ClientMatrix {
+        entries,
+        cooldown_base_ms: DEFAULT_COOLDOWN_BASE_MS,
+        cooldown_max_ms: DEFAULT_COOLDOWN_MAX_MS,
+        canary_size: DEFAULT_CANARY_SIZE,
+    }
+}
+
+pub fn is_available(entry: ClientHealth, now_ms: u64) -> bool {
+    if entry.state == .Disabled {
+        return false
+    }
+    now_ms >= entry.cooldown_until_ms
+}
+
+priv fn compute_cooldown_ms(base_ms: u64, max_ms: u64, failures: u32) -> u64 {
+    if failures == 0 {
+        return 0
+    }
+    let delay = base_ms
+    let steps = failures - 1
+    for _i in 0..steps {
+        if delay >= max_ms {
+            return max_ms
+        }
+        if delay > max_ms / 2 {
+            return max_ms
+        }
+        delay = delay * 2
+    }
+    if delay > max_ms {
+        max_ms
+    } else {
+        delay
+    }
+}
+
+pub fn find_entry(matrix: ClientMatrix, id: preet_contract.InnerTubeClientId) -> Option<ClientHealth> {
+    for entry in matrix.entries {
+        if entry.id == id {
+            return .Some(entry)
+        }
+    }
+    .None
+}
+
+pub fn pick_next(
+    matrix: ClientMatrix,
+    now_ms: u64,
+    require_cookies: bool,
+) -> Option<preet_contract.InnerTubeClientId> {
+    let best_healthy: Option<ClientHealth> = .None
+    let best_degraded: Option<ClientHealth> = .None
+
+    for entry in matrix.entries {
+        if !is_available(entry, now_ms) {
+            continue
+        }
+        if require_cookies && preet_contract.max_allowed_auth_mode(entry.id) == .AnonymousOnly {
+            continue
+        }
+        if entry.state == .Healthy {
+            match best_healthy {
+                .Some(cur) => {
+                    if entry.priority < cur.priority {
+                        best_healthy = .Some(entry)
+                    }
+                },
+                .None => best_healthy = .Some(entry),
+            }
+        } else if entry.state == .Degraded {
+            match best_degraded {
+                .Some(cur) => {
+                    if entry.priority < cur.priority {
+                        best_degraded = .Some(entry)
+                    }
+                },
+                .None => best_degraded = .Some(entry),
+            }
+        }
+    }
+
+    match best_healthy {
+        .Some(h) => .Some(h.id),
+        .None => match best_degraded {
+            .Some(d) => .Some(d.id),
+            .None => .None,
+        },
+    }
+}
+
+pub fn record_success(mut matrix: ClientMatrix, id: preet_contract.InnerTubeClientId) {
+    for entry in mut matrix.entries {
+        if entry.id == id {
+            entry.state = .Healthy
+            entry.consecutive_failures = 0
+            entry.cooldown_until_ms = 0
+            return ()
+        }
+    }
+}
+
+pub fn record_failure(
+    mut matrix: ClientMatrix,
+    id: preet_contract.InnerTubeClientId,
+    now_ms: u64,
+) {
+    let base = matrix.cooldown_base_ms
+    let max_cd = matrix.cooldown_max_ms
+    for entry in mut matrix.entries {
+        if entry.id == id {
+            entry.consecutive_failures += 1
+            let cd = compute_cooldown_ms(base, max_cd, entry.consecutive_failures)
+            entry.cooldown_until_ms = now_ms + cd
+            if entry.consecutive_failures >= DISABLE_FAILURE_THRESHOLD {
+                entry.state = .Disabled
+            } else {
+                entry.state = .Degraded
+            }
+            return ()
+        }
+    }
+}
+
+// Updates a client's health state from a 3-video canary probe result.
+pub fn apply_canary(
+    mut matrix: ClientMatrix,
+    id: preet_contract.InnerTubeClientId,
+    passed: u8,
+    total: u8,
+    now_ms: u64,
+) -> HealthState {
+    let base = matrix.cooldown_base_ms
+    let max_cd = matrix.cooldown_max_ms
+    for entry in mut matrix.entries {
+        if entry.id == id {
+            entry.last_canary_ok = passed
+            entry.last_canary_total = total
+            if total == 0 || passed == 0 {
+                entry.state = .Disabled
+                entry.consecutive_failures += 1
+                entry.cooldown_until_ms = now_ms + max_cd
+            } else if passed >= total {
+                entry.state = .Healthy
+                entry.consecutive_failures = 0
+                entry.cooldown_until_ms = 0
+            } else {
+                entry.state = .Degraded
+                entry.consecutive_failures += 1
+                entry.cooldown_until_ms = now_ms + base
+            }
+            return entry.state
+        }
+    }
+    .Disabled
+}

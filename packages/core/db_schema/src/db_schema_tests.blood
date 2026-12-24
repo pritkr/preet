@@ -1,0 +1,110 @@
+namespace preet_db_schema;
+
+test "pragmas enable WAL, foreign keys, NORMAL sync, and busy timeout" {
+    let pragmas = pragma_statements()
+    assert(pragmas.len() == 4)
+    let joined = std.text.join(pragmas, "\n")
+    assert(joined.contains("journal_mode = WAL"))
+    assert(joined.contains("foreign_keys = ON"))
+    assert(joined.contains("synchronous = NORMAL"))
+    assert(joined.contains("busy_timeout = 5000"))
+}
+
+test "v1 schema includes all required tables and zero secret columns" {
+    let stmts = v1_statements()
+    let joined = std.text.join(stmts, "\n")
+    assert(joined.contains("CREATE TABLE IF NOT EXISTS schema_meta"))
+    assert(joined.contains("CREATE TABLE IF NOT EXISTS tracks"))
+    assert(joined.contains("CREATE TABLE IF NOT EXISTS playlists"))
+    assert(joined.contains("CREATE TABLE IF NOT EXISTS playlist_items"))
+    assert(joined.contains("CREATE TABLE IF NOT EXISTS queue_state"))
+    assert(joined.contains("CREATE TABLE IF NOT EXISTS playback_history"))
+    assert(joined.contains("CREATE TABLE IF NOT EXISTS lyrics_cache"))
+    assert(joined.contains("CREATE TABLE IF NOT EXISTS offline_downloads"))
+    assert(joined.contains("part_path"))
+    assert(joined.contains("bytes_done"))
+    assert(joined.contains("total_bytes"))
+    assert(joined.contains("CREATE TABLE IF NOT EXISTS settings"))
+    assert(!contains_forbidden_secret_column(joined))
+    assert(contains_forbidden_secret_column("CREATE TABLE x (COOKIE text);"))
+    assert(contains_forbidden_secret_column("CREATE TABLE x (sapisid text);"))
+    assert(contains_forbidden_secret_column("CREATE TABLE x (po_token text);"))
+    assert(contains_forbidden_secret_column("CREATE TABLE x (signed_url text);"))
+}
+
+test "v1 schema includes FTS5 virtual table and sync triggers" {
+    let stmts = v1_statements()
+    let joined = std.text.join(stmts, "\n")
+    assert(joined.contains("USING fts5("))
+    assert(joined.contains("CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts"))
+    assert(joined.contains("CREATE TRIGGER IF NOT EXISTS tracks_ai"))
+    assert(joined.contains("CREATE TRIGGER IF NOT EXISTS tracks_ad"))
+    assert(joined.contains("CREATE TRIGGER IF NOT EXISTS tracks_au"))
+}
+
+test "pending_migrations is idempotent across version 0 and current" {
+    let from_zero = pending_migrations(0)
+    assert(from_zero.len() == 1)
+    let first_ver: u32 = match from_zero.get_view(0) {
+        .Some(s) => s.version,
+        .None => 0,
+    }
+    assert(first_ver == 1)
+
+    let from_current = pending_migrations(schema_version())
+    assert(from_current.is_empty())
+
+    let from_future = pending_migrations(schema_version() + 10)
+    assert(from_future.is_empty())
+}
+
+test "validate_monotonic_versions accepts v1 and rejects gaps or duplicates" {
+    let valid = all_migrations()
+    let valid_ok: bool = try {
+        validate_monotonic_versions(valid.view_of())?
+        true
+    } catch {
+        SchemaErr { .. } => false,
+    }
+    assert(valid_ok)
+
+    let dup: Vec<MigrationStep> = [
+        MigrationStep { version: 1, name: "a", sql_statements: ["SELECT 1;"] },
+        MigrationStep { version: 1, name: "b", sql_statements: ["SELECT 2;"] },
+    ]
+    let dup_kind: SchemaErrKind = try {
+        validate_monotonic_versions(dup.view_of())?
+        .EmptyDdl
+    } catch {
+        SchemaErr { kind, .. } => kind,
+    }
+    assert(dup_kind == .DuplicateVersion)
+
+    let gap: Vec<MigrationStep> = [
+        MigrationStep { version: 1, name: "a", sql_statements: ["SELECT 1;"] },
+        MigrationStep { version: 3, name: "c", sql_statements: ["SELECT 3;"] },
+    ]
+    let gap_kind: SchemaErrKind = try {
+        validate_monotonic_versions(gap.view_of())?
+        .EmptyDdl
+    } catch {
+        SchemaErr { kind, .. } => kind,
+    }
+    assert(gap_kind == .NonMonotonicVersion)
+}
+
+test "apply_migrations executes under MigrationRunner.DryRun" {
+    let v0: u32 = provide { MigrationRunner.DryRun } {
+        apply_migrations(0) catch {
+            preet_contract.ParseErr { .. } => 0,
+        }
+    }
+    assert(v0 == schema_version())
+
+    let v1: u32 = provide { MigrationRunner.DryRun } {
+        apply_migrations(schema_version()) catch {
+            preet_contract.ParseErr { .. } => 0,
+        }
+    }
+    assert(v1 == schema_version())
+}

@@ -1,0 +1,238 @@
+namespace preet_db_schema;
+
+// Current local SQLite schema version for Preet.
+pub const SCHEMA_VERSION: u32 = 1
+
+pub fn schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
+@derive(Copy, Eq)
+pub enum SchemaErrKind {
+    EmptyDdl,
+    NonMonotonicVersion,
+    DuplicateVersion,
+    ForbiddenSecretColumn,
+}
+
+pub struct SchemaErr {
+    pub kind: SchemaErrKind,
+    pub version: u32,
+    pub message: str,
+}
+
+pub struct MigrationStep {
+    pub version: u32,
+    pub name: str,
+    pub sql_statements: Vec<str>,
+}
+
+// Connection pragmas applied on every open before running queries.
+pub fn pragma_statements() -> Vec<str> {
+    [
+        "PRAGMA journal_mode = WAL;",
+        "PRAGMA foreign_keys = ON;",
+        "PRAGMA synchronous = NORMAL;",
+        "PRAGMA busy_timeout = 5000;",
+    ]
+}
+
+// Core relational tables. Zero plaintext secret columns (no cookies, SAPISID,
+// PO tokens, or signed media URLs are ever persisted in SQLite).
+pub const DDL_SCHEMA_META: str = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+"""
+
+pub const DDL_TRACKS: str = """
+CREATE TABLE IF NOT EXISTS tracks (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    album TEXT NOT NULL DEFAULT '',
+    album_id TEXT,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL,
+    artwork_rev INTEGER NOT NULL DEFAULT 0,
+    is_explicit INTEGER NOT NULL DEFAULT 0,
+    is_local INTEGER NOT NULL DEFAULT 0,
+    added_at_ms INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+pub const DDL_PLAYLISTS: str = """
+CREATE TABLE IF NOT EXISTS playlists (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    artwork_rev INTEGER NOT NULL DEFAULT 0,
+    is_pinned INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+"""
+
+pub const DDL_PLAYLIST_ITEMS: str = """
+CREATE TABLE IF NOT EXISTS playlist_items (
+    playlist_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    track_id TEXT NOT NULL,
+    added_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (playlist_id, position),
+    FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE,
+    FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
+);
+"""
+
+pub const DDL_QUEUE_STATE: str = """
+CREATE TABLE IF NOT EXISTS queue_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    queue_rev INTEGER NOT NULL DEFAULT 0,
+    current_index INTEGER,
+    position_ms INTEGER NOT NULL DEFAULT 0,
+    entries_json TEXT NOT NULL DEFAULT '[]',
+    updated_at_ms INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+pub const DDL_PLAYBACK_HISTORY: str = """
+CREATE TABLE IF NOT EXISTS playback_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_id TEXT NOT NULL,
+    played_at_ms INTEGER NOT NULL,
+    listened_ms INTEGER NOT NULL DEFAULT 0,
+    completed INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
+);
+"""
+
+pub const DDL_LYRICS_CACHE: str = """
+CREATE TABLE IF NOT EXISTS lyrics_cache (
+    track_id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    is_synced INTEGER NOT NULL DEFAULT 0,
+    language_code TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL,
+    fetched_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
+);
+"""
+
+// Offline download tracking with .part resume fields aligned with preet_features.
+pub const DDL_OFFLINE_DOWNLOADS: str = """
+CREATE TABLE IF NOT EXISTS offline_downloads (
+    track_id TEXT PRIMARY KEY,
+    part_path TEXT NOT NULL,
+    final_path TEXT NOT NULL DEFAULT '',
+    bytes_done INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER NOT NULL DEFAULT 0,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL,
+    failure_reason TEXT,
+    last_played_ms INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
+);
+"""
+
+pub const DDL_SETTINGS: str = """
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+"""
+
+// Full-text search index over track title, artist, and album.
+pub const DDL_TRACKS_FTS: str = """
+CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
+    title,
+    artist,
+    album,
+    content='tracks',
+    content_rowid='rowid'
+);
+"""
+
+pub const DDL_TRACKS_FTS_INSERT_TRIGGER: str = """
+CREATE TRIGGER IF NOT EXISTS tracks_ai AFTER INSERT ON tracks BEGIN
+    INSERT INTO tracks_fts(rowid, title, artist, album)
+    VALUES (new.rowid, new.title, new.artist, new.album);
+END;
+"""
+
+pub const DDL_TRACKS_FTS_DELETE_TRIGGER: str = """
+CREATE TRIGGER IF NOT EXISTS tracks_ad AFTER DELETE ON tracks BEGIN
+    INSERT INTO tracks_fts(tracks_fts, rowid, title, artist, album)
+    VALUES ('delete', old.rowid, old.title, old.artist, old.album);
+END;
+"""
+
+pub const DDL_TRACKS_FTS_UPDATE_TRIGGER: str = """
+CREATE TRIGGER IF NOT EXISTS tracks_au AFTER UPDATE ON tracks BEGIN
+    INSERT INTO tracks_fts(tracks_fts, rowid, title, artist, album)
+    VALUES ('delete', old.rowid, old.title, old.artist, old.album);
+    INSERT INTO tracks_fts(rowid, title, artist, album)
+    VALUES (new.rowid, new.title, new.artist, new.album);
+END;
+"""
+
+pub fn v1_statements() -> Vec<str> {
+    [
+        DDL_SCHEMA_META.clone(),
+        DDL_TRACKS.clone(),
+        DDL_PLAYLISTS.clone(),
+        DDL_PLAYLIST_ITEMS.clone(),
+        DDL_QUEUE_STATE.clone(),
+        DDL_PLAYBACK_HISTORY.clone(),
+        DDL_LYRICS_CACHE.clone(),
+        DDL_OFFLINE_DOWNLOADS.clone(),
+        DDL_SETTINGS.clone(),
+        DDL_TRACKS_FTS.clone(),
+        DDL_TRACKS_FTS_INSERT_TRIGGER.clone(),
+        DDL_TRACKS_FTS_DELETE_TRIGGER.clone(),
+        DDL_TRACKS_FTS_UPDATE_TRIGGER.clone(),
+    ]
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i += 1
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+pub fn contains_forbidden_secret_column(sql: str) -> bool {
+    let lower = to_ascii_lower(sql)
+    let forbidden: Vec<str> = [
+        "cookie",
+        "sapisid",
+        "po_token",
+        "signed_url",
+    ]
+    let i: u64 = 0
+    while i < forbidden.len() {
+        match forbidden.get_view(i) {
+            .Some(term) => {
+                if lower.contains(term) {
+                    return true
+                }
+            },
+            .None => (),
+        }
+        i += 1
+    }
+    false
+}

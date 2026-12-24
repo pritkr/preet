@@ -1,0 +1,189 @@
+namespace preet_innertube;
+
+@derive(Copy, Eq)
+pub enum AudioCodec {
+    Opus,
+    Aac,
+    Other,
+}
+
+pub struct StreamCandidate {
+    pub itag: u32,
+    pub url: str,
+    pub mime_type: str,
+    pub bitrate_bps: u64,
+    pub content_length: u64,
+    pub is_audio_only: bool,
+    pub codec: AudioCodec,
+}
+
+pub struct InnerTubeResponse {
+    pub status: u16,
+    pub body: str,
+}
+
+pub fn classify_codec(itag: u32, mime_type: str) -> AudioCodec {
+    if itag == 251 || itag == 250 || itag == 249 || mime_type.contains("opus") {
+        .Opus
+    } else if itag == 140 || itag == 141 || itag == 139 || mime_type.contains("mp4a") || mime_type.contains("aac") {
+        .Aac
+    } else {
+        .Other
+    }
+}
+
+pub fn score_candidate(c: StreamCandidate) -> u64 {
+    if c.url.trim().is_empty() {
+        return 0
+    }
+    let audio_tier: u64 = if c.is_audio_only { 1_000_000_000 } else { 100_000_000 }
+    let codec_tier: u64 = match c.codec {
+        .Opus => 300_000_000,
+        .Aac => 200_000_000,
+        .Other => 100_000_000,
+    }
+    let bitrate_part: u64 = if c.bitrate_bps > 99_999_999 {
+        99_999_999
+    } else {
+        c.bitrate_bps
+    }
+    audio_tier + codec_tier + bitrate_part
+}
+
+priv fn clone_candidate(c: StreamCandidate) -> StreamCandidate {
+    StreamCandidate {
+        itag: c.itag,
+        url: c.url.clone(),
+        mime_type: c.mime_type.clone(),
+        bitrate_bps: c.bitrate_bps,
+        content_length: c.content_length,
+        is_audio_only: c.is_audio_only,
+        codec: c.codec,
+    }
+}
+
+// Filters out empty URLs and returns candidates sorted highest score first.
+pub fn rank_candidates(candidates: [StreamCandidate]) -> Vec<StreamCandidate> {
+    let ranked: Vec<StreamCandidate> = []
+    for c in candidates {
+        if !c.url.trim().is_empty() {
+            ranked.push(clone_candidate(c))
+        }
+    }
+    ranked.sort_by { a, b =>
+        let sa = score_candidate(a)
+        let sb = score_candidate(b)
+        if sa > sb {
+            .Less
+        } else if sa < sb {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    ranked
+}
+
+pub fn pick_best_audio(candidates: [StreamCandidate]) -> Option<StreamCandidate> {
+    let ranked = rank_candidates(candidates)
+    if ranked.is_empty() {
+        return .None
+    }
+    .Some(clone_candidate(ranked[0]))
+}
+
+priv fn parse_candidate_elem(c: std.json.Cursor) -> StreamCandidate fails { preet_contract.ParseErr } {
+    let itag_u64 = u64_or(c, "itag", 0)?
+    let itag: u32 = itag_u64.to_u32()
+    let url = str_or(c, "url", "")?
+    let mime_type = str_or(c, "mimeType", "")?
+    let bitrate_bps = u64_or(c, "bitrate", 0)?
+    let content_length: u64 = match opt_u64(c, "contentLength")? {
+        .Some(v) => v,
+        .None => match opt_str(c, "contentLength")? {
+            .Some(s) => std.num.parse_u64(s) catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            },
+            .None => 0,
+        },
+    }
+    let is_audio_only = mime_type.starts_with("audio/")
+    let codec = classify_codec(itag, mime_type)
+    StreamCandidate {
+        itag,
+        url,
+        mime_type,
+        bitrate_bps,
+        content_length,
+        is_audio_only,
+        codec,
+    }
+}
+
+pub fn parse_player_candidates(bytes: [u8]) -> Vec<StreamCandidate> fails { preet_contract.ParseErr } {
+    let root = parse_root(bytes)?
+    let streaming = opt_field(root, "streamingData")?
+    let base = match streaming {
+        .Some(sd) => sd,
+        .None => root,
+    }
+    let out: Vec<StreamCandidate> = []
+
+    if opt_field(base, "adaptiveFormats")? is .Some(adaptive) {
+        loop (it = adaptive) {
+            let step = next_elem(mut it)?
+            match step {
+                .Some(elem) => {
+                    out.push(parse_candidate_elem(elem)?)
+                    continue(it)
+                },
+                .None => break,
+            }
+        }
+    }
+
+    if opt_field(base, "formats")? is .Some(formats) {
+        loop (it = formats) {
+            let step = next_elem(mut it)?
+            match step {
+                .Some(elem) => {
+                    out.push(parse_candidate_elem(elem)?)
+                    continue(it)
+                },
+                .None => break,
+            }
+        }
+    }
+
+    rank_candidates(out.view_of())
+}
+
+pub service InnerTubeTransport {
+    fn post(env: RequestEnvelope) -> InnerTubeResponse fails { preet_contract.NetErr, preet_contract.AuthErr };
+}
+
+pub layer InnerTubeTransport.Fixture: InnerTubeTransport {
+    fn post(env: RequestEnvelope) -> InnerTubeResponse fails { preet_contract.NetErr, preet_contract.AuthErr } {
+        validate_auth_isolation(env.identity.id, env.requested_auth, env.headers.view_of())?
+        if env.endpoint == "player" {
+            let body = r#"{"streamingData":{"adaptiveFormats":[{"itag":140,"url":"https://example.invalid/aac","mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":128000},{"itag":251,"url":"https://example.invalid/opus","mimeType":"audio/webm; codecs=\"opus\"","bitrate":160000}]}}"#
+            return InnerTubeResponse {
+                status: 200,
+                body,
+            }
+        }
+        if env.endpoint == "search" || env.endpoint == "browse" {
+            let body = r#"{"tracks":[{"videoId":"abc123","title":{"runs":[{"text":"Kesariya"}]},"artists":[{"id":"ar1","name":"Arijit Singh"}],"album":{"id":"al1","title":"Brahmastra"},"lengthText":"4:28","isExplicit":false}]}"#
+            return InnerTubeResponse {
+                status: 200,
+                body,
+            }
+        }
+        fail preet_contract.NetErr {
+            kind: .HttpStatus,
+            status: 404,
+            message: "unknown fixture endpoint: ${env.endpoint}",
+        }
+    }
+}

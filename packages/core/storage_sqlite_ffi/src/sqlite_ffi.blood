@@ -1,0 +1,275 @@
+namespace preet_storage_sqlite_ffi;
+
+pub const STATUS_OK: i32 = 0
+pub const STATUS_NOT_FOUND: i32 = 1
+pub const STATUS_ERR_INVALID_ARG: i32 = 2
+pub const STATUS_ERR_SECRET_REJECTED: i32 = 3
+pub const STATUS_ERR_BUFFER_TOO_SMALL: i32 = 4
+pub const STATUS_ERR_SQLITE: i32 = 5
+
+priv const INITIAL_GET_CAP: u64 = 256
+
+/// Low-level C FFI bindings to `packages/core/storage_live/sqlite_shim.c`.
+pub extern service SqliteC {
+    fn open(path: std.ffi.CStr, mut out_db: Option<std.ffi.MutPtr<u8>>) -> i32 = "preet_db_open";
+    fn close(db: std.ffi.MutPtr<u8>) = "preet_db_close";
+    fn user_version(db: std.ffi.MutPtr<u8>, mut out_version: i32) -> i32 = "preet_db_user_version";
+    fn set_setting(db: std.ffi.MutPtr<u8>, key: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "preet_db_set_setting";
+    fn get_setting(
+        db: std.ffi.MutPtr<u8>,
+        key: std.ffi.CStr,
+        @ptr mut out_buf: [u8],
+        out_cap: std.ffi.CSize,
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "preet_db_get_setting";
+    fn delete_setting(db: std.ffi.MutPtr<u8>, key: std.ffi.CStr) -> i32 = "preet_db_delete_setting";
+    fn set_theme_override(
+        db: std.ffi.MutPtr<u8>,
+        theme_id: std.ffi.CStr,
+        json_blob: std.ffi.CStr,
+    ) -> i32 = "preet_db_set_theme_override";
+    fn get_theme_override(
+        db: std.ffi.MutPtr<u8>,
+        theme_id: std.ffi.CStr,
+        @ptr mut out_buf: [u8],
+        out_cap: std.ffi.CSize,
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "preet_db_get_theme_override";
+}
+
+/// Owned handle to a SQLite database backed by `sqlite_shim.c`.
+/// Call `close(mut store)` (ideally via `defer`) to release the native handle.
+pub struct SqliteStore {
+    priv handle: std.ffi.MutPtr<u8>,
+}
+
+priv fn status_to_err(field: str, status: i32) -> preet_contract.ParseErr {
+    match status {
+        2 => preet_contract.ParseErr { field: field.clone(), message: "invalid sqlite argument" },
+        3 => preet_contract.ParseErr { field: field.clone(), message: "secret token rejected by sqlite store" },
+        4 => preet_contract.ParseErr { field: field.clone(), message: "sqlite output buffer too small" },
+        5 => preet_contract.ParseErr { field: field.clone(), message: "sqlite operation failed" },
+        _ => preet_contract.ParseErr { field: field.clone(), message: "unexpected sqlite status code" },
+    }
+}
+
+priv fn to_cstr(field: str, s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { preet_contract.ParseErr } {
+    try {
+        std.ffi.CStr.from_str(s)?
+    } catch {
+        std.Malformed { .. } => fail preet_contract.ParseErr {
+            field: field.clone(),
+            message: "string contains embedded NUL byte",
+        }
+    }
+}
+
+priv fn make_zero_buf(cap: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap {
+        v.push(0)
+    }
+    v
+}
+
+/// Opens (or creates) a SQLite database at `path` and migrates it to schema v1.
+pub fn SqliteStore.open(path: str) -> SqliteStore needs { SqliteC } fails { preet_contract.ParseErr } {
+    if path.is_empty() {
+        fail preet_contract.ParseErr { field: "path", message: "database path must not be empty" }
+    }
+    provide { std.mem.Arena } {
+        let c_path = to_cstr("path", path)?
+        let handle: Option<std.ffi.MutPtr<u8>> = .None
+        let status = SqliteC.open(c_path, mut handle)
+        if status != STATUS_OK {
+            fail status_to_err("path", status)
+        }
+        match handle {
+            .Some(h) => {
+                if h.is_null() {
+                    fail status_to_err("path", STATUS_ERR_SQLITE)
+                }
+                SqliteStore { handle: h }
+            }
+            .None => fail status_to_err("path", STATUS_ERR_SQLITE),
+        }
+    }
+}
+
+/// Releases the underlying SQLite connection handle. Safe to call multiple times.
+pub fn SqliteStore.close(mut store: SqliteStore) needs { SqliteC } {
+    if !store.handle.is_null() {
+        SqliteC.close(store.handle)
+        store.handle = std.ffi.MutPtr.null<u8>()
+    }
+}
+
+/// Returns `PRAGMA user_version` for the open database.
+pub fn SqliteStore.user_version(store: SqliteStore) -> i32 needs { SqliteC } fails { preet_contract.ParseErr } {
+    if store.handle.is_null() {
+        fail preet_contract.ParseErr { field: "db", message: "sqlite store is closed" }
+    }
+    let version: i32 = 0
+    let status = SqliteC.user_version(store.handle, mut version)
+    if status != STATUS_OK {
+        fail status_to_err("user_version", status)
+    }
+    version
+}
+
+/// Inserts or updates a setting key/value pair. Rejects keys or values containing secret substrings.
+pub fn SqliteStore.set_setting(
+    store: SqliteStore,
+    key: str,
+    value: str,
+) -> () needs { SqliteC } fails { preet_contract.ParseErr } {
+    if store.handle.is_null() {
+        fail preet_contract.ParseErr { field: "db", message: "sqlite store is closed" }
+    }
+    provide { std.mem.Arena } {
+        let c_key = to_cstr("key", key)?
+        let c_val = to_cstr("value", value)?
+        let status = SqliteC.set_setting(store.handle, c_key, c_val)
+        if status != STATUS_OK {
+            fail status_to_err("setting", status)
+        }
+    }
+}
+
+/// Fetches a setting value by key, returning `.None` if absent.
+pub fn SqliteStore.get_setting(
+    store: SqliteStore,
+    key: str,
+) -> Option<str> needs { SqliteC } fails { preet_contract.ParseErr } {
+    if store.handle.is_null() {
+        fail preet_contract.ParseErr { field: "db", message: "sqlite store is closed" }
+    }
+    provide { std.mem.Arena } {
+        let c_key = to_cstr("key", key)?
+        let cap: u64 = INITIAL_GET_CAP
+        loop (attempt: u32 = 0) {
+            if attempt >= 4 {
+                fail preet_contract.ParseErr { field: "setting", message: "sqlite value kept growing during read" }
+            }
+            let buf = make_zero_buf(cap)
+            let out_len = std.ffi.CSize.from_u64(0)
+            let status = SqliteC.get_setting(
+                store.handle,
+                c_key,
+                mut buf.items.slice_mut(0, cap),
+                std.ffi.CSize.from_u64(cap),
+                mut out_len,
+            )
+            if status == STATUS_NOT_FOUND {
+                return .None
+            }
+            if status == STATUS_ERR_BUFFER_TOO_SMALL {
+                let needed = out_len.to_u64() + 1
+                cap = if needed > cap { needed } else { cap * 2 }
+                continue(attempt + 1)
+            }
+            if status != STATUS_OK {
+                fail status_to_err("setting", status)
+            }
+            let n = out_len.to_u64()
+            let s = try {
+                std.text.from_utf8_slice(buf.view_of()[0..n])?
+            } catch {
+                std.Malformed { .. } => fail preet_contract.ParseErr {
+                    field: "setting",
+                    message: "sqlite value is not valid utf-8",
+                }
+            }
+            return .Some(s)
+        }
+    }
+}
+
+/// Deletes a setting by key. Returns `true` if deleted, `false` if not found.
+pub fn SqliteStore.delete_setting(
+    store: SqliteStore,
+    key: str,
+) -> bool needs { SqliteC } fails { preet_contract.ParseErr } {
+    if store.handle.is_null() {
+        fail preet_contract.ParseErr { field: "db", message: "sqlite store is closed" }
+    }
+    provide { std.mem.Arena } {
+        let c_key = to_cstr("key", key)?
+        let status = SqliteC.delete_setting(store.handle, c_key)
+        if status == STATUS_NOT_FOUND {
+            return false
+        }
+        if status != STATUS_OK {
+            fail status_to_err("setting", status)
+        }
+        true
+    }
+}
+
+/// Inserts or updates a theme override JSON blob. Rejects secret substrings in `theme_id` or `json_blob`.
+pub fn SqliteStore.set_theme_override(
+    store: SqliteStore,
+    theme_id: str,
+    json_blob: str,
+) -> () needs { SqliteC } fails { preet_contract.ParseErr } {
+    if store.handle.is_null() {
+        fail preet_contract.ParseErr { field: "db", message: "sqlite store is closed" }
+    }
+    provide { std.mem.Arena } {
+        let c_id = to_cstr("theme_id", theme_id)?
+        let c_blob = to_cstr("json_blob", json_blob)?
+        let status = SqliteC.set_theme_override(store.handle, c_id, c_blob)
+        if status != STATUS_OK {
+            fail status_to_err("theme_override", status)
+        }
+    }
+}
+
+/// Fetches a theme override JSON blob by `theme_id`, returning `.None` if absent.
+pub fn SqliteStore.get_theme_override(
+    store: SqliteStore,
+    theme_id: str,
+) -> Option<str> needs { SqliteC } fails { preet_contract.ParseErr } {
+    if store.handle.is_null() {
+        fail preet_contract.ParseErr { field: "db", message: "sqlite store is closed" }
+    }
+    provide { std.mem.Arena } {
+        let c_id = to_cstr("theme_id", theme_id)?
+        let cap: u64 = INITIAL_GET_CAP
+        loop (attempt: u32 = 0) {
+            if attempt >= 4 {
+                fail preet_contract.ParseErr { field: "theme_override", message: "sqlite value kept growing during read" }
+            }
+            let buf = make_zero_buf(cap)
+            let out_len = std.ffi.CSize.from_u64(0)
+            let status = SqliteC.get_theme_override(
+                store.handle,
+                c_id,
+                mut buf.items.slice_mut(0, cap),
+                std.ffi.CSize.from_u64(cap),
+                mut out_len,
+            )
+            if status == STATUS_NOT_FOUND {
+                return .None
+            }
+            if status == STATUS_ERR_BUFFER_TOO_SMALL {
+                let needed = out_len.to_u64() + 1
+                cap = if needed > cap { needed } else { cap * 2 }
+                continue(attempt + 1)
+            }
+            if status != STATUS_OK {
+                fail status_to_err("theme_override", status)
+            }
+            let n = out_len.to_u64()
+            let s = try {
+                std.text.from_utf8_slice(buf.view_of()[0..n])?
+            } catch {
+                std.Malformed { .. } => fail preet_contract.ParseErr {
+                    field: "theme_override",
+                    message: "sqlite theme override is not valid utf-8",
+                }
+            }
+            return .Some(s)
+        }
+    }
+}

@@ -1,0 +1,740 @@
+namespace preet_blood_ui;
+
+test "frostless and reduced transparency enforce 0.90-0.98 opaque fallback" {
+    let min_a = preet_blood_ui_platform.GLASS_TINT_FROSTLESS_MIN
+    let max_a = preet_blood_ui_platform.GLASS_TINT_FROSTLESS_MAX
+
+    for layer in glass_pyramid() {
+        let no_frost_low = resolve_glass_style(layer, false, false, 0.42)
+        assert no_frost_low.alpha == min_a
+        assert no_frost_low.alpha >= 0.90 && no_frost_low.alpha <= 0.98
+        assert no_frost_low.blur_dp == 0.0
+        assert !no_frost_low.frost_active
+        assert no_frost_low.opaque_fallback
+
+        let no_frost_mid = resolve_glass_style(layer, false, false, 0.94)
+        assert no_frost_mid.alpha == 0.94
+        assert no_frost_mid.blur_dp == 0.0
+        assert no_frost_mid.opaque_fallback
+
+        let no_frost_high = resolve_glass_style(layer, false, false, 1.0)
+        assert no_frost_high.alpha == max_a
+        assert no_frost_high.alpha >= 0.90 && no_frost_high.alpha <= 0.98
+        assert no_frost_high.blur_dp == 0.0
+
+        let reduced = resolve_glass_style(layer, true, true, 0.65)
+        assert reduced.alpha == min_a
+        assert reduced.blur_dp == 0.0
+        assert !reduced.frost_active
+        assert reduced.opaque_fallback
+    }
+}
+
+test "frosted glass keeps configured alpha and pyramid blur" {
+    let ambient = resolve_glass_style(.AmbientField, true, false, 0.50)
+    assert ambient.alpha == 0.50
+    assert ambient.blur_dp == 0.0
+    assert !ambient.specular_hairline
+    assert ambient.hairline_width_dp == 0.0
+
+    let chrome = resolve_glass_style(.WindowChrome, true, false, 0.64)
+    assert chrome.alpha == 0.64
+    assert chrome.blur_dp == 16.0
+    assert chrome.frost_active
+    assert !chrome.opaque_fallback
+    assert chrome.specular_hairline
+    assert chrome.hairline_width_dp == 1.0
+
+    let modal = resolve_glass_style(.ModalDialog, true, false, 0.88)
+    assert modal.alpha == 0.88
+    assert modal.blur_dp == 24.0
+}
+
+test "virtual list track rows and album tiles never blur or nest translucency" {
+    let palette = preet_palette.editorial_palette(.Terracotta).dark
+    let row = build_track_row_model("trk-1", "Kesariya", "Preet", 268_000, palette)
+    assert row.surface.blur_dp == 0.0
+    assert !row.surface.nested_translucent
+    assert is_virtual_list_surface_safe(row.surface)
+
+    let tile = build_album_tile_model("alb-1", "Monsoon Nights", "2026", palette)
+    assert tile.surface.blur_dp == 0.0
+    assert !tile.surface.nested_translucent
+    assert is_virtual_list_surface_safe(tile.surface)
+
+    let unsafe_surface = VirtualListSurface { blur_dp: 12.0, nested_translucent: true }
+    assert !is_virtual_list_surface_safe(unsafe_surface)
+    let guarded = guard_virtual_list_surface(unsafe_surface)
+    assert guarded.blur_dp == 0.0
+    assert !guarded.nested_translucent
+    assert is_virtual_list_surface_safe(guarded)
+}
+
+test "lyric line model guarantees solid 100 percent opacity and zero blur" {
+    let dark_ink = preet_palette.dark_ink_ramp()
+    let line = build_lyric_line_model(["Night", "falls", "softly"], 1, dark_ink)
+    assert line.solid_ink_alpha == 1.0
+    assert line.blur_dp == 0.0
+    assert is_lyric_line_safe(line)
+    assert line.active_word == 1
+    assert line.lit_words == 2
+
+    let clamped = build_lyric_line_model(["One", "two"], 99, dark_ink)
+    assert clamped.active_word == 1
+    assert clamped.lit_words == 2
+    assert clamped.solid_ink_alpha == 1.0
+    assert clamped.blur_dp == 0.0
+
+    let empty = build_lyric_line_model([], 5, dark_ink)
+    assert empty.active_word == 0
+    assert empty.lit_words == 0
+    assert is_lyric_line_safe(empty)
+}
+
+test "Devanagari whole-word lyric model preserves whole words without splitting" {
+    let dark_ink = preet_palette.dark_ink_ramp()
+    let words: Vec<str> = ["दिल", "ने", "यह", "कहा", "है", "दिल", "से"]
+    let line = build_lyric_line_model(move words, 3, dark_ink)
+    assert line.words.len() == 7
+    assert line.words[0] == "दिल"
+    assert line.words[3] == "कहा"
+    assert line.active_word == 3
+    assert line.lit_words == 4
+    assert line.solid_ink_alpha == 1.0
+    assert line.blur_dp == 0.0
+    assert is_lyric_line_safe(line)
+}
+
+test "NowPlayingViewModel binds semantic palette and tier" {
+    let caps = preet_blood_ui_platform.probe_default_capabilities()
+    let tier = preet_blood_ui_platform.select_render_tier(caps, .Kawarp)
+    let palette = preet_palette.editorial_palette(.Atlantic).dark
+    let lyric = build_lyric_line_model(["सुन", "रहा", "हूँ"], 0, palette.ink)
+    let chrome = resolve_glass_style(.MiniPlayer, caps.native_frost, caps.reduced_transparency, 0.74)
+
+    let vm = build_now_playing_model(
+        "t-42",
+        "Raag Bhairav",
+        "Preet Ensemble",
+        12_000,
+        300_000,
+        tier,
+        palette,
+        move lyric,
+        chrome,
+    )
+    assert vm.render_tier == .TierBFieldTexture
+    assert vm.active_lyric.solid_ink_alpha == 1.0
+    assert vm.active_lyric.blur_dp == 0.0
+    assert vm.chrome_glass.alpha >= 0.90 && vm.chrome_glass.alpha <= 0.98
+    assert vm.chrome_glass.blur_dp == 0.0
+}
+
+test "GalleryReport under GallerySink.Noop verifies tier, glass, contrast, and invariants" {
+    let caps = preet_blood_ui_platform.probe_default_capabilities()
+    provide { GallerySink.Noop } {
+        let report = render_gallery("studio", .Kawarp, caps, .Terracotta, 0.68)
+        assert report.theme_id == "studio"
+        assert report.render_tier == .TierBFieldTexture
+        assert report.glass_styles.len() == 7
+        assert report.dark_ink_ok
+        assert report.light_ink_ok
+        assert report.dark_contrasts.distant >= 4.5_f64
+        assert report.light_contrasts.distant >= 5.0_f64
+        assert report.virtual_lists_blur_free
+        assert report.lyrics_solid_and_sharp
+        assert report.dock_queue_materials_ok
+        assert report.paper_disables_frost
+        assert report.kawarp_tier_b_ok
+        assert report.lyric_pre_onset_zero_lit_ok
+        for style in report.glass_styles {
+            assert style.alpha >= 0.90 && style.alpha <= 0.98
+            assert style.blur_dp == 0.0
+            assert style.opaque_fallback
+        }
+    }
+}
+
+test "gallery matrix: dark/light ink, reduced motion, reduced transparency, frost, and tier ladder" {
+    let base = preet_blood_ui_platform.probe_default_capabilities()
+    let theme_ids: Vec<str> = ["studio", "paper", "nocturne", "sleeve"]
+    let mode_list: [preet_contract.BgMode] = [.Kawarp, .CoverStatic, .AccentGradient, .CoverFullbleed, .Solid]
+    let palette_ids: [preet_palette.EditorialPaletteId] = [
+        .Terracotta,
+        .Atlantic,
+        .Olive,
+        .Garnet,
+        .Cobalt,
+        .Graphite,
+    ]
+    let has_frost_values = [false, true]
+    let backdrop_values = [false, true]
+    let reduced_motion_values = [false, true]
+    let reduced_transparency_values = [false, true]
+
+    provide { GallerySink.Noop } {
+        for palette_id in palette_ids {
+            for mode in mode_list {
+                for native_frost in has_frost_values {
+                    for backdrop_sampling in backdrop_values {
+                        for reduced_motion in reduced_motion_values {
+                            for reduced_transparency in reduced_transparency_values {
+                                let caps = preet_contract.VisualCapabilities {
+                                    native_frost
+                                    backdrop_sampling
+                                    reduced_motion
+                                    reduced_transparency
+                                    ..base
+                                }
+                                let frost_available = (native_frost || backdrop_sampling) && !reduced_transparency
+                                let expected_tier: preet_contract.RenderTier = match mode {
+                                    .Solid => preet_contract.RenderTier.TierESolidFoundation
+                                    .AccentGradient => preet_contract.RenderTier.TierDAnalyticalGradient
+                                    .CoverStatic | .CoverFullbleed => preet_contract.RenderTier.TierCStaticArtwork
+                                    .Kawarp => if reduced_motion {
+                                        preet_contract.RenderTier.TierCStaticArtwork
+                                    } else {
+                                        preet_contract.RenderTier.TierBFieldTexture
+                                    }
+                                }
+                                for theme_id in theme_ids {
+                                    let report = render_gallery(theme_id, mode, caps, palette_id, 0.68)
+                                    assert report.render_tier == expected_tier
+                                    assert report.dark_ink_ok
+                                    assert report.light_ink_ok
+                                    assert report.dark_contrasts.active >= preet_palette.DARK_INK_MINIMUMS.active
+                                    assert report.dark_contrasts.near >= preet_palette.DARK_INK_MINIMUMS.near
+                                    assert report.dark_contrasts.middle >= preet_palette.DARK_INK_MINIMUMS.middle
+                                    assert report.dark_contrasts.distant >= preet_palette.DARK_INK_MINIMUMS.distant
+                                    assert report.light_contrasts.active >= preet_palette.LIGHT_INK_MINIMUMS.active
+                                    assert report.light_contrasts.near >= preet_palette.LIGHT_INK_MINIMUMS.near
+                                    assert report.light_contrasts.middle >= preet_palette.LIGHT_INK_MINIMUMS.middle
+                                    assert report.light_contrasts.distant >= preet_palette.LIGHT_INK_MINIMUMS.distant
+                                    assert report.virtual_lists_blur_free
+                                    assert report.lyrics_solid_and_sharp
+                                    assert report.glass_styles.len() == 7
+                                    let theme_allows_glass = theme_id != "paper"
+                                    let expected_frost = frost_available && theme_allows_glass
+                                    for style in report.glass_styles {
+                                        assert style.alpha >= 0.0 && style.alpha <= 1.0
+                                        if style.layer == .AmbientField {
+                                            assert style.hairline_width_dp == 0.0
+                                            assert !style.specular_hairline
+                                        } else {
+                                            assert style.hairline_width_dp == 1.0
+                                            assert style.specular_hairline
+                                        }
+                                        if expected_frost {
+                                            assert style.frost_active
+                                            assert !style.opaque_fallback
+                                            if style.layer != .AmbientField {
+                                                assert style.blur_dp > 0.0
+                                            } else {
+                                                assert style.blur_dp == 0.0
+                                            }
+                                        } else {
+                                            assert !style.frost_active
+                                            assert style.opaque_fallback
+                                            assert style.blur_dp == 0.0
+                                            assert style.alpha >= 0.90 && style.alpha <= 0.98
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "reduced transparency disables frost on frost-capable hosts and paper stays opaque" {
+    let base = preet_blood_ui_platform.probe_default_capabilities()
+    let frost_caps = preet_contract.VisualCapabilities { native_frost: true, ..base }
+    provide { GallerySink.Noop } {
+        let studio = render_gallery("studio", .Kawarp, frost_caps, .Terracotta, 0.68)
+        for style in studio.glass_styles {
+            assert style.frost_active
+            assert !style.opaque_fallback
+            assert style.alpha == 0.68
+        }
+        let paper = render_gallery("paper", .Kawarp, frost_caps, .Terracotta, 0.68)
+        for style in paper.glass_styles {
+            assert !style.frost_active
+            assert style.opaque_fallback
+            assert style.blur_dp == 0.0
+            assert style.alpha == 0.96
+        }
+        let reduced_caps = preet_contract.VisualCapabilities {
+            native_frost: true
+            reduced_transparency: true
+            ..base
+        }
+        let reduced = render_gallery("studio", .Kawarp, reduced_caps, .Terracotta, 0.68)
+        for style in reduced.glass_styles {
+            assert !style.frost_active
+            assert style.opaque_fallback
+            assert style.blur_dp == 0.0
+            assert style.alpha == 0.90
+        }
+    }
+}
+
+test "RTL and large-text invariants hold across dark and light palettes" {
+    let palettes = preet_palette.editorial_palettes()
+    let rtl_words: Vec<str> = ["مرحبا", "Hello", "بالعالم", "world"]
+    let devanagari_words: Vec<str> = ["दिल", "ने", "कहा", "है"]
+    for pal in palettes {
+        for is_dark in [false, true] {
+            let scheme = if is_dark { pal.dark } else { pal.light }
+            let minimums = if is_dark {
+                preet_palette.DARK_INK_MINIMUMS
+            } else {
+                preet_palette.LIGHT_INK_MINIMUMS
+            }
+            let luma = if is_dark {
+                preet_palette.DARK_READING_LUMA_BOUND.to_f64()
+            } else {
+                preet_palette.LIGHT_READING_LUMA_BOUND.to_f64()
+            }
+            // Large-text invariant: contrast is verified at the worst-case reading
+            // luma bound, independent of text scale.
+            assert preet_palette.verify_ink_ramp_at_luminance(scheme.ink, luma, minimums)
+
+            let rtl = build_lyric_line_model(rtl_words.clone(), 2, scheme.ink)
+            assert rtl.words.len() == 4
+            assert rtl.words[0] == "مرحبا"
+            assert rtl.words[1] == "Hello"
+            assert rtl.words[2] == "بالعالم"
+            assert rtl.words[3] == "world"
+            assert rtl.active_word == 2
+            assert rtl.lit_words == 3
+            assert rtl.solid_ink_alpha == 1.0
+            assert rtl.blur_dp == 0.0
+            assert rtl.ink == scheme.ink
+            assert rtl.line_height_ratio >= DEVANAGARI_MIN_LINE_HEIGHT
+            assert is_lyric_line_safe(rtl)
+
+            let devanagari = build_lyric_line_model(devanagari_words.clone(), 1, scheme.ink)
+            assert devanagari.words.len() == 4
+            assert devanagari.words[0] == "दिल"
+            assert devanagari.words[3] == "है"
+            assert devanagari.solid_ink_alpha == 1.0
+            assert devanagari.blur_dp == 0.0
+            assert devanagari.line_height_ratio >= DEVANAGARI_MIN_LINE_HEIGHT
+            assert is_lyric_line_safe(devanagari)
+
+            let row = build_track_row_model("t-rtl", "مرحبا", "Preet", 180_000, scheme)
+            assert row.title_color == scheme.ink.active
+            assert row.meta_color == scheme.ink.middle
+            assert row.accent_color == scheme.accent_vivid
+            assert row.surface.blur_dp == 0.0
+            assert !row.surface.nested_translucent
+            assert is_virtual_list_surface_safe(row.surface)
+
+            let tile = build_album_tile_model("a-rtl", "مرحبا", "Hello", scheme)
+            assert tile.title_color == scheme.ink.active
+            assert tile.subtitle_color == scheme.ink.near
+            assert tile.surface.blur_dp == 0.0
+            assert !tile.surface.nested_translucent
+            assert is_virtual_list_surface_safe(tile.surface)
+        }
+    }
+}
+
+test "gallery invariants hold with RTL and accessible-text capability toggles" {
+    let base = preet_blood_ui_platform.probe_default_capabilities()
+    let caps = preet_contract.VisualCapabilities {
+        bidirectional_shaping: false
+        accessible_text: false
+        ..base
+    }
+    provide { GallerySink.Noop } {
+        let report = render_gallery("studio", .Kawarp, caps, .Cobalt, 0.68)
+        assert report.dark_ink_ok
+        assert report.light_ink_ok
+        assert report.virtual_lists_blur_free
+        assert report.lyrics_solid_and_sharp
+        assert report.glass_styles.len() == 7
+        for style in report.glass_styles {
+            assert style.blur_dp == 0.0
+            assert style.opaque_fallback
+            assert style.alpha >= 0.90 && style.alpha <= 0.98
+        }
+    }
+}
+
+test "Astra studio glass table includes Dock and Queue with exact tints and blur" {
+    assert layer_studio_tint(.WindowChrome, true) == 0.64
+    assert layer_studio_tint(.WindowChrome, false) == 0.72
+    assert layer_blur_dp(.WindowChrome) == 16.0
+
+    assert layer_studio_tint(.NavRail, true) == 0.72
+    assert layer_studio_tint(.NavRail, false) == 0.80
+    assert layer_blur_dp(.NavRail) == 18.0
+
+    assert layer_studio_tint(.Dock, true) == 0.68
+    assert layer_studio_tint(.Dock, false) == 0.76
+    assert layer_blur_dp(.Dock) == 24.0
+
+    assert layer_studio_tint(.MiniPlayer, true) == 0.74
+    assert layer_studio_tint(.MiniPlayer, false) == 0.82
+    assert layer_blur_dp(.MiniPlayer) == 20.0
+
+    assert layer_studio_tint(.Queue, true) == 0.82
+    assert layer_studio_tint(.Queue, false) == 0.88
+    assert layer_blur_dp(.Queue) == 24.0
+
+    assert layer_studio_tint(.ContextMenu, true) == 0.84
+    assert layer_studio_tint(.ContextMenu, false) == 0.90
+    assert layer_blur_dp(.ContextMenu) == 20.0
+
+    assert layer_studio_tint(.ModalDialog, true) == 0.88
+    assert layer_studio_tint(.ModalDialog, false) == 0.92
+    assert layer_blur_dp(.ModalDialog) == 24.0
+}
+
+test "Paper theme glass_enabled false disables frost even with native frost" {
+    for layer in glass_pyramid() {
+        let style = resolve_layer_glass_style(layer, false, true, false, 0.68)
+        assert !style.frost_active
+        assert style.opaque_fallback
+        assert style.blur_dp == 0.0
+        assert style.alpha >= 0.90 && style.alpha <= 0.98
+        assert style.specular_hairline
+        assert style.hairline_width_dp == 1.0
+    }
+}
+
+test "Tier B Kawarp enforces resolution, cadence, pulse cap, and stop rules" {
+    let play = resolve_kawarp_tier_b(.Landscape, .Immersive, true, true, false, false, 0.09)
+    assert play.width == 96 && play.height == 54
+    assert play.animating && play.target_hz == 12
+    assert play.browse_mix == 0.18 && play.immersive_mix == 0.80
+    assert play.zoom == 1.42 && play.warp == 0.105 && play.sat == 1.12
+    assert play.pulse == 0.030
+    assert play.dither == 0.70 && play.crossfade_ms == 820
+
+    let browse = resolve_kawarp_tier_b(.Portrait, .Browse, true, true, false, false, 0.01)
+    assert browse.width == 54 && browse.height == 96
+    assert browse.animating && browse.target_hz == 6
+
+    assert !resolve_kawarp_tier_b(.Landscape, .Immersive, false, true, false, false, 0.01).animating
+    assert !resolve_kawarp_tier_b(.Landscape, .Immersive, true, false, false, false, 0.01).animating
+    assert !resolve_kawarp_tier_b(.Landscape, .Immersive, true, true, true, false, 0.01).animating
+    assert !resolve_kawarp_tier_b(.Landscape, .Immersive, true, true, false, true, 0.01).animating
+}
+
+test "Lyrics preserve original spacing, allow zero lit words pre-onset, and resolve all 4 InkRamp tokens" {
+    let dark_ink = preet_palette.dark_ink_ramp()
+    let lit = count_lit_words_at([500, 1200, 1800], 100)
+    assert lit == 0
+    let line = build_lyric_line_from_text(
+        "दिल  ने कहा",
+        [
+            LyricWordRange { start: 0, end: 9 },
+            LyricWordRange { start: 11, end: 17 },
+            LyricWordRange { start: 18, end: 27 },
+        ],
+        ["दिल", "ने", "कहा"],
+        lit,
+        dark_ink,
+        1.20,
+    )
+    assert line.original_text == "दिल  ने कहा"
+    assert line.word_ranges.len() == 3
+    assert line.lit_words == 0
+    assert line.active_word == 0
+    assert line.line_height_ratio >= 1.45
+    assert resolve_lyric_ink(line, 0) == dark_ink.active
+    assert resolve_lyric_ink(line, 1) == dark_ink.near
+    assert resolve_lyric_ink(line, 2) == dark_ink.middle
+    assert resolve_lyric_ink(line, 3) == dark_ink.distant
+    assert is_lyric_line_safe(line)
+}
+
+// --- P3 Screens & Update UX Tests ---
+
+test "P3 library & local folders preserve DB rows on PermissionRevoked and confirm removal" {
+    let f1 = build_local_folder_entry(
+        "fld-1",
+        "संगीत",
+        "content://tree/primary%3AMusic",
+        .Active,
+        142,
+        7,
+    )
+    let f2 = build_local_folder_entry(
+        "fld-2",
+        "موسيقى",
+        "content://tree/primary%3AArchive",
+        .Scanning,
+        38,
+        2,
+    )
+    let revoked = apply_folder_state(f1, .PermissionRevoked)
+    assert revoked.state == .PermissionRevoked
+    assert revoked.indexed_track_count == 142
+    assert revoked.indexed_playlist_count == 7
+    assert revoked.preserves_db_rows
+    assert revoked.action_label == "Reconnect"
+    assert revoked.hit_target_dp >= MIN_HIT_TARGET_DP
+    assert is_virtual_list_surface_safe(revoked.row_surface)
+
+    let missing = apply_folder_state(revoked, .Missing)
+    assert missing.state == .Missing
+    assert missing.indexed_track_count == 142
+    assert missing.action_label == "Relocate"
+
+    let folders: Vec<LocalFolderEntry> = [revoked, f2]
+    let lib = build_library_screen_model(.Folders, move folders)
+    assert lib.active_tab == .Folders
+    assert is_library_screen_safe(lib)
+    assert !lib.uses_secondary_kawarp
+    assert lib.line_height_ratio >= DEVANAGARI_MIN_LINE_HEIGHT
+    assert lib.rtl_safe
+
+    let switched = switch_library_tab(lib, .Artists)
+    assert switched.active_tab == .Artists
+    assert is_library_screen_safe(switched)
+
+    let asked = request_remove_folder(switched, "fld-1")
+    match asked.pending_remove {
+        .Some(c) => {
+            assert c.folder_id == "fld-1"
+            assert c.preserved_track_count == 142
+            assert c.preserved_playlist_count == 7
+            assert c.hit_target_dp >= MIN_HIT_TARGET_DP
+        }
+        .None => assert false
+    }
+    assert asked.folders.len() == 2
+
+    let cancelled = cancel_remove_folder(asked)
+    match cancelled.pending_remove {
+        .Some(_) => assert false
+        .None => assert true
+    }
+    assert cancelled.folders.len() == 2
+
+    let confirmed = confirm_remove_folder(request_remove_folder(cancelled, "fld-1"), "fld-1")
+    assert confirmed.folders.len() == 1
+    assert confirmed.folders[0].folder_id == "fld-2"
+    assert is_library_screen_safe(confirmed)
+}
+
+test "P3 offline downloads enforce pool separation, quota, .part sweep, and 4 Hz cap" {
+    let retained_done = build_download_item(
+        "d-1",
+        "t-1",
+        "Raag Yaman",
+        .ExplicitlyRetained,
+        .Completed,
+        500,
+        500,
+        72,
+    )
+    let paused_part = build_download_item(
+        "d-2",
+        "t-2",
+        "दिल से",
+        .ExplicitlyRetained,
+        .Paused,
+        120,
+        400,
+        96,
+    )
+    let orphan_old = DownloadItemModel {
+        item_id: "d-3",
+        track_id: "t-3",
+        title: "Stale Part",
+        pool: .EphemeralCache,
+        section: .Active,
+        state: .Failed,
+        bytes_downloaded: 50,
+        total_bytes: 300,
+        has_part_file: true,
+        referenced_in_db: false,
+        age_hours: 30,
+        row_surface: virtual_list_surface(),
+        hit_target_dp: MIN_HIT_TARGET_DP,
+    }
+    let eph_done = build_download_item(
+        "d-4",
+        "t-4",
+        "Cached Track",
+        .EphemeralCache,
+        .Completed,
+        200,
+        200,
+        12,
+    )
+
+    assert !can_auto_evict(retained_done)
+    assert !can_auto_evict(paused_part)
+    assert can_auto_evict(eph_done)
+
+    assert part_file_survives_sweep(paused_part)
+    assert !part_file_survives_sweep(orphan_old)
+
+    let quota_fail = check_storage_quota(900, 1000, 250)
+    match quota_fail {
+        .QuotaExceeded { needed_bytes, available_bytes } => {
+            assert needed_bytes == 250
+            assert available_bytes == 100
+        }
+        .Ok { remaining_bytes: _ } => assert false
+    }
+
+    let quota_ok = check_storage_quota(600, 1000, 250)
+    match quota_ok {
+        .Ok { remaining_bytes } => assert remaining_bytes == 150
+        .QuotaExceeded { needed_bytes: _, available_bytes: _ } => assert false
+    }
+
+    let evict_input: Vec<DownloadItemModel> = [retained_done, eph_done]
+    let evicted = plan_ephemeral_eviction(evict_input, 150)
+    assert evicted.len() == 1
+    assert evicted[0] == "d-4"
+
+    let items: Vec<DownloadItemModel> = [
+        build_download_item("a-1", "t-1", "Raag Yaman", .ExplicitlyRetained, .Completed, 500, 500, 10),
+        build_download_item("a-2", "t-2", "दिल से", .ExplicitlyRetained, .Paused, 120, 400, 48),
+        build_download_item("a-3", "t-4", "Cached", .EphemeralCache, .Completed, 200, 200, 5),
+    ]
+    let screen = build_downloads_screen_model(move items, 1000, 500, 60)
+    assert screen.refresh_hz == 4
+    assert screen.active_items.len() == 1
+    assert screen.available_items.len() == 2
+    assert screen.retained_used_bytes == 620
+    assert screen.ephemeral_used_bytes == 200
+    assert !screen.uses_secondary_kawarp
+    assert screen.line_height_ratio >= DEVANAGARI_MIN_LINE_HEIGHT
+    assert screen.rtl_safe
+    assert is_downloads_screen_safe(screen)
+}
+
+test "P3 settings & Rex-style updates enforce 7 sections, AnonymousOnly, ManualOnly, and rollback UX" {
+    let sections = canonical_settings_sections()
+    assert sections.len() == 7
+    assert sections[0] == .Appearance
+    assert sections[1] == .Playback
+    assert sections[2] == .Library
+    assert sections[3] == .Account
+    assert sections[4] == .Privacy
+    assert sections[5] == .Accessibility
+    assert sections[6] == .Updates
+
+    let cleared = clear_cookie_draft("SAPISID=secret_value_here")
+    assert cleared == ""
+
+    let accounts: Vec<BrandAccountOption> = [
+        BrandAccountOption {
+            account_id: "acct-main",
+            display_name: "Personal",
+            is_brand_account: false,
+            is_selected: false,
+            hit_target_dp: MIN_HIT_TARGET_DP,
+        },
+        BrandAccountOption {
+            account_id: "acct-brand",
+            display_name: "Studio Brand",
+            is_brand_account: true,
+            is_selected: true,
+            hit_target_dp: MIN_HIT_TARGET_DP,
+        },
+    ]
+    let privacy: Vec<PrivacyFeatureToggle> = [
+        build_privacy_toggle("sponsorblock", "SponsorBlock", false),
+        build_privacy_toggle("ryd", "Estimated dislikes", false),
+    ]
+
+    let u0 = build_default_update_settings()
+    assert u0.channel == .Stable
+    assert u0.policy == .Auto
+    assert u0.phase == .Idle
+    assert u0.scheduled_requests_per_day == UPDATE_AUTO_CHECK_REQUESTS_PER_DAY
+    assert !u0.forces_mid_song_restart
+    assert !u0.show_blocking_modal
+
+    let u_nightly = select_update_channel(u0, .Nightly)
+    assert u_nightly.channel == .Nightly
+
+    let u_manual = select_update_policy(u_nightly, .ManualOnly)
+    assert u_manual.channel == .Nightly
+    assert u_manual.policy == .ManualOnly
+    assert u_manual.scheduled_requests_per_day == 0
+    assert !u_manual.forces_mid_song_restart
+
+    let u_ready = apply_update_phase(u_manual, .ReadyToRestart, "0.2.0")
+    assert u_ready.phase == .ReadyToRestart
+    assert u_ready.action_label == "Restart to update"
+    assert !u_ready.forces_mid_song_restart
+    assert !u_ready.show_blocking_modal
+
+    let u_rolled = apply_update_phase(u_ready, .RolledBack, "0.1.9")
+    assert u_rolled.phase == .RolledBack
+    assert u_rolled.recovered_version == "0.1.9"
+    assert u_rolled.rollback_notice == "Preet returned to version 0.1.9 because the update couldn't start. Your library and queue are intact."
+    assert !u_rolled.forces_mid_song_restart
+
+    let screen = build_settings_screen_model(.Updates, move accounts, cleared, move privacy, u_rolled)
+    assert screen.cookie_draft == ""
+    assert screen.sections.len() == 7
+    assert !screen.uses_secondary_kawarp
+    assert screen.line_height_ratio >= DEVANAGARI_MIN_LINE_HEIGHT
+    assert screen.rtl_safe
+    assert is_settings_screen_safe(screen)
+}
+
+test "P3 queue drawer clamps width, pins current track, handles duplicates, reorders, and undoes" {
+    let glass = resolve_glass_style(.Queue, true, false, layer_studio_tint(.Queue, true))
+    assert clamp_queue_drawer_width(240) == 380
+    assert clamp_queue_drawer_width(400) == 400
+    assert clamp_queue_drawer_width(600) == 420
+
+    let rows: Vec<QueueRowModel> = [
+        build_queue_row(101, "dup-trk", "दिल ने कहा", "Artist A", 210_000, true),
+        build_queue_row(102, "other-trk", "مرحبا", "Artist B", 185_000, false),
+        build_queue_row(103, "dup-trk", "दिल ने कहा", "Artist A", 210_000, false),
+    ]
+    let drawer = build_queue_drawer(500, glass, move rows, .Some(101), 1)
+    assert drawer.width_dp == 420
+    assert drawer.entries.len() == 3
+    assert !drawer.uses_secondary_kawarp
+    assert drawer.line_height_ratio >= DEVANAGARI_MIN_LINE_HEIGHT
+    assert drawer.rtl_safe
+    assert is_queue_drawer_safe(drawer)
+    match drawer.pinned_current {
+        .Some(p) => assert p.item_id == 101
+        .None => assert false
+    }
+
+    // Reorder duplicate item 103 to index 0; item 101 remains distinct and pinned.
+    let reordered = queue_reorder(drawer, 103, 0)
+    assert reordered.entries[0].item_id == 103
+    assert reordered.entries[1].item_id == 101
+    assert reordered.entries[2].item_id == 102
+    assert reordered.queue_rev == 2
+    match reordered.pinned_current {
+        .Some(p) => assert p.item_id == 101
+        .None => assert false
+    }
+    assert is_queue_drawer_safe(reordered)
+
+    // Remove only item 103; duplicate track_id on item 101 stays intact.
+    let removed = queue_remove(reordered, 103)
+    assert removed.entries.len() == 2
+    assert removed.entries[0].item_id == 101
+    assert removed.entries[0].track_id == "dup-trk"
+    assert removed.entries[1].item_id == 102
+    assert is_queue_drawer_safe(removed)
+
+    // Undo restores previous order and item 103.
+    let undone = queue_undo(removed)
+    assert undone.entries.len() == 3
+    assert undone.entries[0].item_id == 103
+    assert undone.entries[1].item_id == 101
+    assert is_queue_drawer_safe(undone)
+}

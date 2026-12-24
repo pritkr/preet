@@ -1,0 +1,593 @@
+namespace preet_e2e_tests;
+
+// End-to-end integration test suite exercising Preet's verified packages together
+// across storage, settings, theme, playback/queue/playlist/audio policy,
+// InnerTube/lyrics/features, daemon host/sync state, and Blood UI invariants.
+
+priv fn make_track(id: str, title: str, duration_ms: u64) -> preet_contract.Track {
+    preet_contract.Track {
+        id: id.clone(),
+        title: title.clone(),
+        artists: [],
+        album: .None,
+        duration_ms,
+        kind: .Song,
+        artwork_rev: 0,
+        is_explicit: false,
+        is_local: false,
+    }
+}
+
+priv fn make_playlist_item(
+    id: str,
+    title: str,
+    artist: str,
+    album: str,
+    duration_ms: u64,
+) -> preet_playlist_ops.PlaylistItem {
+    preet_playlist_ops.PlaylistItem {
+        track_id: id.clone(),
+        title: title.clone(),
+        artist: artist.clone(),
+        album: album.clone(),
+        duration_ms,
+    }
+}
+
+priv fn track_from_playlist_item(item: preet_playlist_ops.PlaylistItem) -> preet_contract.Track {
+    make_track(item.track_id, item.title, item.duration_ms)
+}
+
+
+priv fn make_e2e_potoken_key() -> preet_potoken.PoKey {
+    preet_potoken.PoKey {
+        scope: .Gvs,
+        client: .WebRemix,
+        identity_hash: 4242,
+        video_id: .Some("e2e-potoken-vid"),
+    }
+}
+
+priv fn clone_potoken_key(key: preet_potoken.PoKey) -> preet_potoken.PoKey {
+    preet_potoken.PoKey {
+        scope: key.scope,
+        client: key.client,
+        identity_hash: key.identity_hash,
+        video_id: match key.video_id {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        },
+    }
+}
+
+priv layer preet_potoken.TokenMinter.E2EConstant(token: str, ttl_ms: u64): preet_potoken.TokenMinter {
+    fn mint(key: preet_potoken.PoKey, now_ms: u64) -> preet_potoken.PoTokenEntry fails { preet_contract.AuthErr } {
+        preet_potoken.PoTokenEntry {
+            key: clone_potoken_key(key),
+            token: token.clone(),
+            expires_ms: now_ms + ttl_ms,
+        }
+    }
+}
+
+priv layer preet_http.Http.E2EOmittedTlsVersion: preet_http.Http {
+    fn send(req: preet_http.HttpRequest, policy: preet_http.TlsPolicy) -> preet_http.HttpResponse fails { preet_contract.NetErr } {
+        preet_http.HttpResponse {
+            status: 200,
+            headers: [],
+            body: [],
+            final_url: req.url.clone(),
+            backend_used: policy.preferred_backend,
+        }
+    }
+}
+
+// 1. Storage + Settings bootstrap (StoreBackend.InMemory + SettingsStore.InMemory)
+test "e2e: storage and settings bootstrap enforce pragmas and secret-free invariants" {
+    let pragmas = preet_db_schema.pragma_statements()
+    preet_storage_live.validate_pragma_plan(pragmas.view_of())?
+
+    // Secret-column DDL guard must reject cookie/SAPISID/PO token/signed_url columns.
+    let bad_ddl: [str] = ["CREATE TABLE bad_auth (sapisid TEXT, po_token TEXT);"]
+    let bad_ddl_rejected = try {
+        preet_storage_live.check_store_ddl_clean(bad_ddl)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "ddl",
+    }
+    assert bad_ddl_rejected
+
+    let migrated_ver = provide { preet_storage_live.StoreBackend.InMemory } {
+        preet_storage_live.bootstrap_store(0)?
+    }
+    assert migrated_ver == preet_db_schema.SCHEMA_VERSION
+
+    // SettingsStore.InMemory boots with defaults and rejects out-of-range/unknown values.
+    provide { preet_settings.SettingsStore.InMemory } {
+        let initial = preet_settings.SettingsStore.load()
+        assert initial.theme_id == "studio"
+        assert initial.volume_pct == 100
+        assert initial.sponsorblock_enabled
+
+        let updated = preet_settings.UserSettings {
+            theme_id: "nocturne",
+            appearance_dark: true,
+            volume_pct: 150,
+            audio_quality: .High,
+            sponsorblock_enabled: true,
+            scrobble_enabled: false,
+            offline_quota_mb: 4096,
+            reduced_motion: false,
+            reduced_transparency: false,
+        }
+        preet_settings.update_settings(updated)?
+        let loaded = preet_settings.SettingsStore.load()
+        assert loaded.theme_id == "nocturne"
+        assert loaded.volume_pct == 150
+        assert loaded.appearance_dark
+
+        let bad_vol = preet_settings.UserSettings {
+            theme_id: "studio",
+            appearance_dark: false,
+            volume_pct: 250,
+            audio_quality: .High,
+            sponsorblock_enabled: true,
+            scrobble_enabled: false,
+            offline_quota_mb: 2048,
+            reduced_motion: false,
+            reduced_transparency: false,
+        }
+        let vol_rejected = try {
+            preet_settings.update_settings(bad_vol)?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "volume_pct",
+        }
+        assert vol_rejected
+
+        let bad_theme = preet_settings.UserSettings {
+            theme_id: "unknown-theme",
+            appearance_dark: false,
+            volume_pct: 100,
+            audio_quality: .Standard,
+            sponsorblock_enabled: false,
+            scrobble_enabled: false,
+            offline_quota_mb: 512,
+            reduced_motion: false,
+            reduced_transparency: false,
+        }
+        let theme_rejected = try {
+            preet_settings.update_settings(bad_theme)?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "theme_id",
+        }
+        assert theme_rejected
+    }
+}
+
+// 2. Theme resolution (studio/paper/nocturne/sleeve, frostless 0.90-0.98, pulse <= 0.030)
+test "e2e: theme catalog resolves built-ins with pulse cap and frostless fallback" {
+    provide { preet_theme.ThemeCatalog.Builtin } {
+        let ids: [str] = ["studio", "paper", "nocturne", "sleeve"]
+        for id in ids {
+            let t = preet_theme.resolve_theme(id)?
+            preet_theme.validate_theme(t)?
+            assert t.immersive.pulse <= preet_theme.MAX_AUDIO_PULSE
+            assert t.browse.pulse <= preet_theme.MAX_AUDIO_PULSE
+
+            let fallback_alpha = preet_theme.effective_glass_tint(t.glass, false)
+            assert fallback_alpha >= preet_theme.FROSTLESS_TINT_MIN
+            assert fallback_alpha <= preet_theme.FROSTLESS_TINT_MAX
+        }
+
+        let studio = preet_theme.resolve_theme("studio")?
+        assert studio.is_default
+        assert studio.immersive.bg_mode == .Kawarp
+        assert preet_theme.effective_glass_tint(studio.glass, true) == 0.68
+        assert preet_theme.effective_glass_tint(studio.glass, false) == 0.90
+
+        let paper = preet_theme.resolve_theme("paper")?
+        assert paper.appearance == .Light
+        assert !paper.glass.enabled
+
+        let nocturne = preet_theme.resolve_theme("nocturne")?
+        assert nocturne.appearance == .Dark
+
+        let sleeve = preet_theme.resolve_theme("sleeve")?
+        assert sleeve.immersive.bg_mode == .CoverFullbleed
+    }
+}
+
+// 3. Playback / Queue / Playlist / Audio Policy flow
+test "e2e: playlist dedupe and filter feed revision-fenced queue and audio policy" {
+    let raw_items: [preet_playlist_ops.PlaylistItem] = [
+        make_playlist_item("t1", "Raag Yaman", "Preet Ensemble", "Evening Ragas", 240_000),
+        make_playlist_item("t2", "Monsoon Drift", "Arijit", "Night Songs", 180_000),
+        make_playlist_item("t1", "Raag Yaman (dup)", "Preet Ensemble", "Evening Ragas", 240_000),
+        make_playlist_item("t3", "Raag Bhairav", "Preet Ensemble", "Morning Ragas", 300_000),
+    ]
+    let deduped = preet_playlist_ops.dedupe_by_track_id(raw_items)
+    assert deduped.len() == 3
+    assert preet_playlist_ops.total_duration_ms(deduped.view_of()) == 720_000
+
+    let filtered = preet_playlist_ops.filter_by_query(deduped.view_of(), "  raag ")
+    assert filtered.len() == 2
+
+    let name = preet_playlist_ops.validate_playlist_name("  Evening Favorites  ")?
+    assert name == "Evening Favorites"
+
+    let tracks: Vec<preet_contract.Track> = Vec.with_capacity(deduped.len())
+    for item in deduped {
+        tracks.push(track_from_playlist_item(item))
+    }
+
+    let q = preet_queue.QueueEngine.new()
+    let rev1 = q.snapshot.queue_rev
+    let rev2 = preet_queue.apply_mutation(
+        mut q,
+        .SetQueue {
+            expected_queue_rev: rev1,
+            tracks,
+            start_index: 0,
+        },
+    )?
+    assert rev2 == rev1 + 1
+    assert q.snapshot.entries.len() == 3
+    assert preet_queue.lookahead_entries(q).len() == 2
+
+    // Stale revision MUST fail with IpcErrKind.QueueRevisionConflict.
+    let stale_conflict = try {
+        let _ = preet_queue.apply_mutation(mut q, .Clear { expected_queue_rev: rev1 })?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert stale_conflict
+
+    // Audio policy: 0-200% volume clamping, limiter engagement above 100%, NaN-safe ReplayGain & crossfade.
+    assert preet_audio_policy.clamp_volume_pct(0) == 0
+    assert preet_audio_policy.clamp_volume_pct(150) == 150
+    assert preet_audio_policy.clamp_volume_pct(250) == 200
+    assert preet_audio_policy.volume_pct_to_linear(200) == 2.0
+    assert !preet_audio_policy.limiter_engaged(100)
+    assert preet_audio_policy.limiter_engaged(120)
+    assert preet_audio_policy.is_supported_sample_rate(48_000)
+
+    let nan_f32: f32 = 0.0 / 0.0
+    assert preet_audio_policy.clamp_replaygain_db(nan_f32) == 0.0
+    assert preet_audio_policy.clamp_replaygain_db(-40.0) == preet_audio_policy.MIN_REPLAYGAIN_DB
+    assert preet_audio_policy.clamp_replaygain_db(24.0) == preet_audio_policy.MAX_REPLAYGAIN_DB
+    let (out_w, in_w) = preet_audio_policy.crossfade_weights(nan_f32)
+    assert out_w == 1.0 && in_w == 0.0
+}
+
+// 4. InnerTube fixture + Devanagari whole-word lyrics + SponsorBlock undo + OPML dedupe
+test "e2e: innertube fixture pairs with devanagari lyrics, sponsorblock undo, and opml dedupe" {
+    let env = preet_innertube.build_envelope(
+        .WebRemix,
+        "player",
+        r#"{"videoId":"abc123"}"#,
+        .AnonymousOnly,
+        [],
+    )?
+    let resp = provide { preet_innertube.InnerTubeTransport.Fixture } {
+        preet_innertube.InnerTubeTransport.post(env)?
+    }
+    assert resp.status == 200
+    let candidates = preet_innertube.parse_player_candidates(std.bytes.of_str(resp.body).view_of())?
+    let .Some(best) = preet_innertube.pick_best_audio(candidates.view_of()) else {
+        assert false
+        return
+    }
+    assert best.itag == 251
+    assert best.codec == .Opus
+
+    // AnonymousOnly client must refuse auth headers without leaking secrets.
+    let auth_rejected = try {
+        let _ = preet_innertube.build_envelope(
+            .AndroidVr,
+            "player",
+            "{}",
+            .AnonymousOnly,
+            [preet_innertube.HttpHeader { name: "Cookie", value: "SAPISID=redacted-test" }],
+        )?
+        false
+    } catch {
+        preet_contract.AuthErr { kind, .. } => kind == .ForbiddenAnonymousClient,
+    }
+    assert auth_rejected
+
+    // Devanagari whole-word karaoke cursor (no character splitting).
+    let lrc = "[00:00.00]दिल से रे\n[00:03.00]चल छैंया छैंया"
+    let doc = preet_lyrics.parse_lrc(lrc, 5, .Ytm)?
+    assert doc.is_synced
+    assert doc.lines[0].words.len() == 3
+    assert doc.lines[0].words[0].text == "दिल"
+    assert doc.lines[0].words[1].text == "से"
+    assert doc.lines[0].words[2].text == "रे"
+    let cur = preet_lyrics.cursor_at(doc, 1500, 1, 0)
+    assert cur.active_line == 0
+    assert cur.active_word == 1
+    assert cur.lit_words == 2
+
+    // SponsorBlock skip decision and undo suppression.
+    let segments: [preet_features.Segment] = [
+        preet_features.Segment {
+            category: .Sponsor,
+            start_ms: 10_000,
+            end_ms: 25_000,
+            uuid: "sb-uuid-1",
+        },
+    ]
+    let decision = preet_features.match_skip_segment(segments, 12_000, .None)
+    let skipped_ok = match decision {
+        .SkipTo { target_ms, undo_from_ms, uuid } =>
+            target_ms == 25_000 && undo_from_ms == 12_000 && uuid == "sb-uuid-1",
+        .None => false,
+    }
+    assert skipped_ok
+
+    let sup = preet_features.suppress_segment("sb-uuid-1")
+    assert preet_features.is_suppressed(.Some(sup), "sb-uuid-1")
+    let after_undo = preet_features.match_skip_segment(segments, 12_000, .Some("sb-uuid-1"))
+    let undo_ok = match after_undo {
+        .None => true,
+        .SkipTo { .. } => false,
+    }
+    assert undo_ok
+
+    // OPML import deduplication.
+    let opml = """
+    <opml version="2.0">
+      <body>
+        <outline text="Feed A" xmlUrl="https://example.invalid/feed-a.xml" />
+        <outline text="Feed B" xmlUrl="https://example.invalid/feed-b.xml" />
+        <outline text="Feed A dup" xmlUrl="https://example.invalid/feed-a.xml" />
+      </body>
+    </opml>
+    """
+    let preview = preet_features.parse_opml_preview(opml)
+    assert preview.entries.len() == 2
+    assert preview.duplicate_count == 1
+}
+
+// 5. DaemonHost session & sync state (epoch/seq dedup, 15 Hz / 0 Hz AudioLevels, two-client queue consistency)
+test "e2e: daemon host sync cursor, audio levels gating, and two-client queue consistency" {
+    let h0 = preet_daemon_host.DaemonHost.new()
+    let h1 = provide { preet_db_schema.MigrationRunner.DryRun } {
+        preet_daemon_host.init_storage(move h0)?
+    }
+    assert h1.db_version == preet_db_schema.SCHEMA_VERSION
+
+    // AudioLevels cadence: 15 Hz only when subscribed AND playing; 0 Hz when paused.
+    assert preet_daemon_host.audio_levels_rate(h1, true) == 0
+    let (h2, _) = preet_daemon_host.execute_cli(move h1, preet_cli.CliCommand.Play)?
+    assert preet_daemon_host.audio_levels_rate(h2, true) == 15
+    assert preet_daemon_host.audio_levels_rate(h2, false) == 0
+
+    let (h3, _) = preet_daemon_host.execute_cli(move h2, preet_cli.CliCommand.Pause)?
+    assert preet_daemon_host.audio_levels_rate(h3, true) == 0
+
+    // Two-client revision-fenced queue consistency.
+    let initial_rev = h3.cursor.queue_rev
+    let client_a_cursor = h3.cursor
+    let h4 = preet_daemon_host.apply_queue_mutation(
+        move h3,
+        .SetQueue {
+            expected_queue_rev: initial_rev,
+            tracks: [make_track("t1", "One", 180_000), make_track("t2", "Two", 200_000)],
+            start_index: 0,
+        },
+        initial_rev,
+    )?
+    assert h4.cursor.queue_rev == initial_rev + 1
+    assert h4.player.queue.snapshot.entries.len() == 2
+
+    // Stale client B using old revision MUST be rejected with QueueRevisionConflict.
+    let client_b_rejected = try {
+        let _ = preet_daemon_host.apply_queue_mutation(
+            move h4,
+            .Clear { expected_queue_rev: initial_rev },
+            initial_rev,
+        )?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert client_b_rejected
+
+    // Epoch/seq classification: apply next seq, dedupe stale/current, resync on gap or new epoch.
+    assert preet_sync_state.classify_event(client_a_cursor, client_a_cursor.epoch, client_a_cursor.seq) == .DuplicateStale
+    assert preet_sync_state.classify_event(client_a_cursor, client_a_cursor.epoch, client_a_cursor.seq + 1) == .Apply
+    assert preet_sync_state.classify_event(client_a_cursor, client_a_cursor.epoch, client_a_cursor.seq + 2) == .NeedsResync
+    assert preet_sync_state.classify_event(client_a_cursor, client_a_cursor.epoch + 1, 1) == .NeedsResync
+}
+
+// 6. Blood UI GalleryReport invariants (zero blur in virtual list, solid 100%-opacity ink ramp)
+test "e2e: blood ui gallery enforces blur-free virtual lists and solid ink contrast" {
+    let caps = preet_blood_ui_platform.probe_default_capabilities()
+    provide { preet_blood_ui.GallerySink.Noop } {
+        let report = preet_blood_ui.render_gallery("studio", .Kawarp, caps, .Terracotta, 0.68)
+        assert report.theme_id == "studio"
+        assert report.glass_styles.len() == 7
+        assert report.dark_ink_ok
+        assert report.light_ink_ok
+        assert report.dark_contrasts.distant >= 4.5_f64
+        assert report.light_contrasts.distant >= 5.0_f64
+        assert report.virtual_lists_blur_free
+        assert report.lyrics_solid_and_sharp
+        for style in report.glass_styles {
+            assert style.alpha >= 0.90 && style.alpha <= 0.98
+            assert style.blur_dp == 0.0
+            assert style.opaque_fallback
+        }
+    }
+}
+
+
+// 7. Settings palette override + reset_appearance with ThemeRegistry + Paper glass invariant
+test "e2e: settings palette override and reset appearance round-trip with ThemeRegistry" {
+    provide {
+        preet_settings.SettingsStore.InMemory,
+        preet_theme_store.ThemeRegistry.InMemory,
+    } {
+        let configured = preet_settings.UserSettings {
+            theme_id: "studio",
+            palette_id: .None,
+            appearance_dark: true,
+            volume_pct: 145,
+            audio_quality: .LosslessLocal,
+            sponsorblock_enabled: false,
+            scrobble_enabled: true,
+            offline_quota_mb: 4096,
+            reduced_motion: true,
+            reduced_transparency: true,
+        }
+        preet_settings.update_settings(configured)?
+        preet_settings.select_theme("nocturne")?
+        preet_settings.select_palette_override(.Cobalt)?
+        assert preet_settings.SettingsStore.load().palette_id == .Some(.Cobalt)
+        match preet_theme_store.ThemeRegistry.load_overrides("nocturne") {
+            .Some(o) => assert o.palette_id == .Some(.Cobalt),
+            .None => assert false,
+        }
+
+        // Paper stays glass-disabled even when an editorial palette override is applied.
+        preet_settings.select_theme("paper")?
+        preet_settings.select_palette_override(.Olive)?
+        let paper = preet_theme_store.builtin_manifests()[1]
+        assert paper.id == "paper"
+        assert !paper.spec.glass.enabled
+        let paper_overrides = match preet_theme_store.ThemeRegistry.load_overrides("paper") {
+            .Some(o) => o,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert paper_overrides.palette_id == .Some(.Olive)
+        assert preet_theme_store.resolve_palette_id(paper, paper_overrides) == .Olive
+        let merged = preet_theme_store.apply_overrides(paper.spec, paper_overrides)?
+        assert !merged.glass.enabled
+        assert merged.glass.tint == 0.96
+        assert preet_theme.effective_glass_tint(merged.glass, true) == 0.96
+
+        preet_settings.reset_appearance()?
+        let reset = preet_settings.SettingsStore.load()
+        assert reset.theme_id == "studio"
+        assert reset.palette_id == .None
+        assert !reset.appearance_dark
+        assert !reset.reduced_motion
+        assert !reset.reduced_transparency
+        assert reset.volume_pct == 145
+        assert reset.audio_quality == .LosslessLocal
+        assert !reset.sponsorblock_enabled
+        assert reset.scrobble_enabled
+        assert reset.offline_quota_mb == 4096
+        assert preet_theme_store.ThemeRegistry.active_id() == "studio"
+        match preet_theme_store.ThemeRegistry.load_overrides("studio") {
+            .Some(o) => assert o.palette_id == .None,
+            .None => assert false,
+        }
+    }
+}
+
+// 8. PoToken empty/whitespace minted token rejection without cache pollution
+test "e2e: potoken rejects empty and whitespace minted tokens without cache pollution" {
+    let cache = preet_potoken.new_cache()
+    let bad_tokens: [str] = ["", "  \t\n "]
+    for bad in bad_tokens {
+        provide { preet_potoken.TokenMinter.E2EConstant(bad, 4000) } {
+            let rejected = try {
+                let _ = preet_potoken.get_or_mint(mut cache, make_e2e_potoken_key(), 1000)?
+                false
+            } catch {
+                preet_contract.AuthErr { kind, .. } => kind == .VaultUnavailable,
+            }
+            assert rejected
+        }
+        assert preet_potoken.cache_len(cache) == 0
+        assert preet_potoken.get_valid(cache, make_e2e_potoken_key(), 1000) == .None
+    }
+}
+
+// 9. CLI show-source / -i replay / probe parsing, dispatch, and secret redaction
+test "e2e: cli show-source replay probe and secret redaction" {
+    assert preet_cli.parse_args(["--show-source"])? == preet_cli.CliCommand.ShowSource
+    assert preet_cli.parse_args(["probe"])? == preet_cli.CliCommand.Probe
+    let replay = preet_cli.parse_args([
+        "-i",
+        "  {\"ok\": true, \"po_token\": \"PO_SECRET_1\"}  ",
+    ])?
+    assert replay == preet_cli.CliCommand.Replay {
+        input: "{\"ok\": true, \"po_token\": \"PO_SECRET_1\"}",
+    }
+
+    provide { preet_cli.DaemonClient.Mock } {
+        assert preet_cli.dispatch(preet_cli.CliCommand.ShowSource)? == "source: none"
+        assert preet_cli.dispatch(preet_cli.CliCommand.Probe)? == "probe: ok"
+        let out = preet_cli.dispatch(replay)?
+        assert out.contains("replay")
+        assert !out.contains("PO_SECRET_1")
+        assert !out.contains("po_token")
+    }
+
+    let secret_error = try {
+        let _ = preet_cli.parse_args(["Cookie: SID=COOKIESECRET"])?
+        false
+    } catch {
+        preet_contract.ParseErr { field, message } => {
+            let formatted = preet_cli.format_parse_error(preet_contract.ParseErr {
+                field: field.clone(),
+                message: message.clone(),
+            })
+            assert !formatted.contains("COOKIESECRET")
+            assert !formatted.contains("Cookie")
+            assert formatted.contains("[redacted]")
+            true
+        },
+    }
+    assert secret_error
+
+    let scrubbed = preet_cli.redact_secrets(
+        "Authorization: Bearer BEARERSECRET; po_token=POTOKENSECRET&sig=SIGSECRET",
+    )
+    assert !scrubbed.contains("BEARERSECRET")
+    assert !scrubbed.contains("POTOKENSECRET")
+    assert !scrubbed.contains("SIGSECRET")
+    assert scrubbed.contains("[redacted]")
+}
+
+// 10. HTTP omitted TLS version fails closed + cookie draft clearing
+test "e2e: http omitted tls version fails closed and cookie draft clears" {
+    let direct_rejected = try {
+        preet_http.validate_tls_version(0, 0)?
+        false
+    } catch {
+        preet_contract.NetErr { kind, .. } => kind == .TlsUnsupported,
+    }
+    assert direct_rejected
+
+    let req = preet_http.HttpRequest {
+        method: .Get,
+        url: "https://music.youtube.com/e2e",
+        headers: [],
+        body: [],
+        carries_credentials: false,
+    }
+    let gate_rejected = try {
+        provide { preet_http.Http.E2EOmittedTlsVersion, preet_http.Http.TlsGate } {
+            let _ = preet_http.Http.send(req, preet_http.TlsPolicy.default_fail_closed())?
+            false
+        }
+    } catch {
+        preet_contract.NetErr { kind, .. } => kind == .TlsUnsupported,
+    }
+    assert gate_rejected
+
+    let draft = "SID=e2e-secret; SAPISID=e2e-secret-2"
+    draft = preet_http.clear_cookie_draft(move draft)
+    assert draft == ""
+    assert draft.is_empty()
+}

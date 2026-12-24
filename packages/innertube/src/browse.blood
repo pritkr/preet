@@ -1,0 +1,151 @@
+namespace preet_innertube;
+
+pub fn parse_artist_ref(c: std.json.Cursor) -> preet_contract.ArtistRef fails { preet_contract.ParseErr } {
+    let id = match opt_str(c, "id")? {
+        .Some(v) => v,
+        .None => str_or(c, "browseId", "")?,
+    }
+    let name = match opt_field(c, "name")? {
+        .Some(n) => text_runs(n)?,
+        .None => match opt_field(c, "text")? {
+            .Some(t) => text_runs(t)?,
+            .None => fail preet_contract.ParseErr {
+                field: "name",
+                message: "artist missing name/text field",
+            },
+        },
+    }
+    if name.is_empty() {
+        fail preet_contract.ParseErr {
+            field: "name",
+            message: "artist name must be non-empty",
+        }
+    }
+    preet_contract.ArtistRef { id, name }
+}
+
+pub fn parse_album_ref(c: std.json.Cursor) -> preet_contract.AlbumRef fails { preet_contract.ParseErr } {
+    let id = match opt_str(c, "id")? {
+        .Some(v) => v,
+        .None => str_or(c, "browseId", "")?,
+    }
+    let title = match opt_field(c, "title")? {
+        .Some(t) => text_runs(t)?,
+        .None => match opt_field(c, "name")? {
+            .Some(n) => text_runs(n)?,
+            .None => fail preet_contract.ParseErr {
+                field: "title",
+                message: "album missing title/name field",
+            },
+        },
+    }
+    if title.is_empty() {
+        fail preet_contract.ParseErr {
+            field: "title",
+            message: "album title must be non-empty",
+        }
+    }
+    preet_contract.AlbumRef { id, title }
+}
+
+priv fn parse_kind(raw: str) -> preet_contract.MediaKind {
+    if raw == "video" || raw == "VIDEO" {
+        .Video
+    } else if raw == "podcast" || raw == "PODCAST_EPISODE" {
+        .PodcastEpisode
+    } else if raw == "local" || raw == "LOCAL" {
+        .LocalFile
+    } else {
+        .Song
+    }
+}
+
+pub fn parse_track(c: std.json.Cursor) -> preet_contract.Track fails { preet_contract.ParseErr } {
+    let id = match opt_str(c, "videoId")? {
+        .Some(v) => v,
+        .None => req_str(c, "id")?,
+    }
+    if id.is_empty() {
+        fail preet_contract.ParseErr {
+            field: "id",
+            message: "track id must be non-empty",
+        }
+    }
+
+    let title_node = req_field(c, "title")?
+    let title = text_runs(title_node)?
+    if title.is_empty() {
+        fail preet_contract.ParseErr {
+            field: "title",
+            message: "track title must be non-empty",
+        }
+    }
+
+    let artists: Vec<preet_contract.ArtistRef> = []
+    if opt_field(c, "artists")? is .Some(arr) {
+        loop (it = arr) {
+            let step = next_elem(mut it)?
+            match step {
+                .Some(elem) => {
+                    artists.push(parse_artist_ref(elem)?)
+                    continue(it)
+                },
+                .None => break,
+            }
+        }
+    }
+
+    let album: Option<preet_contract.AlbumRef> = match opt_field(c, "album")? {
+        .Some(alb) => .Some(parse_album_ref(alb)?),
+        .None => .None,
+    }
+
+    let duration_ms: u64 = match opt_u64(c, "durationMs")? {
+        .Some(ms) => ms,
+        .None => match opt_str(c, "lengthText")? {
+            .Some(txt) => parse_duration_ms(txt) ?? 0,
+            .None => match opt_str(c, "duration")? {
+                .Some(txt) => parse_duration_ms(txt) ?? 0,
+                .None => 0,
+            },
+        },
+    }
+
+    let kind_raw = str_or(c, "kind", "song")?
+    let is_explicit = bool_or(c, "isExplicit", false)?
+
+    preet_contract.Track {
+        id,
+        title,
+        artists,
+        album,
+        duration_ms,
+        kind: parse_kind(kind_raw),
+        artwork_rev: 0,
+        is_explicit,
+        is_local: false,
+    }
+}
+
+pub fn parse_search_tracks(bytes: [u8]) -> Vec<preet_contract.Track> fails { preet_contract.ParseErr } {
+    let root = parse_root(bytes)?
+    let list = match opt_field(root, "tracks")? {
+        .Some(t) => t,
+        .None => match opt_field(root, "contents")? {
+            .Some(c) => c,
+            .None => root,
+        },
+    }
+    let tracks: Vec<preet_contract.Track> = []
+    loop (it = list) {
+        let step = next_elem(mut it)?
+        match step {
+            .Some(elem) => {
+                tracks.push(parse_track(elem)?)
+                continue(it)
+            },
+            .None => break,
+        }
+    }
+    tracks
+}

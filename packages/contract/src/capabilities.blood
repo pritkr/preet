@@ -1,0 +1,74 @@
+namespace preet_contract;
+
+@derive(Copy, Eq)
+pub enum AuthMode {
+    AnonymousOnly,
+    CookiesOrAnonymous,
+    CookiesRequired,
+}
+
+@derive(Copy, Eq)
+pub enum ClientKind {
+    BloodUi,
+    NshDesktop,
+    NshAndroid,
+    Tui,
+    Cli,
+}
+
+@derive(Copy, Eq)
+pub enum TlsBackend {
+    BloodTls,
+    PlatformTls,
+}
+
+@derive(Copy, Eq)
+pub enum InnerTubeClientId {
+    WebRemix,
+    Web,
+    MWeb,
+    VisionOs,
+    AndroidVr,
+    Ios,
+    TvSimply,
+}
+
+// Remote config may ONLY narrow auth permissions, never widen them.
+pub fn max_allowed_auth_mode(client: InnerTubeClientId) -> AuthMode {
+    match client {
+        InnerTubeClientId.VisionOs => AuthMode.AnonymousOnly,
+        InnerTubeClientId.AndroidVr => AuthMode.AnonymousOnly,
+        InnerTubeClientId.Ios => AuthMode.AnonymousOnly,
+        InnerTubeClientId.TvSimply => AuthMode.AnonymousOnly,
+        InnerTubeClientId.WebRemix => AuthMode.CookiesOrAnonymous,
+        InnerTubeClientId.Web => AuthMode.CookiesOrAnonymous,
+        InnerTubeClientId.MWeb => AuthMode.CookiesOrAnonymous,
+    }
+}
+
+@derive(Copy)
+pub struct AudioCaps {
+    pub max_volume: f32,
+    pub has_limiter: bool,
+    pub limiter_ceiling_dbtp: f32,
+    pub sample_rate_hz: u32,
+    pub presentation_latency_ms: u32,
+}
+
+@derive(Copy)
+pub struct FeatureFlags {
+    pub lyrics_enabled: bool,
+    pub sponsorblock_enabled: bool,
+    pub ryd_enabled: bool,
+    pub video_watch_enabled: bool,
+    pub offline_downloads_enabled: bool,
+    pub scrobbling_enabled: bool,
+}
+
+test "anonymous-only clients cannot accept cookies" {
+    assert max_allowed_auth_mode(InnerTubeClientId.VisionOs) == AuthMode.AnonymousOnly
+    assert max_allowed_auth_mode(InnerTubeClientId.AndroidVr) == AuthMode.AnonymousOnly
+    assert max_allowed_auth_mode(InnerTubeClientId.Ios) == AuthMode.AnonymousOnly
+    assert max_allowed_auth_mode(InnerTubeClientId.TvSimply) == AuthMode.AnonymousOnly
+    assert max_allowed_auth_mode(InnerTubeClientId.WebRemix) == AuthMode.CookiesOrAnonymous
+}

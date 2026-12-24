@@ -1,0 +1,94 @@
+namespace preet_sync_state;
+
+// Client-side sync state machine: monotonic (epoch, seq) classification,
+// queue revision conflict fencing, and AudioLevels subscription gating.
+
+pub const AUDIO_LEVELS_HZ: u32 = 15
+
+@derive(Copy, Eq)
+pub struct SyncCursor {
+    pub epoch: u64,
+    pub seq: u64,
+    pub queue_rev: u64,
+}
+
+@derive(Copy, Eq)
+pub enum EventVerdict {
+    Apply,
+    DuplicateStale,
+    NeedsResync,
+}
+
+/// Classifies an incoming event envelope against the client's current cursor.
+///
+/// - Lower epoch, or same epoch with `ev_seq <= cursor.seq`, is stale/duplicate.
+/// - Higher epoch requires a full resync (daemon restarted / rotated epoch).
+/// - Same epoch with `ev_seq == cursor.seq + 1` applies in order.
+/// - Same epoch with `ev_seq > cursor.seq + 1` indicates a sequence gap.
+pub fn classify_event(cursor: SyncCursor, ev_epoch: u64, ev_seq: u64) -> EventVerdict {
+    if ev_epoch < cursor.epoch {
+        return .DuplicateStale
+    }
+    if ev_epoch > cursor.epoch {
+        return .NeedsResync
+    }
+    // Same epoch: checking `ev_seq <= cursor.seq` first guarantees `cursor.seq < u64.MAX`
+    // in the `else` branch, so `cursor.seq + 1` cannot overflow.
+    if ev_seq <= cursor.seq {
+        .DuplicateStale
+    } else if ev_seq == cursor.seq + 1 {
+        .Apply
+    } else {
+        .NeedsResync
+    }
+}
+
+/// Advances the cursor for an applied or resynced state without regressing epoch/seq.
+pub fn advance_cursor(
+    cursor: SyncCursor,
+    ev_epoch: u64,
+    ev_seq: u64,
+    new_queue_rev: u64,
+) -> SyncCursor {
+    if ev_epoch < cursor.epoch || (ev_epoch == cursor.epoch && ev_seq < cursor.seq) {
+        cursor
+    } else {
+        SyncCursor {
+            epoch: ev_epoch,
+            seq: ev_seq,
+            queue_rev: new_queue_rev,
+        }
+    }
+}
+
+/// Returns the AudioLevels cadence in Hz: 15 Hz only when subscribed and playing.
+pub fn audio_levels_hz(subscribed: bool, is_playing: bool) -> u32 {
+    if subscribed && is_playing {
+        AUDIO_LEVELS_HZ
+    } else {
+        0
+    }
+}
+
+/// Fences a queue mutation against the current queue revision.
+/// Uses `preet_contract.IpcErr` with `IpcErrKind.QueueRevisionConflict` to match
+/// the frozen contract package.
+pub fn validate_queue_rev(
+    current_rev: u64,
+    expected_rev: u64,
+) -> () fails { preet_contract.IpcErr } {
+    if expected_rev != current_rev {
+        fail preet_contract.IpcErr {
+            kind: preet_contract.IpcErrKind.QueueRevisionConflict,
+            message: "expected_queue_rev does not match current queue_rev",
+        }
+    }
+}
+
+pub service SyncSink {
+    fn on_verdict(verdict: EventVerdict, cursor: SyncCursor);
+}
+
+pub layer SyncSink.Noop: SyncSink {
+    fn on_verdict(verdict: EventVerdict, cursor: SyncCursor) {}
+}

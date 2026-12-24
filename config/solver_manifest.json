@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "bundle_name": "yt.solver.lib.min.js",
+  "version": "0.0.0-placeholder",
+  "sha256": "",
+  "min_app_version": "0.1.0",
+  "heap_steady_bytes": 67108864,
+  "heap_preprocess_bytes": 167772160,
+  "watchdog_ms": 10000,
+  "idle_teardown_ms": 20000
+}

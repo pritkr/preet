@@ -1,0 +1,752 @@
+namespace preet_features;
+
+priv fn assert_downloading(state: DownloadState, bytes_done: u64, total_bytes: u64) {
+    match state {
+        .Downloading { bytes_done: got_done, total_bytes: got_total } => {
+            assert(got_done == bytes_done)
+            assert(got_total == total_bytes)
+        },
+        .Queued => assert(false),
+        .Completed => assert(false),
+        .Failed { .. } => assert(false),
+    }
+}
+
+priv fn opml_error_field(xml: str) -> str {
+    try {
+        let _ = parse_opml_preview_checked(xml)?
+        ""
+    } catch {
+        preet_contract.ParseErr { field, .. } => field,
+    }
+}
+
+priv fn newpipe_error_field(json: str) -> str {
+    try {
+        let _ = parse_newpipe_preview(json)?
+        ""
+    } catch {
+        preet_contract.ParseErr { field, .. } => field,
+    }
+}
+
+test "sponsorblock matches and respects undo skip" {
+    let segs: Vec<Segment> = [
+        Segment {
+            category: .MusicOfftopic,
+            start_ms: 10000,
+            end_ms: 25000,
+            uuid: "seg-1",
+        },
+        Segment {
+            category: .Sponsor,
+            start_ms: 40000,
+            end_ms: 55000,
+            uuid: "seg-2",
+        },
+    ]
+
+    let hit = match_skip_segment(segs.view_of(), 12000, .None)
+    match hit {
+        .SkipTo { target_ms, undo_from_ms, uuid } => {
+            assert(target_ms == 25000)
+            assert(undo_from_ms == 12000)
+            assert(uuid == "seg-1")
+        },
+        .None => assert(false),
+    }
+
+    let suppressed = suppress_segment("seg-1")
+    assert(is_suppressed(.Some(suppressed), "seg-1"))
+    let after_undo = match_skip_segment(segs.view_of(), 12000, .Some("seg-1"))
+    assert(after_undo is .None)
+
+    let outside = match_skip_segment(segs.view_of(), 25000, .None)
+    assert(outside is .None)
+}
+
+test "ryd parses valid and rejects malformed" {
+    let valid = "{\"id\":\"dQw4w9WgXcQ\",\"likes\":1000,\"dislikes\":42,\"rating\":4.83}"
+    let ok = parse_ryd_json(valid) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(ok.video_id == "dQw4w9WgXcQ")
+    assert(ok.likes == 1000)
+    assert(ok.dislikes == 42)
+    assert(ok.rating > 4.8 && ok.rating < 4.9)
+
+    let missing_field = "{\"id\":\"abc\",\"likes\":10}"
+    let failed_missing = try {
+        let _ = parse_ryd_json(missing_field)?
+        false
+    } catch {
+        preet_contract.ParseErr { .. } => true,
+    }
+    assert(failed_missing)
+
+    let bad_json = "{not valid json"
+    let failed_bad = try {
+        let _ = parse_ryd_json(bad_json)?
+        false
+    } catch {
+        preet_contract.ParseErr { .. } => true,
+    }
+    assert(failed_bad)
+
+    let empty_id = "{\"id\":\"\",\"likes\":1,\"dislikes\":0,\"rating\":5.0}"
+    let failed_empty = try {
+        let _ = parse_ryd_json(empty_id)?
+        false
+    } catch {
+        preet_contract.ParseErr { .. } => true,
+    }
+    assert(failed_empty)
+}
+
+test "opml deduplicates entries and parses preview" {
+    let raw: Vec<ImportEntry> = [
+        ImportEntry { title: "Channel A", feed_url: "https://example.com/a.xml" },
+        ImportEntry { title: "Channel A Dup", feed_url: "  https://example.com/a.xml  " },
+        ImportEntry { title: "Channel B", feed_url: "https://example.com/b.xml" },
+    ]
+    let preview = dedupe_entries(raw.view_of())
+    assert(preview.entries.len() == 2)
+    assert(preview.duplicate_count == 1)
+    assert(preview.entries[0].title == "Channel A")
+    assert(preview.entries[1].feed_url == "https://example.com/b.xml")
+
+    let xml = "<opml><body>\n  <outline text=\"One\" title=\"One\" xmlUrl=\"https://x/1.xml\" />\n  <outline text=\"One Dup\" xmlUrl=\"https://x/1.xml\" />\n  <outline text=\"Two\" xmlUrl=\"https://x/2.xml\" />\n</body></opml>"
+    let parsed = parse_opml_preview(xml)
+    assert(parsed.entries.len() == 2)
+    assert(parsed.duplicate_count == 1)
+    assert(parsed.entries[1].title == "Two")
+}
+
+test "offline part resume and quota eviction" {
+    assert(part_file_name("/music/t1.opus") == "/music/t1.opus.part")
+
+    let resumed = begin_or_resume(400, 1000)
+    assert(resume_offset(resumed) == 400)
+
+    let mid = advance_download(resumed, 350)
+    assert(resume_offset(mid) == 750)
+
+    let done = advance_download(mid, 250)
+    assert(done is .Completed)
+    assert(resume_offset(done) == 0)
+
+    let failed = fail_download("timeout")
+    assert(failed is .Failed { .. })
+
+    let items: Vec<OfflineEntry> = [
+        OfflineEntry { track_id: "newest", size_bytes: 500, last_played_ms: 300 },
+        OfflineEntry { track_id: "oldest", size_bytes: 400, last_played_ms: 100 },
+        OfflineEntry { track_id: "middle", size_bytes: 400, last_played_ms: 200 },
+    ]
+    let evicted = select_evictions(items.view_of(), 800)
+    assert(evicted.len() == 2)
+    assert(evicted[0] == "oldest")
+    assert(evicted[1] == "middle")
+
+    let none_evicted = select_evictions(items.view_of(), 2000)
+    assert(none_evicted.len() == 0)
+}
+
+test "sponsorblock overlap, boundary, zero-length, and undo edge cases" {
+    let segs: Vec<Segment> = [
+        Segment { category: .Sponsor, start_ms: 1000, end_ms: 2000, uuid: "first" },
+        Segment { category: .MusicOfftopic, start_ms: 1500, end_ms: 3000, uuid: "overlap" },
+        Segment { category: .Intro, start_ms: 3000, end_ms: 3000, uuid: "zero" },
+        Segment { category: .Outro, start_ms: 4000, end_ms: 3500, uuid: "inverted" },
+        Segment { category: .Interaction, start_ms: 5000, end_ms: 6000, uuid: "late" },
+    ]
+
+    // Start boundary is inclusive; undo_from_ms preserves the caller position.
+    match match_skip_segment(segs.view_of(), 1000, .None) {
+        .SkipTo { target_ms, undo_from_ms, uuid } => {
+            assert(target_ms == 2000)
+            assert(undo_from_ms == 1000)
+            assert(uuid == "first")
+        },
+        .None => assert(false),
+    }
+
+    // Overlapping active segments resolve deterministically to first-match order.
+    match match_skip_segment(segs.view_of(), 1600, .None) {
+        .SkipTo { target_ms, undo_from_ms, uuid } => {
+            assert(target_ms == 2000)
+            assert(undo_from_ms == 1600)
+            assert(uuid == "first")
+        },
+        .None => assert(false),
+    }
+
+    // Suppressing the first overlap falls through to the next active segment.
+    match match_skip_segment(segs.view_of(), 1600, .Some("first")) {
+        .SkipTo { target_ms, undo_from_ms, uuid } => {
+            assert(target_ms == 3000)
+            assert(undo_from_ms == 1600)
+            assert(uuid == "overlap")
+        },
+        .None => assert(false),
+    }
+
+    // Suppressing an unrelated uuid does not suppress the active segment.
+    match match_skip_segment(segs.view_of(), 1000, .Some("unrelated")) {
+        .SkipTo { target_ms, uuid, .. } => {
+            assert(target_ms == 2000)
+            assert(uuid == "first")
+        },
+        .None => assert(false),
+    }
+
+    // End boundary is exclusive: first ends at 2000, leaving overlap active.
+    match match_skip_segment(segs.view_of(), 2000, .None) {
+        .SkipTo { target_ms, uuid, .. } => {
+            assert(target_ms == 3000)
+            assert(uuid == "overlap")
+        },
+        .None => assert(false),
+    }
+
+    // At 3000 the overlap ends (exclusive), the zero-length segment is ignored,
+    // and the inverted range (4000..3500) is ignored.
+    assert(match_skip_segment(segs.view_of(), 3000, .None) is .None)
+    assert(match_skip_segment(segs.view_of(), 3750, .None) is .None)
+
+    // Standalone zero-length segment never triggers a skip.
+    let zero_only: Vec<Segment> = [
+        Segment { category: .Sponsor, start_ms: 2000, end_ms: 2000, uuid: "zero-only" },
+    ]
+    assert(match_skip_segment(zero_only.view_of(), 2000, .None) is .None)
+    assert(match_skip_segment(zero_only.view_of(), 1500, .None) is .None)
+
+    // Late segment start matches; exact end and beyond do not.
+    match match_skip_segment(segs.view_of(), 5000, .None) {
+        .SkipTo { target_ms, uuid, .. } => {
+            assert(target_ms == 6000)
+            assert(uuid == "late")
+        },
+        .None => assert(false),
+    }
+    assert(match_skip_segment(segs.view_of(), 6000, .None) is .None)
+    assert(match_skip_segment(segs.view_of(), 6001, .None) is .None)
+
+    let empty: Vec<Segment> = []
+    assert(match_skip_segment(empty.view_of(), 0, .None) is .None)
+    assert(!is_suppressed(.None, "first"))
+    let sup = suppress_segment("first")
+    assert(is_suppressed(.Some(sup.clone()), "first"))
+    assert(!is_suppressed(.Some(sup), "overlap"))
+}
+
+test "ryd zero votes, extreme counts, ratio formatting, and validation" {
+    let zero = parse_ryd_json("{\"id\":\"zero\",\"likes\":0,\"dislikes\":0,\"rating\":0.0}") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(zero.video_id == "zero")
+    assert(zero.likes == 0)
+    assert(zero.dislikes == 0)
+    assert(dislike_ratio_percent(0, 0) == 0.0)
+    assert(format_dislike_ratio(0, 0) == "0%")
+    assert(format_vote_count(0) == "0")
+
+    // Field order must not matter to the JSON cursor.
+    let reordered = parse_ryd_json("{\"rating\":4.5,\"dislikes\":2,\"likes\":8,\"id\":\"reordered\"}") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(reordered.video_id == "reordered")
+    assert(reordered.likes == 8)
+    assert(reordered.dislikes == 2)
+
+    // Extreme counts parse at u64 bounds and never overflow/NaN the ratio.
+    let extreme = parse_ryd_json("{\"id\":\"extreme\",\"likes\":18446744073709551615,\"dislikes\":1,\"rating\":5.0}") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(extreme.likes == std.u64.MAX)
+    assert(extreme.dislikes == 1)
+    assert(format_vote_count(extreme.likes) == "18,446,744,073,709,551,615")
+    assert(format_vote_count(999) == "999")
+    assert(format_vote_count(1000) == "1,000")
+    assert(format_vote_count(1_000_000) == "1,000,000")
+
+    let tiny = dislike_ratio_percent(extreme.likes, extreme.dislikes)
+    assert(tiny > 0.0 && tiny < 0.001)
+    assert(format_dislike_ratio(extreme.likes, extreme.dislikes) == "0%")
+    assert(dislike_ratio_percent(std.u64.MAX, std.u64.MAX) == 50.0)
+    assert(format_dislike_ratio(std.u64.MAX, std.u64.MAX) == "50%")
+    assert(dislike_ratio_percent(0, 7) == 100.0)
+    assert(format_dislike_ratio(0, 7) == "100%")
+    assert(format_dislike_ratio(2, 1) == "33.3%")
+    assert(format_dislike_ratio(3, 1) == "25%")
+    assert(format_dislike_ratio(1, 3) == "75%")
+    assert(format_dislike_ratio(1, 999) == "99.9%")
+    assert(format_dislike_ratio(999, 1) == "0.1%")
+
+    // Malformed/overflowing counts and out-of-range ratings are typed errors.
+    let bad_rating_high = try {
+        let _ = parse_ryd_json("{\"id\":\"v\",\"likes\":1,\"dislikes\":1,\"rating\":5.01}")?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "rating",
+    }
+    assert(bad_rating_high)
+    let bad_rating_negative = try {
+        let _ = parse_ryd_json("{\"id\":\"v\",\"likes\":1,\"dislikes\":1,\"rating\":-0.1}")?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "rating",
+    }
+    assert(bad_rating_negative)
+    let bad_rating_type = try {
+        let _ = parse_ryd_json("{\"id\":\"v\",\"likes\":1,\"dislikes\":1,\"rating\":\"high\"}")?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "rating",
+    }
+    assert(bad_rating_type)
+    let bad_likes_overflow = try {
+        let _ = parse_ryd_json("{\"id\":\"v\",\"likes\":18446744073709551616,\"dislikes\":1,\"rating\":4.0}")?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "likes",
+    }
+    assert(bad_likes_overflow)
+    let bad_dislikes_negative = try {
+        let _ = parse_ryd_json("{\"id\":\"v\",\"likes\":1,\"dislikes\":-1,\"rating\":4.0}")?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "dislikes",
+    }
+    assert(bad_dislikes_negative)
+}
+
+test "opml and newpipe previews dedupe channels and reject malformed input" {
+    let opml = """
+    <opml version="2.0">
+      <body>
+        <outline text="Folder" title="Folder">
+          <outline text="Feed A" title="Feed A" xmlUrl="https://www.youtube.com/feeds/videos.xml?channel_id=UC_abc" />
+          <outline text="Channel A alias" xmlUrl="https://www.youtube.com/channel/UC_abc" />
+          <outline text="Feed A dup" xmlUrl="  https://www.youtube.com/feeds/videos.xml?channel_id=UC_abc  " />
+        </outline>
+        <outline text='Text Only' xmlUrl='https://example.com/one.xml' />
+        <outline
+            text="Multiline"
+            title="Multi Title"
+            xmlUrl="https://example.com/two.xml" />
+      </body>
+    </opml>
+    """
+    let preview = parse_import_preview(opml, .Opml) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(preview.entries.len() == 3)
+    assert(preview.duplicate_count == 2)
+    assert(preview.entries[0].title == "Feed A")
+    assert(preview.entries[1].title == "Text Only")
+    assert(preview.entries[2].title == "Multi Title")
+    assert(preview.entries[2].feed_url == "https://example.com/two.xml")
+
+    let newpipe = """
+    {
+      "app_version": "0.27.0",
+      "app_version_int": 997,
+      "subscriptions": [
+        {"service_id": 0, "url": "https://www.youtube.com/channel/UC_xyz", "name": "  Channel X  "},
+        {"service_id": 0, "url": "https://www.youtube.com/channel/UC_xyz/", "name": "Channel X duplicate"},
+        {"service_id": 0, "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC_xyz", "name": "Feed alias"},
+        {"service_id": 0, "url": "https://example.com/other", "name": ""}
+      ]
+    }
+    """
+    let np = parse_import_preview_auto(newpipe) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(np.entries.len() == 2)
+    assert(np.duplicate_count == 2)
+    assert(np.entries[0].title == "Channel X")
+    assert(np.entries[0].feed_url == "https://www.youtube.com/channel/UC_xyz")
+    assert(np.entries[1].title == "https://example.com/other")
+
+    // Malformed OPML returns typed field-specific errors instead of trapping.
+    assert(opml_error_field("   ") == "opml")
+    assert(opml_error_field("<notopml/>") == "opml")
+    assert(opml_error_field("<opml><body></body></opml>") == "")
+    assert(opml_error_field("<opml><body><outline xmlUrl=https://x /></body></opml>") == "xmlUrl")
+    assert(opml_error_field("<opml><body><outline xmlUrl=\"https://x /></body></opml>") == "outline")
+    assert(opml_error_field("<opml><body><outline xmlUrl=\"  \" /></body></opml>") == "xmlUrl")
+    assert(opml_error_field("<opml><body><outline text=\"No URL\" /></body></opml>") == "xmlUrl")
+    assert(opml_error_field("<opml><body></outline></body></opml>") == "outline")
+    assert(opml_error_field("<opml><body><outline xmlUrl=\"https://ok\"></body></opml>") == "outline")
+
+    // Malformed NewPipe JSON/entries also return typed errors.
+    assert(newpipe_error_field("   ") == "newpipe")
+    assert(newpipe_error_field("{not json") == "$")
+    assert(newpipe_error_field("{\"subscriptions\":[]} trailing") == "$")
+    assert(newpipe_error_field("{\"app_version\":\"0.27.0\"}") == "subscriptions")
+    assert(newpipe_error_field("{\"subscriptions\":{}}") == "subscriptions")
+    assert(newpipe_error_field("{\"subscriptions\":[{\"name\":\"x\"}]}") == "url")
+    assert(newpipe_error_field("{\"subscriptions\":[{\"url\":\"   \"}]}") == "url")
+    assert(newpipe_error_field("{\"subscriptions\":[{\"url\":123}]}") == "url")
+    assert(newpipe_error_field("{\"subscriptions\":[{\"url\":\"https://x\",\"name\":123}]}") == "name")
+    assert(newpipe_error_field("{\"subscriptions\":[]}") == "")
+}
+
+test "offline part resume and quota boundary checks" {
+    assert(part_file_name("") == ".part")
+    assert(part_file_name("/music/गीत.opus") == "/music/गीत.opus.part")
+
+    // Resume boundaries: unknown total remains resumable, exact total is complete.
+    assert_downloading(begin_or_resume(0, 0), 0, 0)
+    assert_downloading(begin_or_resume(0, 100), 0, 100)
+    assert_downloading(begin_or_resume(99, 100), 99, 100)
+    assert_downloading(begin_or_resume(50, 0), 50, 0)
+    let unknown_advanced = advance_download(begin_or_resume(50, 0), 10)
+    assert_downloading(unknown_advanced, 60, 0)
+    assert(resume_offset(unknown_advanced) == 60)
+
+    let exact = begin_or_resume(100, 100)
+    assert(exact is .Completed)
+    assert(resume_offset(exact) == 0)
+    let one_more = advance_download(begin_or_resume(99, 100), 1)
+    assert(one_more is .Completed)
+    assert(advance_download(one_more, 10) is .Completed)
+
+    // An oversized .part fails closed instead of pretending to be complete.
+    match begin_or_resume(101, 100) {
+        .Failed { reason } => assert(!reason.is_empty()),
+        .Queued => assert(false),
+        .Downloading { .. } => assert(false),
+        .Completed => assert(false),
+    }
+
+    // Saturating byte counters and queued/failed transitions.
+    let near_max: DownloadState = .Downloading { bytes_done: std.u64.MAX - 5, total_bytes: 0 }
+    assert_downloading(advance_download(near_max, 10), std.u64.MAX, 0)
+    let near_max_known: DownloadState = .Downloading { bytes_done: std.u64.MAX - 5, total_bytes: std.u64.MAX }
+    assert(advance_download(near_max_known, 10) is .Completed)
+    assert_downloading(advance_download(.Queued, 10), 10, 0)
+    let failed = fail_download("timeout")
+    assert(failed is .Failed { .. })
+    assert(advance_download(failed, 10) is .Failed { .. })
+
+    // Quota boundaries: equal fits, one byte over evicts the oldest.
+    let quota_items: Vec<OfflineEntry> = [
+        OfflineEntry { track_id: "zero-oldest", size_bytes: 0, last_played_ms: 50 },
+        OfflineEntry { track_id: "a", size_bytes: 100, last_played_ms: 100 },
+        OfflineEntry { track_id: "b", size_bytes: 100, last_played_ms: 200 },
+        OfflineEntry { track_id: "c", size_bytes: 100, last_played_ms: 300 },
+    ]
+    assert(select_evictions(quota_items.view_of(), 300).len() == 0)
+    let over_one = select_evictions(quota_items.view_of(), 299)
+    assert(over_one.len() == 1)
+    assert(over_one[0] == "a")
+
+    let exact_after_evict = select_evictions(quota_items.view_of(), 200)
+    assert(exact_after_evict.len() == 1)
+    assert(exact_after_evict[0] == "a")
+
+    let over_two = select_evictions(quota_items.view_of(), 199)
+    assert(over_two.len() == 2)
+    assert(over_two[0] == "a")
+    assert(over_two[1] == "b")
+
+    let zero_quota = select_evictions(quota_items.view_of(), 0)
+    assert(zero_quota.len() == 3)
+    assert(zero_quota[0] == "a")
+    assert(zero_quota[1] == "b")
+    assert(zero_quota[2] == "c")
+
+    let empty_items: Vec<OfflineEntry> = []
+    assert(select_evictions(empty_items.view_of(), 0).len() == 0)
+    let zero_sized: Vec<OfflineEntry> = [
+        OfflineEntry { track_id: "z", size_bytes: 0, last_played_ms: 1 },
+    ]
+    assert(select_evictions(zero_sized.view_of(), 0).len() == 0)
+
+    // Sums beyond u64.MAX still compare correctly at the u64.MAX quota boundary.
+    let overflow_items: Vec<OfflineEntry> = [
+        OfflineEntry { track_id: "old-max", size_bytes: std.u64.MAX, last_played_ms: 10 },
+        OfflineEntry { track_id: "new-max", size_bytes: std.u64.MAX, last_played_ms: 20 },
+    ]
+    let over_max = select_evictions(overflow_items.view_of(), std.u64.MAX)
+    assert(over_max.len() == 1)
+    assert(over_max[0] == "old-max")
+    let below_max = select_evictions(overflow_items.view_of(), std.u64.MAX - 1)
+    assert(below_max.len() == 2)
+    assert(below_max[0] == "old-max")
+    assert(below_max[1] == "new-max")
+}
+
+priv fn make_resume_validator(
+    track_id: str,
+    itag: u32,
+    expected_bytes: u64,
+    etag_or_modified: Option<str>,
+) -> ResumeValidator {
+    ResumeValidator {
+        track_id: track_id.clone(),
+        itag: itag,
+        expected_bytes: expected_bytes,
+        etag_or_modified: etag_or_modified.clone(),
+    }
+}
+
+test "offline storage pools protect retained downloads from LRU eviction" {
+    // Retained overflow is a typed failure, never silent eviction.
+    match check_storage_quota(.ExplicitlyRetained, 700, 1000, 301) {
+        .QuotaExceeded { needed_bytes, available_bytes } => {
+            assert(needed_bytes == 301)
+            assert(available_bytes == 300)
+        }
+        .Fits => assert(false),
+    }
+    assert(check_storage_quota(.ExplicitlyRetained, 700, 1000, 300) is .Fits)
+    assert(check_storage_quota(.ExplicitlyRetained, 1000, 1000, 0) is .Fits)
+    match check_storage_quota(.ExplicitlyRetained, 1200, 1000, 1) {
+        .QuotaExceeded { needed_bytes, available_bytes } => {
+            assert(needed_bytes == 1)
+            assert(available_bytes == 0)
+        }
+        .Fits => assert(false),
+    }
+    match check_storage_quota(.ExplicitlyRetained, std.u64.MAX, std.u64.MAX, 1) {
+        .QuotaExceeded { needed_bytes, available_bytes } => {
+            assert(needed_bytes == 1)
+            assert(available_bytes == 0)
+        }
+        .Fits => assert(false),
+    }
+
+    // Ephemeral cache usage may be evicted by LRU, so only an item larger
+    // than the entire cache quota fails.
+    assert(check_storage_quota(.EphemeralCache, 900, 1000, 400) is .Fits)
+    assert(check_storage_quota(.EphemeralCache, 0, 1000, 1000) is .Fits)
+    match check_storage_quota(.EphemeralCache, 0, 1000, 1001) {
+        .QuotaExceeded { needed_bytes, available_bytes } => {
+            assert(needed_bytes == 1001)
+            assert(available_bytes == 1000)
+        }
+        .Fits => assert(false),
+    }
+
+    let pooled: Vec<PooledOfflineEntry> = [
+        PooledOfflineEntry {
+            track_id: "retained-oldest",
+            size_bytes: 400,
+            last_played_ms: 1,
+            pool: .ExplicitlyRetained,
+        },
+        PooledOfflineEntry {
+            track_id: "ephemeral-old",
+            size_bytes: 200,
+            last_played_ms: 10,
+            pool: .EphemeralCache,
+        },
+        PooledOfflineEntry {
+            track_id: "ephemeral-new",
+            size_bytes: 200,
+            last_played_ms: 20,
+            pool: .EphemeralCache,
+        },
+        PooledOfflineEntry {
+            track_id: "retained-new",
+            size_bytes: 100,
+            last_played_ms: 30,
+            pool: .ExplicitlyRetained,
+        },
+    ]
+
+    // Total 900, retained 500: at quota 600 only 100 bytes of ephemeral
+    // budget remain, so both ephemerals are evicted oldest-first.
+    let evicted = select_pool_evictions(pooled.view_of(), 600)
+    assert(evicted.len() == 2)
+    assert(evicted[0] == "ephemeral-old")
+    assert(evicted[1] == "ephemeral-new")
+
+    // Quota 700 leaves 200 bytes of ephemeral budget: evict only the oldest.
+    let one = select_pool_evictions(pooled.view_of(), 700)
+    assert(one.len() == 1)
+    assert(one[0] == "ephemeral-old")
+
+    // Quota below retained usage leaves zero ephemeral budget: all ephemerals
+    // are evicted while every retained entry stays untouched.
+    let all_ephemeral = select_pool_evictions(pooled.view_of(), 500)
+    assert(all_ephemeral.len() == 2)
+    assert(all_ephemeral[0] == "ephemeral-old")
+    assert(all_ephemeral[1] == "ephemeral-new")
+
+    assert(select_pool_evictions(pooled.view_of(), 1000).len() == 0)
+
+    // Retained-only over-quota yields zero evictions; the quota check reports
+    // the overflow for a UI prompt instead of silently dropping a download.
+    let retained_only: Vec<PooledOfflineEntry> = [
+        PooledOfflineEntry {
+            track_id: "pinned-a",
+            size_bytes: 300,
+            last_played_ms: 1,
+            pool: .ExplicitlyRetained,
+        },
+        PooledOfflineEntry {
+            track_id: "pinned-b",
+            size_bytes: 300,
+            last_played_ms: 2,
+            pool: .ExplicitlyRetained,
+        },
+    ]
+    assert(select_pool_evictions(retained_only.view_of(), 100).len() == 0)
+    assert(check_storage_quota(.ExplicitlyRetained, 600, 500, 0) is .QuotaExceeded { .. })
+}
+
+test "offline part sweep preserves referenced paused downloads beyond 24h" {
+    assert(PART_SWEEP_AGE_MS == 86_400_000)
+
+    // Paused/interrupted .part files referenced in the DB survive indefinitely.
+    assert(!should_sweep_part_file(PartFileState { referenced_in_db: true, age_ms: 0 }))
+    assert(!should_sweep_part_file(PartFileState { referenced_in_db: true, age_ms: 86_400_000 }))
+    assert(!should_sweep_part_file(PartFileState { referenced_in_db: true, age_ms: 86_400_001 }))
+    assert(!should_sweep_part_file(PartFileState { referenced_in_db: true, age_ms: std.u64.MAX }))
+
+    // Unreferenced orphans survive until strictly older than 24h.
+    assert(!should_sweep_part_file(PartFileState { referenced_in_db: false, age_ms: 0 }))
+    assert(!should_sweep_part_file(PartFileState { referenced_in_db: false, age_ms: 86_399_999 }))
+    assert(!should_sweep_part_file(PartFileState { referenced_in_db: false, age_ms: 86_400_000 }))
+    assert(should_sweep_part_file(PartFileState { referenced_in_db: false, age_ms: 86_400_001 }))
+    assert(should_sweep_part_file(PartFileState { referenced_in_db: false, age_ms: std.u64.MAX }))
+}
+
+test "offline N32 resume requires exact validator and range match" {
+    let full_remainder = ResumeRange { start_inclusive: 400, end_inclusive: 999, total_bytes: 1000 }
+
+    // Exact identity, validator and range boundary -> append.
+    assert(decide_resume(
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        400,
+        full_remainder,
+    ) is .Append)
+
+    // A valid partial remainder range (end before expected-1) also appends.
+    let partial_remainder = ResumeRange { start_inclusive: 400, end_inclusive: 799, total_bytes: 1000 }
+    assert(decide_resume(
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        400,
+        partial_remainder,
+    ) is .Append)
+
+    // Any identity field mismatch restarts from byte 0.
+    assert(decide_resume(
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        make_resume_validator("video-b", 251, 1000, .Some("etag-v1")),
+        400,
+        full_remainder,
+    ) is .RestartFromZero)
+    assert(decide_resume(
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        make_resume_validator("video-a", 140, 1000, .Some("etag-v1")),
+        400,
+        full_remainder,
+    ) is .RestartFromZero)
+    assert(decide_resume(
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        make_resume_validator("video-a", 251, 999, .Some("etag-v1")),
+        400,
+        full_remainder,
+    ) is .RestartFromZero)
+
+    // Validator mismatch or missing validator restarts from byte 0.
+    assert(decide_resume(
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v2")),
+        400,
+        full_remainder,
+    ) is .RestartFromZero)
+    assert(decide_resume(
+        make_resume_validator("video-a", 251, 1000, .None),
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        400,
+        full_remainder,
+    ) is .RestartFromZero)
+    assert(decide_resume(
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        make_resume_validator("video-a", 251, 1000, .None),
+        400,
+        full_remainder,
+    ) is .RestartFromZero)
+    assert(decide_resume(
+        make_resume_validator("video-a", 251, 1000, .None),
+        make_resume_validator("video-a", 251, 1000, .None),
+        400,
+        full_remainder,
+    ) is .RestartFromZero)
+
+    // Returned range boundary must start exactly at the local part offset,
+    // include the expected total, and remain within expected bounds.
+    let wrong_start = ResumeRange { start_inclusive: 399, end_inclusive: 999, total_bytes: 1000 }
+    assert(decide_resume(
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        400,
+        wrong_start,
+    ) is .RestartFromZero)
+
+    let inverted_range = ResumeRange { start_inclusive: 400, end_inclusive: 399, total_bytes: 1000 }
+    assert(decide_resume(
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        400,
+        inverted_range,
+    ) is .RestartFromZero)
+
+    let end_overrun = ResumeRange { start_inclusive: 400, end_inclusive: 1000, total_bytes: 1000 }
+    assert(decide_resume(
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        400,
+        end_overrun,
+    ) is .RestartFromZero)
+
+    let total_mismatch = ResumeRange { start_inclusive: 400, end_inclusive: 999, total_bytes: 1001 }
+    assert(decide_resume(
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        400,
+        total_mismatch,
+    ) is .RestartFromZero)
+
+    // Zero-byte or already-complete parts restart from byte 0.
+    let zero_range = ResumeRange { start_inclusive: 0, end_inclusive: 999, total_bytes: 1000 }
+    assert(decide_resume(
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        0,
+        zero_range,
+    ) is .RestartFromZero)
+    let complete_range = ResumeRange { start_inclusive: 1000, end_inclusive: 999, total_bytes: 1000 }
+    assert(decide_resume(
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        make_resume_validator("video-a", 251, 1000, .Some("etag-v1")),
+        1000,
+        complete_range,
+    ) is .RestartFromZero)
+}

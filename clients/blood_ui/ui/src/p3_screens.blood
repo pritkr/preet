@@ -1,0 +1,1089 @@
+namespace preet_blood_ui;
+
+// Pure P3 screen view-models (caps: [], zero raw color literals, zero blur in rows/tiles).
+// Mirrors Astra's P3 spec and docs/p2_p3_p4_consensus_plan.md.
+
+pub const MIN_HIT_TARGET_DP: u32 = 48
+pub const QUEUE_DRAWER_MIN_WIDTH_DP: u32 = 380
+pub const QUEUE_DRAWER_MAX_WIDTH_DP: u32 = 420
+pub const DOWNLOAD_REFRESH_MAX_HZ: u32 = 4
+pub const OFFLINE_PART_SWEEP_HOURS: u64 = 24
+pub const UPDATE_AUTO_CHECK_REQUESTS_PER_DAY: u32 = 4
+pub const KAWARP_SHARED_RENDERER_COUNT: u32 = 1
+
+pub fn has_valid_hit_target(dp: u32) -> bool {
+    dp >= MIN_HIT_TARGET_DP
+}
+
+// --- 1. Library & Local Folders ---
+
+@derive(Copy, Eq, Show)
+pub enum LibraryTab {
+    Albums,
+    Artists,
+    Tracks,
+    Folders,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FolderState {
+    Active,
+    Scanning,
+    PermissionRevoked,
+    Missing,
+}
+
+pub struct LocalFolderEntry {
+    pub folder_id: str,
+    pub label: str,
+    pub uri_or_path: str,
+    pub state: FolderState,
+    pub indexed_track_count: u32,
+    pub indexed_playlist_count: u32,
+    pub row_surface: VirtualListSurface,
+    pub hit_target_dp: u32,
+    pub action_label: str,
+    pub preserves_db_rows: bool,
+}
+
+pub struct RemoveFolderConfirm {
+    pub folder_id: str,
+    pub label: str,
+    pub preserved_track_count: u32,
+    pub preserved_playlist_count: u32,
+    pub confirm_label: str,
+    pub cancel_label: str,
+    pub hit_target_dp: u32,
+}
+
+pub struct LibraryScreenModel {
+    pub active_tab: LibraryTab,
+    pub tab_hit_target_dp: u32,
+    pub folders: Vec<LocalFolderEntry>,
+    pub pending_remove: Option<RemoveFolderConfirm>,
+    pub row_surface: VirtualListSurface,
+    pub uses_secondary_kawarp: bool,
+    pub line_height_ratio: f32,
+    pub rtl_safe: bool,
+}
+
+priv fn folder_action_label(state: FolderState) -> str {
+    match state {
+        .Active => "Manage",
+        .Scanning => "Scanning",
+        .PermissionRevoked => "Reconnect",
+        .Missing => "Relocate",
+    }
+}
+
+pub fn build_local_folder_entry(
+    folder_id: str,
+    label: str,
+    uri_or_path: str,
+    state: FolderState,
+    indexed_track_count: u32,
+    indexed_playlist_count: u32,
+) -> LocalFolderEntry {
+    LocalFolderEntry {
+        folder_id: folder_id.clone(),
+        label: label.clone(),
+        uri_or_path: uri_or_path.clone(),
+        state,
+        indexed_track_count,
+        indexed_playlist_count,
+        row_surface: virtual_list_surface(),
+        hit_target_dp: MIN_HIT_TARGET_DP,
+        action_label: folder_action_label(state),
+        preserves_db_rows: true,
+    }
+}
+
+/// Transitions a folder's state while strictly preserving DB track/playlist counts.
+/// Invariant N31: `PermissionRevoked` never deletes DB metadata or playlists.
+pub fn apply_folder_state(entry: LocalFolderEntry, next_state: FolderState) -> LocalFolderEntry {
+    LocalFolderEntry {
+        folder_id: entry.folder_id.clone(),
+        label: entry.label.clone(),
+        uri_or_path: entry.uri_or_path.clone(),
+        state: next_state,
+        indexed_track_count: entry.indexed_track_count,
+        indexed_playlist_count: entry.indexed_playlist_count,
+        row_surface: virtual_list_surface(),
+        hit_target_dp: std.num.max(entry.hit_target_dp, MIN_HIT_TARGET_DP),
+        action_label: folder_action_label(next_state),
+        preserves_db_rows: true,
+    }
+}
+
+pub fn build_library_screen_model(
+    active_tab: LibraryTab,
+    move folders: Vec<LocalFolderEntry>,
+) -> LibraryScreenModel {
+    LibraryScreenModel {
+        active_tab,
+        tab_hit_target_dp: MIN_HIT_TARGET_DP,
+        folders,
+        pending_remove: .None,
+        row_surface: virtual_list_surface(),
+        uses_secondary_kawarp: false,
+        line_height_ratio: DEVANAGARI_MIN_LINE_HEIGHT,
+        rtl_safe: true,
+    }
+}
+
+priv fn clone_folder_entry(f: LocalFolderEntry) -> LocalFolderEntry {
+    LocalFolderEntry {
+        folder_id: f.folder_id.clone(),
+        label: f.label.clone(),
+        uri_or_path: f.uri_or_path.clone(),
+        state: f.state,
+        indexed_track_count: f.indexed_track_count,
+        indexed_playlist_count: f.indexed_playlist_count,
+        row_surface: f.row_surface,
+        hit_target_dp: f.hit_target_dp,
+        action_label: f.action_label.clone(),
+        preserves_db_rows: f.preserves_db_rows,
+    }
+}
+
+priv fn clone_folders(folders: Vec<LocalFolderEntry>) -> Vec<LocalFolderEntry> {
+    let out: Vec<LocalFolderEntry> = Vec.with_capacity(folders.len())
+    for f in folders {
+        out.push(clone_folder_entry(f))
+    }
+    out
+}
+
+priv fn clone_remove_confirm(pending: Option<RemoveFolderConfirm>) -> Option<RemoveFolderConfirm> {
+    match pending {
+        .None => .None,
+        .Some(c) => .Some(RemoveFolderConfirm {
+            folder_id: c.folder_id.clone(),
+            label: c.label.clone(),
+            preserved_track_count: c.preserved_track_count,
+            preserved_playlist_count: c.preserved_playlist_count,
+            confirm_label: c.confirm_label.clone(),
+            cancel_label: c.cancel_label.clone(),
+            hit_target_dp: c.hit_target_dp,
+        }),
+    }
+}
+
+pub fn switch_library_tab(model: LibraryScreenModel, tab: LibraryTab) -> LibraryScreenModel {
+    LibraryScreenModel {
+        active_tab: tab,
+        tab_hit_target_dp: model.tab_hit_target_dp,
+        folders: clone_folders(model.folders),
+        pending_remove: clone_remove_confirm(model.pending_remove),
+        row_surface: model.row_surface,
+        uses_secondary_kawarp: false,
+        line_height_ratio: model.line_height_ratio,
+        rtl_safe: model.rtl_safe,
+    }
+}
+
+pub fn request_remove_folder(model: LibraryScreenModel, folder_id: str) -> LibraryScreenModel {
+    let confirm: Option<RemoveFolderConfirm> = .None
+    for f in model.folders {
+        if f.folder_id == folder_id {
+            confirm = .Some(RemoveFolderConfirm {
+                folder_id: f.folder_id.clone(),
+                label: f.label.clone(),
+                preserved_track_count: f.indexed_track_count,
+                preserved_playlist_count: f.indexed_playlist_count,
+                confirm_label: "Remove folder",
+                cancel_label: "Keep folder",
+                hit_target_dp: MIN_HIT_TARGET_DP,
+            })
+        }
+    }
+    LibraryScreenModel {
+        active_tab: model.active_tab,
+        tab_hit_target_dp: model.tab_hit_target_dp,
+        folders: clone_folders(model.folders),
+        pending_remove: confirm,
+        row_surface: model.row_surface,
+        uses_secondary_kawarp: false,
+        line_height_ratio: model.line_height_ratio,
+        rtl_safe: model.rtl_safe,
+    }
+}
+
+pub fn cancel_remove_folder(model: LibraryScreenModel) -> LibraryScreenModel {
+    LibraryScreenModel {
+        active_tab: model.active_tab,
+        tab_hit_target_dp: model.tab_hit_target_dp,
+        folders: clone_folders(model.folders),
+        pending_remove: .None,
+        row_surface: model.row_surface,
+        uses_secondary_kawarp: false,
+        line_height_ratio: model.line_height_ratio,
+        rtl_safe: model.rtl_safe,
+    }
+}
+
+pub fn confirm_remove_folder(model: LibraryScreenModel, folder_id: str) -> LibraryScreenModel {
+    let remaining: Vec<LocalFolderEntry> = Vec.with_capacity(model.folders.len())
+    for f in model.folders {
+        if f.folder_id != folder_id {
+            remaining.push(clone_folder_entry(f))
+        }
+    }
+    LibraryScreenModel {
+        active_tab: model.active_tab,
+        tab_hit_target_dp: model.tab_hit_target_dp,
+        folders: remaining,
+        pending_remove: .None,
+        row_surface: model.row_surface,
+        uses_secondary_kawarp: false,
+        line_height_ratio: model.line_height_ratio,
+        rtl_safe: model.rtl_safe,
+    }
+}
+
+pub fn is_library_screen_safe(model: LibraryScreenModel) -> bool {
+    if !has_valid_hit_target(model.tab_hit_target_dp)
+        || !is_virtual_list_surface_safe(model.row_surface)
+        || model.uses_secondary_kawarp
+        || model.line_height_ratio < DEVANAGARI_MIN_LINE_HEIGHT
+        || !model.rtl_safe
+    {
+        return false
+    }
+    for f in model.folders {
+        if !has_valid_hit_target(f.hit_target_dp)
+            || !is_virtual_list_surface_safe(f.row_surface)
+            || !f.preserves_db_rows
+        {
+            return false
+        }
+    }
+    match model.pending_remove {
+        .Some(c) => has_valid_hit_target(c.hit_target_dp),
+        .None => true,
+    }
+}
+
+// --- 2. Offline Downloads ---
+
+@derive(Copy, Eq, Show)
+pub enum RetentionPool {
+    ExplicitlyRetained,
+    EphemeralCache,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DownloadSection {
+    Active,
+    Available,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DownloadState {
+    Queued,
+    Downloading,
+    Paused,
+    Completed,
+    Failed,
+}
+
+@derive(Copy, Eq, Show)
+pub enum StorageQuotaResult {
+    Ok { remaining_bytes: u64 },
+    QuotaExceeded { needed_bytes: u64, available_bytes: u64 },
+}
+
+pub struct DownloadItemModel {
+    pub item_id: str,
+    pub track_id: str,
+    pub title: str,
+    pub pool: RetentionPool,
+    pub section: DownloadSection,
+    pub state: DownloadState,
+    pub bytes_downloaded: u64,
+    pub total_bytes: u64,
+    pub has_part_file: bool,
+    pub referenced_in_db: bool,
+    pub age_hours: u64,
+    pub row_surface: VirtualListSurface,
+    pub hit_target_dp: u32,
+}
+
+pub struct DownloadsScreenModel {
+    pub active_items: Vec<DownloadItemModel>,
+    pub available_items: Vec<DownloadItemModel>,
+    pub retained_used_bytes: u64,
+    pub retained_cap_bytes: u64,
+    pub ephemeral_used_bytes: u64,
+    pub ephemeral_cap_bytes: u64,
+    pub refresh_hz: u32,
+    pub last_quota_status: StorageQuotaResult,
+    pub uses_secondary_kawarp: bool,
+    pub line_height_ratio: f32,
+    pub rtl_safe: bool,
+}
+
+pub fn clamp_download_refresh_hz(requested_hz: u32) -> u32 {
+    std.num.min(requested_hz, DOWNLOAD_REFRESH_MAX_HZ)
+}
+
+pub fn can_auto_evict(item: DownloadItemModel) -> bool {
+    match item.pool {
+        .ExplicitlyRetained => false,
+        .EphemeralCache => true,
+    }
+}
+
+/// Paused/interrupted `.part` files referenced in bsqlite survive the 24h sweep indefinitely.
+pub fn part_file_survives_sweep(item: DownloadItemModel) -> bool {
+    if !item.has_part_file {
+        return true
+    }
+    item.referenced_in_db || item.age_hours < OFFLINE_PART_SWEEP_HOURS
+}
+
+pub fn check_storage_quota(used_bytes: u64, cap_bytes: u64, needed_bytes: u64) -> StorageQuotaResult {
+    let available: u64 = if used_bytes >= cap_bytes {
+        0
+    } else {
+        cap_bytes - used_bytes
+    }
+    if needed_bytes > available {
+        .QuotaExceeded {
+            needed_bytes,
+            available_bytes: available,
+        }
+    } else {
+        .Ok {
+            remaining_bytes: available - needed_bytes,
+        }
+    }
+}
+
+/// Returns item IDs eligible for LRU eviction. Never selects `ExplicitlyRetained`.
+pub fn plan_ephemeral_eviction(items: Vec<DownloadItemModel>, bytes_to_free: u64) -> Vec<str> {
+    let evicted: Vec<str> = Vec.with_capacity(items.len())
+    let freed: u64 = 0
+    for item in items {
+        if freed >= bytes_to_free {
+            return evicted
+        }
+        if can_auto_evict(item) && item.state == .Completed {
+            evicted.push(item.item_id.clone())
+            freed = freed + item.total_bytes
+        }
+    }
+    evicted
+}
+
+pub fn build_download_item(
+    item_id: str,
+    track_id: str,
+    title: str,
+    pool: RetentionPool,
+    state: DownloadState,
+    bytes_downloaded: u64,
+    total_bytes: u64,
+    age_hours: u64,
+) -> DownloadItemModel {
+    let section: DownloadSection = match state {
+        .Completed => .Available,
+        .Queued | .Downloading | .Paused | .Failed => .Active,
+    }
+    let has_part = state != .Completed
+    DownloadItemModel {
+        item_id: item_id.clone(),
+        track_id: track_id.clone(),
+        title: title.clone(),
+        pool,
+        section,
+        state,
+        bytes_downloaded,
+        total_bytes,
+        has_part_file: has_part,
+        referenced_in_db: true,
+        age_hours,
+        row_surface: virtual_list_surface(),
+        hit_target_dp: MIN_HIT_TARGET_DP,
+    }
+}
+
+priv fn clone_download_item(item: DownloadItemModel) -> DownloadItemModel {
+    DownloadItemModel {
+        item_id: item.item_id.clone(),
+        track_id: item.track_id.clone(),
+        title: item.title.clone(),
+        pool: item.pool,
+        section: item.section,
+        state: item.state,
+        bytes_downloaded: item.bytes_downloaded,
+        total_bytes: item.total_bytes,
+        has_part_file: item.has_part_file,
+        referenced_in_db: item.referenced_in_db,
+        age_hours: item.age_hours,
+        row_surface: item.row_surface,
+        hit_target_dp: item.hit_target_dp,
+    }
+}
+
+pub fn build_downloads_screen_model(
+    move items: Vec<DownloadItemModel>,
+    retained_cap_bytes: u64,
+    ephemeral_cap_bytes: u64,
+    requested_refresh_hz: u32,
+) -> DownloadsScreenModel {
+    let active_items: Vec<DownloadItemModel> = Vec.with_capacity(items.len())
+    let available_items: Vec<DownloadItemModel> = Vec.with_capacity(items.len())
+    let retained_used: u64 = 0
+    let ephemeral_used: u64 = 0
+    for item in items {
+        let size = if item.state == .Completed {
+            item.total_bytes
+        } else {
+            item.bytes_downloaded
+        }
+        match item.pool {
+            .ExplicitlyRetained => {
+                retained_used = retained_used + size
+            }
+            .EphemeralCache => {
+                ephemeral_used = ephemeral_used + size
+            }
+        }
+        match item.section {
+            .Active => active_items.push(clone_download_item(item)),
+            .Available => available_items.push(clone_download_item(item)),
+        }
+    }
+    DownloadsScreenModel {
+        active_items,
+        available_items,
+        retained_used_bytes: retained_used,
+        retained_cap_bytes,
+        ephemeral_used_bytes: ephemeral_used,
+        ephemeral_cap_bytes,
+        refresh_hz: clamp_download_refresh_hz(requested_refresh_hz),
+        last_quota_status: check_storage_quota(retained_used, retained_cap_bytes, 0),
+        uses_secondary_kawarp: false,
+        line_height_ratio: DEVANAGARI_MIN_LINE_HEIGHT,
+        rtl_safe: true,
+    }
+}
+
+pub fn is_downloads_screen_safe(model: DownloadsScreenModel) -> bool {
+    if model.refresh_hz > DOWNLOAD_REFRESH_MAX_HZ
+        || model.uses_secondary_kawarp
+        || model.line_height_ratio < DEVANAGARI_MIN_LINE_HEIGHT
+        || !model.rtl_safe
+    {
+        return false
+    }
+    for item in model.active_items {
+        if !has_valid_hit_target(item.hit_target_dp)
+            || !is_virtual_list_surface_safe(item.row_surface)
+        {
+            return false
+        }
+    }
+    for item in model.available_items {
+        if !has_valid_hit_target(item.hit_target_dp)
+            || !is_virtual_list_surface_safe(item.row_surface)
+        {
+            return false
+        }
+    }
+    true
+}
+
+// --- 3. Settings & Brand Accounts (7 canonical sections, Rex-style Updates) ---
+
+@derive(Copy, Eq, Show)
+pub enum SettingsSection {
+    Appearance,
+    Playback,
+    Library,
+    Account,
+    Privacy,
+    Accessibility,
+    Updates,
+}
+
+pub fn canonical_settings_sections() -> [SettingsSection; 7] {
+    [
+        .Appearance,
+        .Playback,
+        .Library,
+        .Account,
+        .Privacy,
+        .Accessibility,
+        .Updates,
+    ]
+}
+
+@derive(Copy, Eq, Show)
+pub enum NetworkPrivacyScope {
+    AuthenticatedSession,
+    AnonymousOnly,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpdateChannel {
+    Stable,
+    Nightly,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpdatePolicy {
+    Auto,
+    ManualOnly,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    Downloading,
+    ReadyToRestart,
+    RolledBack,
+}
+
+pub struct BrandAccountOption {
+    pub account_id: str,
+    pub display_name: str,
+    pub is_brand_account: bool,
+    pub is_selected: bool,
+    pub hit_target_dp: u32,
+}
+
+pub struct PrivacyFeatureToggle {
+    pub feature_id: str,
+    pub label: str,
+    pub enabled: bool,
+    pub scope: NetworkPrivacyScope,
+    pub locked_badge: str,
+    pub hit_target_dp: u32,
+}
+
+pub struct UpdateSettingsModel {
+    pub channel: UpdateChannel,
+    pub policy: UpdatePolicy,
+    pub phase: UpdatePhase,
+    pub scheduled_requests_per_day: u32,
+    pub staged_version: str,
+    pub recovered_version: str,
+    pub action_label: str,
+    pub rollback_notice: str,
+    pub forces_mid_song_restart: bool,
+    pub show_blocking_modal: bool,
+    pub hit_target_dp: u32,
+}
+
+pub struct SettingsScreenModel {
+    pub active_section: SettingsSection,
+    pub sections: [SettingsSection; 7],
+    pub accounts: Vec<BrandAccountOption>,
+    pub cookie_draft: str,
+    pub privacy_toggles: Vec<PrivacyFeatureToggle>,
+    pub updates: UpdateSettingsModel,
+    pub row_surface: VirtualListSurface,
+    pub uses_secondary_kawarp: bool,
+    pub line_height_ratio: f32,
+    pub rtl_safe: bool,
+}
+
+pub fn clear_cookie_draft(_draft: str) -> str {
+    ""
+}
+
+pub fn build_privacy_toggle(feature_id: str, label: str, enabled: bool) -> PrivacyFeatureToggle {
+    PrivacyFeatureToggle {
+        feature_id: feature_id.clone(),
+        label: label.clone(),
+        enabled,
+        scope: .AnonymousOnly,
+        locked_badge: "AnonymousOnly",
+        hit_target_dp: MIN_HIT_TARGET_DP,
+    }
+}
+
+pub fn build_default_update_settings() -> UpdateSettingsModel {
+    UpdateSettingsModel {
+        channel: .Stable,
+        policy: .Auto,
+        phase: .Idle,
+        scheduled_requests_per_day: UPDATE_AUTO_CHECK_REQUESTS_PER_DAY,
+        staged_version: "",
+        recovered_version: "",
+        action_label: "Check for updates",
+        rollback_notice: "",
+        forces_mid_song_restart: false,
+        show_blocking_modal: false,
+        hit_target_dp: MIN_HIT_TARGET_DP,
+    }
+}
+
+/// Switching to `ManualOnly` preserves `channel` and schedules 0 background requests.
+pub fn select_update_policy(model: UpdateSettingsModel, policy: UpdatePolicy) -> UpdateSettingsModel {
+    let scheduled: u32 = match policy {
+        .Auto => UPDATE_AUTO_CHECK_REQUESTS_PER_DAY,
+        .ManualOnly => 0,
+    }
+    UpdateSettingsModel {
+        channel: model.channel,
+        policy,
+        phase: model.phase,
+        scheduled_requests_per_day: scheduled,
+        staged_version: model.staged_version.clone(),
+        recovered_version: model.recovered_version.clone(),
+        action_label: model.action_label.clone(),
+        rollback_notice: model.rollback_notice.clone(),
+        forces_mid_song_restart: false,
+        show_blocking_modal: false,
+        hit_target_dp: std.num.max(model.hit_target_dp, MIN_HIT_TARGET_DP),
+    }
+}
+
+pub fn select_update_channel(model: UpdateSettingsModel, channel: UpdateChannel) -> UpdateSettingsModel {
+    UpdateSettingsModel {
+        channel,
+        policy: model.policy,
+        phase: model.phase,
+        scheduled_requests_per_day: model.scheduled_requests_per_day,
+        staged_version: model.staged_version.clone(),
+        recovered_version: model.recovered_version.clone(),
+        action_label: model.action_label.clone(),
+        rollback_notice: model.rollback_notice.clone(),
+        forces_mid_song_restart: false,
+        show_blocking_modal: false,
+        hit_target_dp: std.num.max(model.hit_target_dp, MIN_HIT_TARGET_DP),
+    }
+}
+
+pub fn apply_update_phase(
+    model: UpdateSettingsModel,
+    phase: UpdatePhase,
+    version: str,
+) -> UpdateSettingsModel {
+    let staged: str = model.staged_version.clone()
+    let recovered: str = model.recovered_version.clone()
+    let action: str = "Check for updates"
+    let notice: str = ""
+    match phase {
+        .Idle => {
+            action = "Check for updates"
+        }
+        .Checking => {
+            action = "Checking"
+        }
+        .Downloading => {
+            staged = version.clone()
+            action = "Downloading"
+        }
+        .ReadyToRestart => {
+            staged = version.clone()
+            action = "Restart to update"
+        }
+        .RolledBack => {
+            recovered = version.clone()
+            action = "Check for updates"
+            let msg = "Preet returned to version "
+            msg.push(version)
+            msg.push(" because the update couldn't start. Your library and queue are intact.")
+            notice = msg
+        }
+    }
+    UpdateSettingsModel {
+        channel: model.channel,
+        policy: model.policy,
+        phase,
+        scheduled_requests_per_day: model.scheduled_requests_per_day,
+        staged_version: staged,
+        recovered_version: recovered,
+        action_label: action,
+        rollback_notice: notice,
+        forces_mid_song_restart: false,
+        show_blocking_modal: false,
+        hit_target_dp: std.num.max(model.hit_target_dp, MIN_HIT_TARGET_DP),
+    }
+}
+
+priv fn clone_update_settings(u: UpdateSettingsModel) -> UpdateSettingsModel {
+    UpdateSettingsModel {
+        channel: u.channel,
+        policy: u.policy,
+        phase: u.phase,
+        scheduled_requests_per_day: u.scheduled_requests_per_day,
+        staged_version: u.staged_version.clone(),
+        recovered_version: u.recovered_version.clone(),
+        action_label: u.action_label.clone(),
+        rollback_notice: u.rollback_notice.clone(),
+        forces_mid_song_restart: u.forces_mid_song_restart,
+        show_blocking_modal: u.show_blocking_modal,
+        hit_target_dp: u.hit_target_dp,
+    }
+}
+
+pub fn build_settings_screen_model(
+    active_section: SettingsSection,
+    move accounts: Vec<BrandAccountOption>,
+    cookie_draft: str,
+    move privacy_toggles: Vec<PrivacyFeatureToggle>,
+    updates: UpdateSettingsModel,
+) -> SettingsScreenModel {
+    SettingsScreenModel {
+        active_section,
+        sections: canonical_settings_sections(),
+        accounts,
+        cookie_draft: cookie_draft.clone(),
+        privacy_toggles,
+        updates: clone_update_settings(updates),
+        row_surface: virtual_list_surface(),
+        uses_secondary_kawarp: false,
+        line_height_ratio: DEVANAGARI_MIN_LINE_HEIGHT,
+        rtl_safe: true,
+    }
+}
+
+pub fn is_settings_screen_safe(model: SettingsScreenModel) -> bool {
+    if model.sections.len() != 7
+        || !is_virtual_list_surface_safe(model.row_surface)
+        || model.uses_secondary_kawarp
+        || model.line_height_ratio < DEVANAGARI_MIN_LINE_HEIGHT
+        || !model.rtl_safe
+        || model.updates.forces_mid_song_restart
+        || model.updates.show_blocking_modal
+        || !has_valid_hit_target(model.updates.hit_target_dp)
+    {
+        return false
+    }
+    if model.updates.policy == .ManualOnly && model.updates.scheduled_requests_per_day != 0 {
+        return false
+    }
+    for acc in model.accounts {
+        if !has_valid_hit_target(acc.hit_target_dp) {
+            return false
+        }
+    }
+    for toggle in model.privacy_toggles {
+        if toggle.scope != .AnonymousOnly
+            || toggle.locked_badge != "AnonymousOnly"
+            || !has_valid_hit_target(toggle.hit_target_dp)
+        {
+            return false
+        }
+    }
+    true
+}
+
+// --- 4. Queue Drawer (380-420dp, pinned current track, reorder, undo, duplicate identity) ---
+
+pub struct QueueRowModel {
+    pub item_id: u64,
+    pub track_id: str,
+    pub title: str,
+    pub artist: str,
+    pub duration_ms: u64,
+    pub is_current: bool,
+    pub row_surface: VirtualListSurface,
+    pub hit_target_dp: u32,
+    pub line_height_ratio: f32,
+}
+
+pub struct QueueUndoState {
+    pub previous_entries: Vec<QueueRowModel>,
+    pub previous_current_item_id: Option<u64>,
+    pub queue_rev: u64,
+}
+
+pub struct QueueDrawerModel {
+    pub width_dp: u32,
+    pub glass: GlassStyle,
+    pub current_item_id: Option<u64>,
+    pub pinned_current: Option<QueueRowModel>,
+    pub entries: Vec<QueueRowModel>,
+    pub queue_rev: u64,
+    pub undo: Option<QueueUndoState>,
+    pub uses_secondary_kawarp: bool,
+    pub line_height_ratio: f32,
+    pub rtl_safe: bool,
+}
+
+pub fn clamp_queue_drawer_width(requested_dp: u32) -> u32 {
+    std.num.min(std.num.max(requested_dp, QUEUE_DRAWER_MIN_WIDTH_DP), QUEUE_DRAWER_MAX_WIDTH_DP)
+}
+
+pub fn build_queue_row(
+    item_id: u64,
+    track_id: str,
+    title: str,
+    artist: str,
+    duration_ms: u64,
+    is_current: bool,
+) -> QueueRowModel {
+    QueueRowModel {
+        item_id,
+        track_id: track_id.clone(),
+        title: title.clone(),
+        artist: artist.clone(),
+        duration_ms,
+        is_current,
+        row_surface: virtual_list_surface(),
+        hit_target_dp: MIN_HIT_TARGET_DP,
+        line_height_ratio: DEVANAGARI_MIN_LINE_HEIGHT,
+    }
+}
+
+priv fn find_pinned_current(entries: Vec<QueueRowModel>, current_item_id: Option<u64>) -> Option<QueueRowModel> {
+    match current_item_id {
+        .None => .None,
+        .Some(target_id) => {
+            for e in entries {
+                if e.item_id == target_id {
+                    return .Some(QueueRowModel {
+                        item_id: e.item_id,
+                        track_id: e.track_id.clone(),
+                        title: e.title.clone(),
+                        artist: e.artist.clone(),
+                        duration_ms: e.duration_ms,
+                        is_current: true,
+                        row_surface: virtual_list_surface(),
+                        hit_target_dp: std.num.max(e.hit_target_dp, MIN_HIT_TARGET_DP),
+                        line_height_ratio: std.f32.max(e.line_height_ratio, DEVANAGARI_MIN_LINE_HEIGHT),
+                    })
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn clone_queue_row(e: QueueRowModel) -> QueueRowModel {
+    QueueRowModel {
+        item_id: e.item_id,
+        track_id: e.track_id.clone(),
+        title: e.title.clone(),
+        artist: e.artist.clone(),
+        duration_ms: e.duration_ms,
+        is_current: e.is_current,
+        row_surface: e.row_surface,
+        hit_target_dp: e.hit_target_dp,
+        line_height_ratio: e.line_height_ratio,
+    }
+}
+
+priv fn clone_queue_rows(entries: Vec<QueueRowModel>) -> Vec<QueueRowModel> {
+    let out: Vec<QueueRowModel> = Vec.with_capacity(entries.len())
+    for e in entries {
+        out.push(clone_queue_row(e))
+    }
+    out
+}
+
+priv fn clone_pinned_current(pinned: Option<QueueRowModel>) -> Option<QueueRowModel> {
+    match pinned {
+        .None => .None,
+        .Some(p) => .Some(clone_queue_row(p)),
+    }
+}
+
+priv fn clone_undo_state(undo: Option<QueueUndoState>) -> Option<QueueUndoState> {
+    match undo {
+        .None => .None,
+        .Some(snap) => .Some(QueueUndoState {
+            previous_entries: clone_queue_rows(snap.previous_entries),
+            previous_current_item_id: snap.previous_current_item_id,
+            queue_rev: snap.queue_rev,
+        }),
+    }
+}
+
+pub fn build_queue_drawer(
+    requested_width_dp: u32,
+    glass: GlassStyle,
+    move entries: Vec<QueueRowModel>,
+    current_item_id: Option<u64>,
+    queue_rev: u64,
+) -> QueueDrawerModel {
+    let pinned = find_pinned_current(clone_queue_rows(entries), current_item_id)
+    QueueDrawerModel {
+        width_dp: clamp_queue_drawer_width(requested_width_dp),
+        glass,
+        current_item_id,
+        pinned_current: pinned,
+        entries,
+        queue_rev,
+        undo: .None,
+        uses_secondary_kawarp: false,
+        line_height_ratio: DEVANAGARI_MIN_LINE_HEIGHT,
+        rtl_safe: true,
+    }
+}
+
+/// Reorders a single queue entry identified by unique `item_id` (safe with duplicate `track_id`s).
+pub fn queue_reorder(model: QueueDrawerModel, item_id: u64, to_index: u64) -> QueueDrawerModel {
+    let count = model.entries.len()
+    let prev = clone_queue_rows(model.entries)
+    let found: Option<QueueRowModel> = .None
+    let without_item: Vec<QueueRowModel> = Vec.with_capacity(count)
+    for e in model.entries {
+        if e.item_id == item_id {
+            found = .Some(clone_queue_row(e))
+        } else {
+            without_item.push(clone_queue_row(e))
+        }
+    }
+    match found {
+        .None => QueueDrawerModel {
+            width_dp: model.width_dp,
+            glass: model.glass,
+            current_item_id: model.current_item_id,
+            pinned_current: clone_pinned_current(model.pinned_current),
+            entries: prev,
+            queue_rev: model.queue_rev,
+            undo: clone_undo_state(model.undo),
+            uses_secondary_kawarp: false,
+            line_height_ratio: model.line_height_ratio,
+            rtl_safe: model.rtl_safe,
+        },
+        .Some(moved) => {
+            let max_idx = without_item.len()
+            let insert_at = if to_index > max_idx { max_idx } else { to_index }
+            let reordered: Vec<QueueRowModel> = Vec.with_capacity(count)
+            let idx: u64 = 0
+            for e in without_item {
+                if idx == insert_at {
+                    reordered.push(clone_queue_row(moved))
+                }
+                reordered.push(clone_queue_row(e))
+                idx = idx + 1
+            }
+            if insert_at == max_idx {
+                reordered.push(clone_queue_row(moved))
+            }
+            let pinned = find_pinned_current(clone_queue_rows(reordered), model.current_item_id)
+            QueueDrawerModel {
+                width_dp: model.width_dp,
+                glass: model.glass,
+                current_item_id: model.current_item_id,
+                pinned_current: pinned,
+                entries: reordered,
+                queue_rev: model.queue_rev + 1,
+                undo: .Some(QueueUndoState {
+                    previous_entries: prev,
+                    previous_current_item_id: model.current_item_id,
+                    queue_rev: model.queue_rev,
+                }),
+                uses_secondary_kawarp: false,
+                line_height_ratio: model.line_height_ratio,
+                rtl_safe: model.rtl_safe,
+            }
+        }
+    }
+}
+
+/// Removes a single queue entry identified by unique `item_id` (preserves duplicates).
+pub fn queue_remove(model: QueueDrawerModel, item_id: u64) -> QueueDrawerModel {
+    let prev = clone_queue_rows(model.entries)
+    let remaining: Vec<QueueRowModel> = Vec.with_capacity(model.entries.len())
+    let removed = false
+    for e in model.entries {
+        if e.item_id == item_id {
+            removed = true
+        } else {
+            remaining.push(clone_queue_row(e))
+        }
+    }
+    if !removed {
+        return QueueDrawerModel {
+            width_dp: model.width_dp,
+            glass: model.glass,
+            current_item_id: model.current_item_id,
+            pinned_current: clone_pinned_current(model.pinned_current),
+            entries: prev,
+            queue_rev: model.queue_rev,
+            undo: clone_undo_state(model.undo),
+            uses_secondary_kawarp: false,
+            line_height_ratio: model.line_height_ratio,
+            rtl_safe: model.rtl_safe,
+        }
+    }
+    let next_current: Option<u64> = match model.current_item_id {
+        .Some(cid) => if cid == item_id { .None } else { .Some(cid) },
+        .None => .None,
+    }
+    let pinned = find_pinned_current(clone_queue_rows(remaining), next_current)
+    QueueDrawerModel {
+        width_dp: model.width_dp,
+        glass: model.glass,
+        current_item_id: next_current,
+        pinned_current: pinned,
+        entries: remaining,
+        queue_rev: model.queue_rev + 1,
+        undo: .Some(QueueUndoState {
+            previous_entries: prev,
+            previous_current_item_id: model.current_item_id,
+            queue_rev: model.queue_rev,
+        }),
+        uses_secondary_kawarp: false,
+        line_height_ratio: model.line_height_ratio,
+        rtl_safe: model.rtl_safe,
+    }
+}
+
+pub fn queue_undo(model: QueueDrawerModel) -> QueueDrawerModel {
+    match model.undo {
+        .None => QueueDrawerModel {
+            width_dp: model.width_dp,
+            glass: model.glass,
+            current_item_id: model.current_item_id,
+            pinned_current: clone_pinned_current(model.pinned_current),
+            entries: clone_queue_rows(model.entries),
+            queue_rev: model.queue_rev,
+            undo: .None,
+            uses_secondary_kawarp: false,
+            line_height_ratio: model.line_height_ratio,
+            rtl_safe: model.rtl_safe,
+        },
+        .Some(snap) => {
+            let restored = clone_queue_rows(snap.previous_entries)
+            let pinned = find_pinned_current(clone_queue_rows(restored), snap.previous_current_item_id)
+            QueueDrawerModel {
+                width_dp: model.width_dp,
+                glass: model.glass,
+                current_item_id: snap.previous_current_item_id,
+                pinned_current: pinned,
+                entries: restored,
+                queue_rev: model.queue_rev + 1,
+                undo: .None,
+                uses_secondary_kawarp: false,
+                line_height_ratio: model.line_height_ratio,
+                rtl_safe: model.rtl_safe,
+            }
+        }
+    }
+}
+
+pub fn is_queue_drawer_safe(model: QueueDrawerModel) -> bool {
+    if model.width_dp < QUEUE_DRAWER_MIN_WIDTH_DP
+        || model.width_dp > QUEUE_DRAWER_MAX_WIDTH_DP
+        || model.uses_secondary_kawarp
+        || model.line_height_ratio < DEVANAGARI_MIN_LINE_HEIGHT
+        || !model.rtl_safe
+    {
+        return false
+    }
+    for e in model.entries {
+        if !has_valid_hit_target(e.hit_target_dp)
+            || !is_virtual_list_surface_safe(e.row_surface)
+            || e.line_height_ratio < DEVANAGARI_MIN_LINE_HEIGHT
+        {
+            return false
+        }
+    }
+    match model.pinned_current {
+        .Some(p) => has_valid_hit_target(p.hit_target_dp)
+            && is_virtual_list_surface_safe(p.row_surface)
+            && p.line_height_ratio >= DEVANAGARI_MIN_LINE_HEIGHT,
+        .None => true,
+    }
+}

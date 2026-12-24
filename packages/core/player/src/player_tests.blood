@@ -1,0 +1,187 @@
+namespace preet_player;
+
+priv fn make_track(id: str, title: str) -> preet_contract.Track {
+    preet_contract.Track {
+        id: id.clone(),
+        title: title.clone(),
+        artists: [],
+        album: .None,
+        duration_ms: 180_000,
+        kind: .Song,
+        artwork_rev: 0,
+        is_explicit: false,
+        is_local: false,
+    }
+}
+
+priv fn seed_snapshot_with_track() -> PlaybackSnapshot fails { preet_contract.IpcErr } {
+    let snap = PlaybackSnapshot.new()
+    apply_queue_mutation(
+        move snap,
+        .SetQueue {
+            expected_queue_rev: 1,
+            tracks: [make_track("vid_1", "Kesariya"), make_track("vid_2", "Kun Faya Kun")],
+            start_index: 0,
+        },
+        1,
+    )?
+}
+
+test "apply_queue_mutation updates queue and rejects stale revisions" {
+    let s0 = PlaybackSnapshot.new()
+    assert s0.queue.snapshot.queue_rev == 1
+
+    let s1 = apply_queue_mutation(
+        move s0,
+        .SetQueue {
+            expected_queue_rev: 1,
+            tracks: [make_track("t1", "Track One"), make_track("t2", "Track Two")],
+            start_index: 0,
+        },
+        1,
+    )?
+    assert s1.queue.snapshot.queue_rev == 2
+    assert s1.queue.snapshot.entries.len() == 2
+    assert s1.queue.snapshot.current_index == .Some(0)
+
+    let stale_rejected = try {
+        let _ = apply_queue_mutation(
+            move s1,
+            .Clear { expected_queue_rev: 1 },
+            1,
+        )?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert stale_rejected
+}
+
+test "set_volume_pct clamps to 0..=200" {
+    let s0 = PlaybackSnapshot.new()
+    assert s0.volume_pct == DEFAULT_VOLUME_PCT
+
+    let s1 = set_volume_pct(move s0, 0)
+    assert s1.volume_pct == 0
+
+    let s2 = set_volume_pct(move s1, 145)
+    assert s2.volume_pct == 145
+
+    let s3 = set_volume_pct(move s2, 200)
+    assert s3.volume_pct == 200
+
+    let s4 = set_volume_pct(move s3, 999)
+    assert s4.volume_pct == 200
+}
+
+test "advance_position triggers SponsorBlock skip and respects undo suppression" {
+    let segs: [preet_features.Segment] = [
+        preet_features.Segment {
+            category: .Sponsor,
+            start_ms: 10_000,
+            end_ms: 25_000,
+            uuid: "seg-sponsor-1",
+        },
+    ]
+
+    let stopped = PlaybackSnapshot.new()
+    let (still_stopped, skipped_stopped) = advance_position(move stopped, 12_000, segs, false)
+    assert still_stopped.pos_ms == 0
+    assert !skipped_stopped
+
+    let playing = PlaybackSnapshot {
+        queue: preet_queue.QueueEngine.new(),
+        status: .Playing,
+        pos_ms: 8_000,
+        volume_pct: 100,
+        active_client: .None,
+        active_lyrics: .None,
+    }
+
+    // Without undo suppression: landing inside [10_000, 25_000) jumps to 25_000.
+    let (after_skip, did_skip) = advance_position(move playing, 4_000, segs, false)
+    assert did_skip
+    assert after_skip.pos_ms == 25_000
+
+    // With undo suppression: advances normally without jumping.
+    let playing2 = PlaybackSnapshot {
+        queue: preet_queue.QueueEngine.new(),
+        status: .Playing,
+        pos_ms: 8_000,
+        volume_pct: 100,
+        active_client: .None,
+        active_lyrics: .None,
+    }
+    let (no_skip_snap, did_skip_suppressed) = advance_position(move playing2, 4_000, segs, true)
+    assert !did_skip_suppressed
+    assert no_skip_snap.pos_ms == 12_000
+}
+
+test "lyric_cursor_for returns None when absent and advances whole-word cursor" {
+    let empty_snap = PlaybackSnapshot.new()
+    assert lyric_cursor_for(empty_snap).is_none()
+
+    let doc = preet_lyrics.parse_lrc("[00:01.00]one two three four\n[00:05.00]five six", 3, .Lrclib) catch {
+        preet_contract.ParseErr { .. } => {
+            assert false
+            return
+        }
+    }
+
+    let snap = PlaybackSnapshot {
+        queue: preet_queue.QueueEngine.new(),
+        status: .Playing,
+        pos_ms: 2_500,
+        volume_pct: 100,
+        active_client: .None,
+        active_lyrics: .Some(doc),
+    }
+
+    let .Some(cursor) = lyric_cursor_for(snap) else {
+        assert false
+        return
+    }
+    assert cursor.document_revision == 3
+    assert cursor.active_line == 0
+    assert cursor.active_word == 1
+    assert cursor.lit_words == 2
+}
+
+test "resolve_current_audio resolves best audio offline using Fixture, Unavailable, and Empty layers" {
+    let empty_snap = PlaybackSnapshot.new()
+    let none_res = provide {
+        preet_innertube.InnerTubeTransport.Fixture,
+        preet_potoken.TokenMinter.Unavailable,
+        preet_transport.StreamSource.Empty,
+    } {
+        resolve_current_audio(empty_snap) catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                .None
+            }
+        }
+    }
+    assert none_res.is_none()
+
+    let seeded = seed_snapshot_with_track()?
+    let best_opt = provide {
+        preet_innertube.InnerTubeTransport.Fixture,
+        preet_potoken.TokenMinter.Unavailable,
+        preet_transport.StreamSource.Empty,
+    } {
+        resolve_current_audio(seeded) catch {
+            preet_contract.ParseErr { .. } => {
+                assert false
+                .None
+            }
+        }
+    }
+
+    let .Some(best) = best_opt else {
+        assert false
+        return
+    }
+    assert best.is_audio_only
+    assert best.itag == 251
+    assert best.codec == .Opus
+}

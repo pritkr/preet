@@ -1,0 +1,233 @@
+namespace preet_blood_ui;
+
+// Pure semantic view-model descriptors (zero raw color literals).
+
+pub struct TrackRowModel {
+    pub id: str,
+    pub title: str,
+    pub artist: str,
+    pub duration_ms: u64,
+    pub surface: VirtualListSurface,
+    pub title_color: preet_contract.Rgb,
+    pub meta_color: preet_contract.Rgb,
+    pub accent_color: preet_contract.Rgb,
+}
+
+pub struct AlbumTileModel {
+    pub id: str,
+    pub title: str,
+    pub subtitle: str,
+    pub surface: VirtualListSurface,
+    pub title_color: preet_contract.Rgb,
+    pub subtitle_color: preet_contract.Rgb,
+}
+
+pub const DEVANAGARI_MIN_LINE_HEIGHT: f32 = 1.45
+
+@derive(Copy, Eq)
+pub struct LyricWordRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+// Whole-word karaoke lyric line (zero lit_chars — Devanagari/Indic shaping safe).
+// Invariants: solid_ink_alpha == 1.0, blur_dp == 0.0, line_height_ratio >= 1.45.
+pub struct LyricLineModel {
+    pub original_text: str,
+    pub word_ranges: Vec<LyricWordRange>,
+    pub words: Vec<str>,
+    pub active_word: u32,
+    pub lit_words: u32,
+    pub ink: preet_contract.InkRamp,
+    pub ink_active: preet_contract.Rgb,
+    pub ink_near: preet_contract.Rgb,
+    pub ink_middle: preet_contract.Rgb,
+    pub ink_distant: preet_contract.Rgb,
+    pub line_height_ratio: f32,
+    pub solid_ink_alpha: f32,
+    pub blur_dp: f32,
+}
+
+pub struct NowPlayingViewModel {
+    pub track_id: str,
+    pub title: str,
+    pub artist: str,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub render_tier: preet_contract.RenderTier,
+    pub palette: preet_contract.SchemePalette,
+    pub active_lyric: LyricLineModel,
+    pub chrome_glass: GlassStyle,
+}
+
+pub fn build_track_row_model(
+    id: str,
+    title: str,
+    artist: str,
+    duration_ms: u64,
+    palette: preet_contract.SchemePalette,
+) -> TrackRowModel {
+    TrackRowModel {
+        id: id.clone(),
+        title: title.clone(),
+        artist: artist.clone(),
+        duration_ms,
+        surface: virtual_list_surface(),
+        title_color: palette.ink.active,
+        meta_color: palette.ink.middle,
+        accent_color: palette.accent_vivid,
+    }
+}
+
+pub fn build_album_tile_model(
+    id: str,
+    title: str,
+    subtitle: str,
+    palette: preet_contract.SchemePalette,
+) -> AlbumTileModel {
+    AlbumTileModel {
+        id: id.clone(),
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        surface: virtual_list_surface(),
+        title_color: palette.ink.active,
+        subtitle_color: palette.ink.near,
+    }
+}
+
+/// Counts how many word onsets have been reached at `position_ms`.
+/// Returns 0 before the first word's onset.
+pub fn count_lit_words_at(onsets_ms: Vec<u64>, position_ms: u64) -> u32 {
+    let lit: u32 = 0
+    for onset in onsets_ms {
+        if position_ms >= onset {
+            lit = lit + 1
+        }
+    }
+    lit
+}
+
+/// Builds a Devanagari/Indic-safe lyric line model preserving original text
+/// spacing and explicit word ranges. Allows `lit_words == 0` before onset.
+pub fn build_lyric_line_from_text(
+    original_text: str,
+    move word_ranges: Vec<LyricWordRange>,
+    move words: Vec<str>,
+    lit_words: u32,
+    ink: preet_contract.InkRamp,
+    line_height_ratio: f32,
+) -> LyricLineModel {
+    let max_lit = words.len().to_u32()
+    let clamped_lit = std.num.min(lit_words, max_lit)
+    let active_word: u32 = if clamped_lit == 0 {
+        0
+    } else {
+        clamped_lit - 1
+    }
+    let safe_line_height = if line_height_ratio < DEVANAGARI_MIN_LINE_HEIGHT {
+        DEVANAGARI_MIN_LINE_HEIGHT
+    } else {
+        line_height_ratio
+    }
+    LyricLineModel {
+        original_text: original_text.clone(),
+        word_ranges,
+        words,
+        active_word,
+        lit_words: clamped_lit,
+        ink,
+        ink_active: ink.active,
+        ink_near: ink.near,
+        ink_middle: ink.middle,
+        ink_distant: ink.distant,
+        line_height_ratio: safe_line_height,
+        solid_ink_alpha: 1.0,
+        blur_dp: 0.0,
+    }
+}
+
+/// Builds a Devanagari/Indic-safe whole-word lyric line model.
+/// Guarantees solid 100%-opacity ink (1.0), zero blur (0.0), and >= 1.45x line height.
+pub fn build_lyric_line_model(
+    move words: Vec<str>,
+    active_word: u32,
+    ink: preet_contract.InkRamp,
+) -> LyricLineModel {
+    let count = words.len()
+    let joined = ""
+    let ranges: Vec<LyricWordRange> = Vec.with_capacity(count)
+    let cursor: u32 = 0
+    for i in 0..count {
+        if i > 0 {
+            joined.push(" ")
+            cursor = cursor + 1
+        }
+        let w = words[i].clone()
+        let w_len = w.len().to_u32()
+        ranges.push(LyricWordRange { start: cursor, end: cursor + w_len })
+        joined.push(w)
+        cursor = cursor + w_len
+    }
+    let lit_words: u32 = if count == 0 {
+        0
+    } else {
+        let max_idx = (count - 1).to_u32()
+        std.num.min(active_word, max_idx) + 1
+    }
+    build_lyric_line_from_text(
+        joined,
+        move ranges,
+        move words,
+        lit_words,
+        ink,
+        DEVANAGARI_MIN_LINE_HEIGHT,
+    )
+}
+
+/// Resolves the solid 100%-opacity ink token for a line's distance from active.
+pub fn resolve_lyric_ink(line: LyricLineModel, line_distance: u32) -> preet_contract.Rgb {
+    if line_distance == 0 {
+        line.ink_active
+    } else if line_distance == 1 {
+        line.ink_near
+    } else if line_distance == 2 {
+        line.ink_middle
+    } else {
+        line.ink_distant
+    }
+}
+
+pub fn is_lyric_line_safe(line: LyricLineModel) -> bool {
+    line.solid_ink_alpha == 1.0
+        && line.blur_dp == 0.0
+        && line.line_height_ratio >= DEVANAGARI_MIN_LINE_HEIGHT
+        && line.ink_active == line.ink.active
+        && line.ink_near == line.ink.near
+        && line.ink_middle == line.ink.middle
+        && line.ink_distant == line.ink.distant
+        && line.lit_words <= line.words.len().to_u32()
+}
+
+pub fn build_now_playing_model(
+    track_id: str,
+    title: str,
+    artist: str,
+    position_ms: u64,
+    duration_ms: u64,
+    render_tier: preet_contract.RenderTier,
+    palette: preet_contract.SchemePalette,
+    move active_lyric: LyricLineModel,
+    chrome_glass: GlassStyle,
+) -> NowPlayingViewModel {
+    NowPlayingViewModel {
+        track_id: track_id.clone(),
+        title: title.clone(),
+        artist: artist.clone(),
+        position_ms,
+        duration_ms,
+        render_tier,
+        palette,
+        active_lyric,
+        chrome_glass,
+    }
+}

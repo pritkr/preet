@@ -1,0 +1,91 @@
+namespace preet_contract;
+
+@derive(Copy, Eq)
+pub enum NetErrKind {
+    Timeout,
+    ConnectFailed,
+    TlsRejected,
+    TlsUnsupported,
+    HttpStatus,
+    DecodeFailed,
+    Cancelled,
+}
+
+pub struct NetErr {
+    pub kind: NetErrKind,
+    pub status: u16,
+    pub message: str,
+}
+
+@derive(Copy, Eq)
+pub enum AuthErrKind {
+    MissingCookies,
+    ExpiredSession,
+    ForbiddenAnonymousClient,
+    InvalidBrandAccount,
+    RateLimited,
+    VaultUnavailable,
+}
+
+pub struct AuthErr {
+    pub kind: AuthErrKind,
+    pub message: str,
+}
+
+pub struct ParseErr {
+    pub field: str,
+    pub message: str,
+}
+
+@derive(Copy, Eq)
+pub enum SolverErrKind {
+    ManifestInvalid,
+    HashMismatch,
+    HeapExceeded,
+    TimedOut,
+    VmFailed,
+    Unavailable,
+}
+
+pub struct SolverErr {
+    pub kind: SolverErrKind,
+    pub message: str,
+}
+
+@derive(Copy, Eq)
+pub enum StreamErrKind {
+    NotFound,
+    Forbidden,
+    ExpiredUrl,
+    RangeRejected,
+    SabrRequired,
+    IoFailed,
+    Cancelled,
+}
+
+pub struct StreamErr {
+    pub kind: StreamErrKind,
+    pub http_status: u16,
+    pub message: str,
+}
+
+pub struct DbErr {
+    pub code: i32,
+    pub message: str,
+}
+
+@derive(Copy, Eq)
+pub enum IpcErrKind {
+    FrameTooLarge,
+    MalformedFrame,
+    VersionMismatch,
+    UnauthorizedPeer,
+    QueueRevisionConflict,
+    LeaseDenied,
+    Disconnected,
+}
+
+pub struct IpcErr {
+    pub kind: IpcErrKind,
+    pub message: str,
+}

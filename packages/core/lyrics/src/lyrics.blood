@@ -1,0 +1,943 @@
+namespace preet_lyrics;
+
+pub const DEFAULT_LINE_DURATION_MS: u64 = 4000
+pub const MAX_LRC_BYTES: u64 = 2097152
+pub const VIEWPORT_ANCHOR_RATIO: f32 = 0.38
+pub const MANUAL_HYSTERESIS_MS: u64 = 5000
+pub const RESUME_PILL_ERROR_RATIO: f32 = 0.12
+
+@derive(Copy, Eq)
+pub enum LyricsSource {
+    Ytm,
+    Lrclib,
+    BetterLyrics,
+    SidecarLrc,
+}
+
+pub struct LyricWord {
+    pub text: str,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+pub struct LyricLine {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: str,
+    pub translation: Option<str>,
+    pub words: Vec<LyricWord>,
+}
+
+pub struct PreparedLyricsDocument {
+    pub document_revision: u64,
+    pub source: LyricsSource,
+    pub is_synced: bool,
+    pub lines: Vec<LyricLine>,
+}
+
+@derive(Copy)
+pub struct ScrollSyncState {
+    pub manual_until_ms: Option<u64>,
+    pub viewport_height: f32,
+    pub current_scroll_y: f32,
+    pub target_scroll_y: f32,
+}
+
+@derive(Copy, Eq)
+pub struct ScrollSyncDecision {
+    pub should_follow: bool,
+    pub show_resume_pill: bool,
+}
+
+pub fn ScrollSyncState.new(viewport_height: f32) -> ScrollSyncState {
+    ScrollSyncState {
+        manual_until_ms: .None,
+        viewport_height,
+        current_scroll_y: 0.0,
+        target_scroll_y: 0.0,
+    }
+}
+
+pub fn on_manual_scroll(state: ScrollSyncState, now_ms: u64, scroll_y: f32) -> ScrollSyncState {
+    let until = if now_ms > std.u64.MAX - MANUAL_HYSTERESIS_MS {
+        std.u64.MAX
+    } else {
+        now_ms + MANUAL_HYSTERESIS_MS
+    }
+    ScrollSyncState {
+        manual_until_ms: .Some(until),
+        viewport_height: state.viewport_height,
+        current_scroll_y: scroll_y,
+        target_scroll_y: state.target_scroll_y,
+    }
+}
+
+pub fn on_resume(state: ScrollSyncState) -> ScrollSyncState {
+    ScrollSyncState {
+        manual_until_ms: .None,
+        viewport_height: state.viewport_height,
+        current_scroll_y: state.current_scroll_y,
+        target_scroll_y: state.target_scroll_y,
+    }
+}
+
+pub fn evaluate_scroll_sync(state: ScrollSyncState, now_ms: u64, target_scroll_y: f32) -> ScrollSyncDecision {
+    let in_hysteresis = match state.manual_until_ms {
+        .Some(until) => now_ms < until,
+        .None => false,
+    }
+    let diff = if target_scroll_y >= state.current_scroll_y {
+        target_scroll_y - state.current_scroll_y
+    } else {
+        state.current_scroll_y - target_scroll_y
+    }
+    let error_ratio = if state.viewport_height > 0.0 {
+        diff / state.viewport_height
+    } else {
+        0.0
+    }
+    ScrollSyncDecision {
+        should_follow: !in_hysteresis,
+        show_resume_pill: in_hysteresis && error_ratio >= RESUME_PILL_ERROR_RATIO,
+    }
+}
+
+pub service LyricsProvider {
+    fn fetch(source: LyricsSource, track_id: str) -> Option<PreparedLyricsDocument> fails { preet_contract.NetErr }
+}
+
+pub fn fetch_with_fallback(track_id: str, sources: [LyricsSource]) -> Option<PreparedLyricsDocument> needs { LyricsProvider } {
+    for i in 0..sources.len() {
+        let source = sources[i]
+        let fetched = LyricsProvider.fetch(source, track_id) catch {
+            preet_contract.NetErr { .. } => .None,
+        }
+        if fetched is .Some(doc) {
+            return .Some(doc)
+        }
+    }
+    .None
+}
+
+priv struct RawTimedLine {
+    start_ms: u64,
+    order: u64,
+    text: str,
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn parse_digits(s: str, start: u64, end: u64) -> Option<u64> {
+    if end <= start {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in start..end {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        let d = (b - 48).to_u64()
+        if acc > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+// Parses a bracket payload (inside `[` and `]`) as `mm:ss`, `mm:ss.xx`, or `mm:ss.xxx`.
+// Returns .None for metadata tags (e.g. `ti:...`, `ar:...`) and malformed timestamps.
+priv fn parse_timestamp_payload(s: str, start: u64, end: u64) -> Option<u64> {
+    if end <= start {
+        return .None
+    }
+    let colon: Option<u64> = .None
+    for i in start..end {
+        if s.byte(i) == 58 {
+            colon = .Some(i)
+            break
+        }
+    }
+    let .Some(colon_idx) = colon else {
+        return .None
+    }
+    let .Some(mins) = parse_digits(s, start, colon_idx) else {
+        return .None
+    }
+
+    let dot: Option<u64> = .None
+    for i in (colon_idx + 1)..end {
+        if s.byte(i) == 46 {
+            dot = .Some(i)
+            break
+        }
+    }
+
+    let secs_end = match dot {
+        .Some(d) => d,
+        .None => end,
+    }
+    let .Some(secs) = parse_digits(s, colon_idx + 1, secs_end) else {
+        return .None
+    }
+    if secs >= 60 {
+        return .None
+    }
+
+    let frac_ms: u64 = 0
+    if dot is .Some(dot_idx) {
+        let frac_start = dot_idx + 1
+        let frac_len = end - frac_start
+        if frac_len == 2 {
+            let .Some(cs) = parse_digits(s, frac_start, end) else {
+                return .None
+            }
+            frac_ms = cs * 10
+        } else if frac_len == 3 {
+            let .Some(ms) = parse_digits(s, frac_start, end) else {
+                return .None
+            }
+            frac_ms = ms
+        } else {
+            return .None
+        }
+    }
+
+    if mins > std.u64.MAX / 60000 {
+        return .None
+    }
+    let min_ms = mins * 60000
+    let sec_ms = secs * 1000
+    if min_ms > std.u64.MAX - sec_ms {
+        return .None
+    }
+    let base_ms = min_ms + sec_ms
+    if base_ms > std.u64.MAX - frac_ms {
+        return .None
+    }
+    .Some(base_ms + frac_ms)
+}
+
+// Splits text strictly on ASCII whitespace bytes (< 0x80).
+// Guaranteed never to split UTF-8 codepoints, Indic conjuncts, or RTL/bidi sequences.
+priv fn build_words(text: str, start_ms: u64, end_ms: u64) -> Vec<LyricWord> {
+    let spans: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(text.byte(i)) {
+            i += 1
+        }
+        let w_start = i
+        while i < n && !is_ascii_ws(text.byte(i)) {
+            i += 1
+        }
+        if i > w_start {
+            spans.push(text[w_start..i].clone())
+        }
+    }
+
+    let count = spans.len()
+    if count == 0 {
+        return []
+    }
+    let dur = if end_ms > start_ms { end_ms - start_ms } else { 0 }
+    // Split duration without multiplying `dur * idx` directly: untrusted LRC timestamps can
+    // span nearly the full u64 range, and a raw multiply would overflow/trap.
+    let step = dur / count
+    let rem = dur % count
+    let out: Vec<LyricWord> = Vec.with_capacity(count)
+    for idx in 0..count {
+        let offset = step * idx + (rem * idx) / count
+        let w_start = start_ms + offset
+        let w_end = if idx + 1 == count {
+            if end_ms > start_ms { end_ms } else { start_ms }
+        } else {
+            let next = idx + 1
+            start_ms + step * next + (rem * next) / count
+        }
+        out.push(LyricWord {
+            text: spans[idx].clone(),
+            start_ms: w_start,
+            end_ms: w_end,
+        })
+    }
+    out
+}
+
+pub fn parse_lrc(raw: str, document_revision: u64, source: LyricsSource) -> PreparedLyricsDocument fails { preet_contract.ParseErr } {
+    if raw.len() > MAX_LRC_BYTES {
+        fail preet_contract.ParseErr {
+            field: "raw",
+            message: "LRC document exceeds maximum allowed size",
+        }
+    }
+    let raw_lines = raw.lines()
+    let timed: Vec<RawTimedLine> = []
+    let seq: u64 = 0
+
+    for line_idx in 0..raw_lines.len() {
+        let trimmed = raw_lines[line_idx].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.byte(0) != 91 {
+            continue
+        }
+
+        let stamps: Vec<u64> = []
+        let pos: u64 = 0
+        let n = trimmed.len()
+        let invalid_prefix = false
+
+        while pos < n && trimmed.byte(pos) == 91 {
+            let close: Option<u64> = .None
+            for j in (pos + 1)..n {
+                if trimmed.byte(j) == 93 {
+                    close = .Some(j)
+                    break
+                }
+            }
+            let .Some(close_idx) = close else {
+                invalid_prefix = true
+                break
+            }
+            let .Some(ts_ms) = parse_timestamp_payload(trimmed, pos + 1, close_idx) else {
+                // Metadata tag (e.g. [ti:...], [ar:...]) or malformed bracket tag: skip line cleanly.
+                invalid_prefix = true
+                break
+            }
+            stamps.push(ts_ms)
+            pos = close_idx + 1
+        }
+
+        if invalid_prefix || stamps.is_empty() {
+            continue
+        }
+
+        let lyric_text = trimmed[pos..n].trim()
+        for s_idx in 0..stamps.len() {
+            timed.push(RawTimedLine {
+                start_ms: stamps[s_idx],
+                order: seq,
+                text: lyric_text.clone(),
+            })
+            seq += 1
+        }
+    }
+
+    if timed.is_empty() {
+        return PreparedLyricsDocument {
+            document_revision,
+            source,
+            is_synced: false,
+            lines: [],
+        }
+    }
+
+    timed.sort_by { a, b =>
+        if a.start_ms < b.start_ms {
+            .Less
+        } else if a.start_ms > b.start_ms {
+            .Greater
+        } else if a.order < b.order {
+            .Less
+        } else if a.order > b.order {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let count = timed.len()
+    let lines: Vec<LyricLine> = Vec.with_capacity(count)
+    for i in 0..count {
+        let cur = timed[i].clone()
+        let end_ms = if i + 1 < count && timed[i + 1].start_ms > cur.start_ms {
+            timed[i + 1].start_ms
+        } else if cur.start_ms > std.u64.MAX - DEFAULT_LINE_DURATION_MS {
+            std.u64.MAX
+        } else {
+            cur.start_ms + DEFAULT_LINE_DURATION_MS
+        }
+        let words = build_words(cur.text, cur.start_ms, end_ms)
+        lines.push(LyricLine {
+            start_ms: cur.start_ms,
+            end_ms,
+            text: cur.text,
+            translation: .None,
+            words,
+        })
+    }
+
+    PreparedLyricsDocument {
+        document_revision,
+        source,
+        is_synced: true,
+        lines,
+    }
+}
+
+priv fn find_line_index(lines: [LyricLine], position_ms: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = lines.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if lines[mid].start_ms <= position_ms {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn find_word_index(words: [LyricWord], position_ms: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = words.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if words[mid].start_ms <= position_ms {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// Whole-word karaoke cursor ONLY (no lit_chars — Devanagari/Indic & RTL shaping safe).
+pub fn cursor_at(doc: PreparedLyricsDocument, position_ms: u64, media_generation: u64, discontinuity_id: u64) -> preet_contract.LyricCursor {
+    if doc.lines.is_empty() || position_ms < doc.lines[0].start_ms {
+        return preet_contract.LyricCursor {
+            document_revision: doc.document_revision,
+            media_generation,
+            discontinuity_id,
+            anchor_line: 0,
+            active_line: 0,
+            active_word: 0,
+            lit_words: 0,
+            line_progress: 0.0,
+            position_ms,
+        }
+    }
+
+    let line_idx = find_line_index(doc.lines, position_ms)
+    let line = doc.lines[line_idx].clone()
+    let progress = if line.end_ms <= line.start_ms {
+        1.0
+    } else if position_ms >= line.end_ms {
+        1.0
+    } else {
+        let elapsed = (position_ms - line.start_ms).to_f64()
+        let span = (line.end_ms - line.start_ms).to_f64()
+        (elapsed / span).to_f32()
+    }
+
+    let active_word: u32 = 0
+    let lit_words: u32 = 0
+    if !line.words.is_empty() {
+        if position_ms >= line.end_ms {
+            let total = line.words.len()
+            active_word = (total - 1).to_u32()
+            lit_words = total.to_u32()
+        } else if position_ms >= line.words[0].start_ms {
+            let w_idx = find_word_index(line.words, position_ms)
+            active_word = w_idx.to_u32()
+            lit_words = (w_idx + 1).to_u32()
+        }
+    }
+
+    let active_line = line_idx.to_u32()
+    preet_contract.LyricCursor {
+        document_revision: doc.document_revision,
+        media_generation,
+        discontinuity_id,
+        anchor_line: active_line,
+        active_line,
+        active_word,
+        lit_words,
+        line_progress: progress,
+        position_ms,
+    }
+}
+
+test "parse_lrc supports 2- and 3-digit fractional seconds and skips metadata and malformed lines" {
+    let sample = "[ti:Test Song]\n[ar:Artist]\n[00:12.34]hello world\n[00:15.678]next line\n[00:75.00]invalid sec\n[bad:tag]ignored\n[00:19.2]bad frac\n[00:20.00]final line"
+    let doc = parse_lrc(sample, 7, .Lrclib) catch {
+        preet_contract.ParseErr { .. } => {
+            assert false
+            return
+        }
+    }
+    assert doc.document_revision == 7
+    assert doc.source == .Lrclib
+    assert doc.is_synced
+    assert doc.lines.len() == 3
+
+    assert doc.lines[0].start_ms == 12340
+    assert doc.lines[0].end_ms == 15678
+    assert doc.lines[0].text == "hello world"
+    assert doc.lines[0].words.len() == 2
+
+    assert doc.lines[1].start_ms == 15678
+    assert doc.lines[1].end_ms == 20000
+    assert doc.lines[1].text == "next line"
+
+    assert doc.lines[2].start_ms == 20000
+    assert doc.lines[2].end_ms == 24000
+    assert doc.lines[2].text == "final line"
+}
+
+test "parse_lrc preserves Devanagari whole words without char splitting" {
+    let sample = "[00:00.00]दिल से रे\n[00:03.00]चल छैंया छैंया"
+    let doc = parse_lrc(sample, 1, .Ytm) catch {
+        preet_contract.ParseErr { .. } => {
+            assert false
+            return
+        }
+    }
+    assert doc.lines.len() == 2
+    assert doc.lines[0].text == "दिल से रे"
+    assert doc.lines[0].words.len() == 3
+    assert doc.lines[0].words[0].text == "दिल"
+    assert doc.lines[0].words[1].text == "से"
+    assert doc.lines[0].words[2].text == "रे"
+    assert doc.lines[0].words[0].start_ms == 0
+    assert doc.lines[0].words[0].end_ms == 1000
+    assert doc.lines[0].words[1].start_ms == 1000
+    assert doc.lines[0].words[1].end_ms == 2000
+    assert doc.lines[0].words[2].start_ms == 2000
+    assert doc.lines[0].words[2].end_ms == 3000
+}
+
+test "parse_lrc preserves Arabic and Latin bidi lines intact" {
+    let sample = "[00:01.000]مرحبا Preet موسيقى 2026"
+    let doc = parse_lrc(sample, 2, .SidecarLrc) catch {
+        preet_contract.ParseErr { .. } => {
+            assert false
+            return
+        }
+    }
+    assert doc.lines.len() == 1
+    assert doc.lines[0].text == "مرحبا Preet موسيقى 2026"
+    assert doc.lines[0].words.len() == 4
+    assert doc.lines[0].words[0].text == "مرحبا"
+    assert doc.lines[0].words[1].text == "Preet"
+    assert doc.lines[0].words[2].text == "موسيقى"
+    assert doc.lines[0].words[3].text == "2026"
+}
+
+test "cursor_at binary searches lines and tracks whole-word progress" {
+    let sample = "[00:01.00]one two three four\n[00:05.00]five six\n[00:09.00]end"
+    let doc = parse_lrc(sample, 9, .BetterLyrics) catch {
+        preet_contract.ParseErr { .. } => {
+            assert false
+            return
+        }
+    }
+
+    let before = cursor_at(doc, 500, 3, 1)
+    assert before.document_revision == 9
+    assert before.media_generation == 3
+    assert before.discontinuity_id == 1
+    assert before.active_line == 0
+    assert before.active_word == 0
+    assert before.lit_words == 0
+    assert before.line_progress == 0.0
+
+    let mid_first = cursor_at(doc, 2500, 3, 1)
+    assert mid_first.active_line == 0
+    assert mid_first.anchor_line == 0
+    assert mid_first.active_word == 1
+    assert mid_first.lit_words == 2
+    assert mid_first.line_progress > 0.37 && mid_first.line_progress < 0.38
+
+    let second = cursor_at(doc, 7200, 3, 1)
+    assert second.active_line == 1
+    assert second.active_word == 1
+    assert second.lit_words == 2
+
+    let after = cursor_at(doc, 15000, 3, 1)
+    assert after.active_line == 2
+    assert after.active_word == 0
+    assert after.lit_words == 1
+    assert after.line_progress == 1.0
+}
+
+test "scroll sync manual hysteresis lasts 5s and controls resume pill" {
+    let s0 = ScrollSyncState.new(1000.0)
+    assert VIEWPORT_ANCHOR_RATIO == 0.38
+    assert MANUAL_HYSTERESIS_MS == 5000
+    assert RESUME_PILL_ERROR_RATIO == 0.12
+
+    let d0 = evaluate_scroll_sync(s0, 1000, 500.0)
+    assert d0.should_follow
+    assert !d0.show_resume_pill
+
+    let s1 = on_manual_scroll(s0, 2000, 100.0)
+    let small_err = evaluate_scroll_sync(s1, 3000, 200.0)
+    assert !small_err.should_follow
+    assert !small_err.show_resume_pill
+
+    let large_err = evaluate_scroll_sync(s1, 6999, 250.0)
+    assert !large_err.should_follow
+    assert large_err.show_resume_pill
+
+    let expired = evaluate_scroll_sync(s1, 7000, 250.0)
+    assert expired.should_follow
+    assert !expired.show_resume_pill
+
+    let resumed = on_resume(s1)
+    let after_resume = evaluate_scroll_sync(resumed, 3000, 250.0)
+    assert after_resume.should_follow
+    assert !after_resume.show_resume_pill
+}
+
+priv layer LyricsProvider.Mock: LyricsProvider {
+    fn fetch(source: LyricsSource, _track_id: str) -> Option<PreparedLyricsDocument> fails { preet_contract.NetErr } {
+        match source {
+            .Ytm => fail preet_contract.NetErr {
+                kind: .Timeout,
+                status: 504,
+                message: "ytm timed out",
+            },
+            .Lrclib => .None,
+            .BetterLyrics => .Some(PreparedLyricsDocument {
+                document_revision: 42,
+                source: .BetterLyrics,
+                is_synced: true,
+                lines: [],
+            }),
+            .SidecarLrc => .None,
+        }
+    }
+}
+
+test "fetch_with_fallback falls through errors and misses in order" {
+    let sources: [LyricsSource] = [.Ytm, .Lrclib, .BetterLyrics, .SidecarLrc]
+    let res = provide { LyricsProvider.Mock } {
+        fetch_with_fallback("trk_1", sources)
+    }
+    let .Some(doc) = res else {
+        assert false
+        return
+    }
+    assert doc.document_revision == 42
+    assert doc.source == .BetterLyrics
+}
+
+// ---- Focused fallback ordering tests (YTM -> LRCLIB -> Better Lyrics) ----
+
+priv fn stub_doc(source: LyricsSource, rev: u64) -> PreparedLyricsDocument {
+    PreparedLyricsDocument {
+        document_revision: rev,
+        source,
+        is_synced: true,
+        lines: [],
+    }
+}
+
+priv layer LyricsProvider.AllHit: LyricsProvider {
+    fn fetch(source: LyricsSource, _track_id: str) -> Option<PreparedLyricsDocument> fails { preet_contract.NetErr } {
+        match source {
+            .Ytm => .Some(stub_doc(.Ytm, 1)),
+            .Lrclib => .Some(stub_doc(.Lrclib, 2)),
+            .BetterLyrics => .Some(stub_doc(.BetterLyrics, 3)),
+            .SidecarLrc => .Some(stub_doc(.SidecarLrc, 4)),
+        }
+    }
+}
+
+priv layer LyricsProvider.LrclibFallback: LyricsProvider {
+    fn fetch(source: LyricsSource, _track_id: str) -> Option<PreparedLyricsDocument> fails { preet_contract.NetErr } {
+        match source {
+            .Ytm => fail preet_contract.NetErr {
+                kind: .Timeout,
+                status: 504,
+                message: "ytm timeout",
+            },
+            .Lrclib => .Some(stub_doc(.Lrclib, 11)),
+            .BetterLyrics => .Some(stub_doc(.BetterLyrics, 12)),
+            .SidecarLrc => .Some(stub_doc(.SidecarLrc, 13)),
+        }
+    }
+}
+
+priv layer LyricsProvider.BetterFallback: LyricsProvider {
+    fn fetch(source: LyricsSource, _track_id: str) -> Option<PreparedLyricsDocument> fails { preet_contract.NetErr } {
+        match source {
+            .Ytm => fail preet_contract.NetErr {
+                kind: .DecodeFailed,
+                status: 200,
+                message: "unexpected payload",
+            },
+            .Lrclib => .None,
+            .BetterLyrics => .Some(stub_doc(.BetterLyrics, 21)),
+            .SidecarLrc => .Some(stub_doc(.SidecarLrc, 22)),
+        }
+    }
+}
+
+priv layer LyricsProvider.AllMiss: LyricsProvider {
+    fn fetch(source: LyricsSource, _track_id: str) -> Option<PreparedLyricsDocument> fails { preet_contract.NetErr } {
+        match source {
+            .Ytm => fail preet_contract.NetErr {
+                kind: .Timeout,
+                status: 504,
+                message: "ytm timeout",
+            },
+            .Lrclib => fail preet_contract.NetErr {
+                kind: .HttpStatus,
+                status: 404,
+                message: "no record",
+            },
+            .BetterLyrics => .None,
+            .SidecarLrc => .None,
+        }
+    }
+}
+
+test "fetch_with_fallback prefers YTM, then LRCLIB, then Better Lyrics in order" {
+    let canonical: [LyricsSource] = [.Ytm, .Lrclib, .BetterLyrics]
+
+    let ytm_res = provide { LyricsProvider.AllHit } {
+        fetch_with_fallback("trk_1", canonical)
+    }
+    let .Some(ytm_doc) = ytm_res else {
+        assert false
+        return
+    }
+    assert ytm_doc.source == .Ytm
+    assert ytm_doc.document_revision == 1
+
+    let lrclib_res = provide { LyricsProvider.LrclibFallback } {
+        fetch_with_fallback("trk_1", canonical)
+    }
+    let .Some(lrclib_doc) = lrclib_res else {
+        assert false
+        return
+    }
+    assert lrclib_doc.source == .Lrclib
+    assert lrclib_doc.document_revision == 11
+
+    let better_res = provide { LyricsProvider.BetterFallback } {
+        fetch_with_fallback("trk_1", canonical)
+    }
+    let .Some(better_doc) = better_res else {
+        assert false
+        return
+    }
+    assert better_doc.source == .BetterLyrics
+    assert better_doc.document_revision == 21
+
+    // The provider list itself is honored as the priority order.
+    let reversed: [LyricsSource] = [.BetterLyrics, .Lrclib, .Ytm]
+    let reverse_res = provide { LyricsProvider.AllHit } {
+        fetch_with_fallback("trk_1", reversed)
+    }
+    let .Some(reverse_doc) = reverse_res else {
+        assert false
+        return
+    }
+    assert reverse_doc.source == .BetterLyrics
+    assert reverse_doc.document_revision == 3
+}
+
+test "fetch_with_fallback returns none when all sources fail, miss, or list is empty" {
+    let canonical: [LyricsSource] = [.Ytm, .Lrclib, .BetterLyrics, .SidecarLrc]
+    let miss_res = provide { LyricsProvider.AllMiss } {
+        fetch_with_fallback("trk_2", canonical)
+    }
+    assert miss_res.is_none()
+
+    let none: [LyricsSource] = []
+    let empty_res = provide { LyricsProvider.AllMiss } {
+        fetch_with_fallback("trk_2", none)
+    }
+    assert empty_res.is_none()
+}
+
+// ---- Devanagari / Indic whole-word safety and solid-ink contract ----
+
+test "Devanagari conjunctions and matras stay whole words across parse and cursor" {
+    let sample = "[00:00.00]किताबें प्यार क्षमता\n[00:04.00]श्री कृष्णा"
+    let doc = parse_lrc(sample, 31, .Ytm) catch {
+        preet_contract.ParseErr { .. } => {
+            assert false
+            return
+        }
+    }
+    assert doc.lines.len() == 2
+    assert doc.lines[0].text == "किताबें प्यार क्षमता"
+    assert doc.lines[0].words.len() == 3
+    assert doc.lines[0].words[0].text == "किताबें"
+    assert doc.lines[0].words[1].text == "प्यार"
+    assert doc.lines[0].words[2].text == "क्षमता"
+
+    assert doc.lines[1].text == "श्री कृष्णा"
+    assert doc.lines[1].words.len() == 2
+    assert doc.lines[1].words[0].text == "श्री"
+    assert doc.lines[1].words[1].text == "कृष्णा"
+
+    let w0 = cursor_at(doc, 1000, 2, 0)
+    assert w0.active_line == 0
+    assert w0.active_word == 0
+    assert w0.lit_words == 1
+    assert w0.lit_words <= 3
+
+    let w1 = cursor_at(doc, 2000, 2, 0)
+    assert w1.active_line == 0
+    assert w1.active_word == 1
+    assert w1.lit_words == 2
+
+    let w2 = cursor_at(doc, 3000, 2, 0)
+    assert w2.active_line == 0
+    assert w2.active_word == 2
+    assert w2.lit_words == 3
+
+    let line2_mid = cursor_at(doc, 5000, 2, 0)
+    assert line2_mid.active_line == 1
+    assert line2_mid.active_word == 0
+    assert line2_mid.lit_words == 1
+
+    let done = cursor_at(doc, 9000, 2, 0)
+    assert done.active_line == 1
+    assert done.active_word == 1
+    assert done.lit_words == 2
+}
+
+test "lyric ink ramp is solid RGB with no alpha channel or per-character cursor fields" {
+    // Rgb has only r/g/b: there is no alpha/opacity channel to fade or blur lyric ink.
+    let active = preet_contract.Rgb { r: 245, g: 245, b: 245 }
+    let ink = preet_contract.InkRamp {
+        active,
+        near: preet_contract.Rgb { r: 232, g: 232, b: 232 },
+        middle: preet_contract.Rgb { r: 214, g: 214, b: 214 },
+        distant: preet_contract.Rgb { r: 190, g: 190, b: 190 },
+    }
+    assert ink.active == active
+    assert ink.active.r == 245 && ink.active.g == 245 && ink.active.b == 245
+    assert ink.near.r < ink.active.r && ink.middle.r < ink.near.r && ink.distant.r < ink.middle.r
+
+    // LyricCursor exposes whole-word counters only (active_word / lit_words; no lit_chars).
+    let doc = parse_lrc("[00:00.00]दिल से रे", 32, .Ytm) catch {
+        preet_contract.ParseErr { .. } => {
+            assert false
+            return
+        }
+    }
+    let cur = cursor_at(doc, 1500, 1, 0)
+    assert cur.active_word == 1
+    assert cur.lit_words == 2
+    assert cur.lit_words <= doc.lines[0].words.len().to_u32()
+}
+
+// ---- Empty/malformed line handling (zero runtime traps) ----
+
+test "parse_lrc and cursor_at tolerate empty, metadata-only, and malformed input" {
+    let empty = parse_lrc("", 41, .Ytm) catch {
+        preet_contract.ParseErr { .. } => {
+            assert false
+            return
+        }
+    }
+    assert empty.document_revision == 41
+    assert empty.source == .Ytm
+    assert !empty.is_synced
+    assert empty.lines.is_empty()
+
+    let empty_cursor = cursor_at(empty, 1234, 8, 9)
+    assert empty_cursor.document_revision == 41
+    assert empty_cursor.media_generation == 8
+    assert empty_cursor.discontinuity_id == 9
+    assert empty_cursor.anchor_line == 0
+    assert empty_cursor.active_line == 0
+    assert empty_cursor.active_word == 0
+    assert empty_cursor.lit_words == 0
+    assert empty_cursor.line_progress == 0.0
+
+    let junk = "\n   \t\n[ti:Only Metadata]\n[ar:Artist]\nPayload without timestamp\n[00:01.00\n[00:60.00]bad seconds\n[00:00.1234]bad fraction\n[999999999999999999999999:00.00]overflow\n[307445734561825:59.999]overflow tail\n[-1:00.00]negative\n[00:01:02.00]extra colon\n[]\n[:]"
+    let junk_doc = parse_lrc(junk, 42, .Lrclib) catch {
+        preet_contract.ParseErr { .. } => {
+            assert false
+            return
+        }
+    }
+    assert junk_doc.document_revision == 42
+    assert junk_doc.source == .Lrclib
+    assert !junk_doc.is_synced
+    assert junk_doc.lines.is_empty()
+
+    let mixed = "[00:01.00]first\r\n[00:02.00\n[00:03.00][00:04.00]chorus\n[00:05.1234]bad frac\n[00:06.00]\n[00:07.00]last\nplain tail"
+    let mixed_doc = parse_lrc(mixed, 43, .BetterLyrics) catch {
+        preet_contract.ParseErr { .. } => {
+            assert false
+            return
+        }
+    }
+    assert mixed_doc.source == .BetterLyrics
+    assert mixed_doc.is_synced
+    assert mixed_doc.lines.len() == 5
+
+    assert mixed_doc.lines[0].start_ms == 1000 && mixed_doc.lines[0].end_ms == 3000
+    assert mixed_doc.lines[0].text == "first"
+    assert mixed_doc.lines[1].start_ms == 3000 && mixed_doc.lines[1].end_ms == 4000
+    assert mixed_doc.lines[1].text == "chorus"
+    assert mixed_doc.lines[2].start_ms == 4000 && mixed_doc.lines[2].end_ms == 6000
+    assert mixed_doc.lines[2].text == "chorus"
+    assert mixed_doc.lines[3].start_ms == 6000 && mixed_doc.lines[3].end_ms == 7000
+    assert mixed_doc.lines[3].text == ""
+    assert mixed_doc.lines[3].words.is_empty()
+    assert mixed_doc.lines[4].start_ms == 7000 && mixed_doc.lines[4].end_ms == 11000
+    assert mixed_doc.lines[4].text == "last"
+
+    let on_empty_line = cursor_at(mixed_doc, 6500, 1, 0)
+    assert on_empty_line.active_line == 3
+    assert on_empty_line.active_word == 0
+    assert on_empty_line.lit_words == 0
+    assert on_empty_line.line_progress > 0.49 && on_empty_line.line_progress < 0.51
+
+    let at_end = cursor_at(mixed_doc, 11500, 1, 0)
+    assert at_end.active_line == 4
+    assert at_end.active_word == 0
+    assert at_end.lit_words == 1
+    assert at_end.line_progress == 1.0
+}
+
+test "parse_lrc handles near-u64 timestamp gaps without overflow traps" {
+    let sample = "[00:00.00]a b c\n[307445734561825:51.00]tail"
+    let doc = parse_lrc(sample, 51, .SidecarLrc) catch {
+        preet_contract.ParseErr { .. } => {
+            assert false
+            return
+        }
+    }
+    assert doc.lines.len() == 2
+    assert doc.lines[0].words.len() == 3
+    assert doc.lines[0].end_ms == doc.lines[1].start_ms
+    assert doc.lines[1].text == "tail"
+
+    let w0 = doc.lines[0].words[0].clone()
+    let w1 = doc.lines[0].words[1].clone()
+    let w2 = doc.lines[0].words[2].clone()
+    assert w0.start_ms == 0
+    assert w0.end_ms == w1.start_ms
+    assert w1.start_ms <= w1.end_ms
+    assert w1.end_ms == w2.start_ms
+    assert w2.start_ms <= w2.end_ms
+    assert w2.end_ms == doc.lines[0].end_ms
+
+    let cur = cursor_at(doc, 9000000000000000000, 1, 0)
+    assert cur.active_line == 0
+    assert cur.active_word <= 2
+    assert cur.lit_words <= 3
+    assert cur.line_progress > 0.0 && cur.line_progress < 1.0
+}

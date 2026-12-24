@@ -1,0 +1,411 @@
+namespace preet_app;
+
+// Runnable CLI entrypoint for Preet.
+// Wraps preet_cli command parsing/dispatch and preet_daemon length-delimited framing.
+// Default transport is DaemonClient.Loopback when PREET_SOCKET_PATH is unset.
+// Setting PREET_SOCKET_PATH opts into live POSIX UDS framing via preet_daemon_uds_ffi.
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_RUNTIME: u8 = 1
+pub const EXIT_IPC_ERROR: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_AUTH: u8 = 3
+pub const EXIT_NOT_FOUND: u8 = 4
+pub const EXIT_SECURITY: u8 = 5
+
+pub const DEFAULT_LOOPBACK_DIR: str = "/tmp/preet"
+pub const SOCKET_PATH_ENV: str = "PREET_SOCKET_PATH"
+pub const MAX_UDS_FRAME_BYTES: u64 = 1_048_576
+
+// Wire command tags for the local CLI control envelope.
+pub const TAG_CMD_CODE: u32 = 1
+pub const TAG_CMD_ARG_U64: u32 = 2
+pub const TAG_CMD_ARG_STR: u32 = 3
+
+pub const CMD_CODE_PLAY: u64 = 1
+pub const CMD_CODE_PAUSE: u64 = 2
+pub const CMD_CODE_TOGGLE: u64 = 3
+pub const CMD_CODE_NEXT: u64 = 4
+pub const CMD_CODE_PREV: u64 = 5
+pub const CMD_CODE_SEEK_MS: u64 = 6
+pub const CMD_CODE_VOLUME: u64 = 7
+pub const CMD_CODE_STATUS: u64 = 8
+pub const CMD_CODE_QUEUE_LIST: u64 = 9
+pub const CMD_CODE_QUEUE_CLEAR: u64 = 10
+pub const CMD_CODE_VERSION: u64 = 11
+pub const CMD_CODE_HELP: u64 = 12
+pub const CMD_CODE_THEME_LIST: u64 = 13
+pub const CMD_CODE_THEME_GET: u64 = 14
+pub const CMD_CODE_THEME_SET: u64 = 15
+pub const CMD_CODE_THEME_PALETTE: u64 = 16
+pub const CMD_CODE_SHOW_SOURCE: u64 = 17
+pub const CMD_CODE_REPLAY: u64 = 18
+pub const CMD_CODE_PROBE: u64 = 19
+
+pub struct CliOutcome {
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+// Encodes a typed CliCommand into the raw control payload (without a length prefix).
+pub fn encode_cli_command_payload(cmd: preet_cli.CliCommand) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    match cmd {
+        preet_cli.CliCommand.Play => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_PLAY),
+        preet_cli.CliCommand.Pause => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_PAUSE),
+        preet_cli.CliCommand.Toggle => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_TOGGLE),
+        preet_cli.CliCommand.Next => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_NEXT),
+        preet_cli.CliCommand.Prev => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_PREV),
+        preet_cli.CliCommand.SeekMs { pos_ms } => {
+            preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_SEEK_MS)
+            preet_daemon.push_u64_field(mut w, TAG_CMD_ARG_U64, pos_ms)
+        },
+        preet_cli.CliCommand.Volume { pct } => {
+            preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_VOLUME)
+            preet_daemon.push_u64_field(mut w, TAG_CMD_ARG_U64, pct.to_u64())
+        },
+        preet_cli.CliCommand.Status => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_STATUS),
+        preet_cli.CliCommand.QueueList => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_QUEUE_LIST),
+        preet_cli.CliCommand.QueueClear => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_QUEUE_CLEAR),
+        preet_cli.CliCommand.ThemeList => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_THEME_LIST),
+        preet_cli.CliCommand.ThemeGet => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_THEME_GET),
+        preet_cli.CliCommand.ThemeSet { id } => {
+            preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_THEME_SET)
+            preet_daemon.push_str_field(mut w, TAG_CMD_ARG_STR, id)
+        },
+        preet_cli.CliCommand.ThemePalette { id } => {
+            preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_THEME_PALETTE)
+            preet_daemon.push_str_field(mut w, TAG_CMD_ARG_STR, id)
+        },
+        preet_cli.CliCommand.ShowSource => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_SHOW_SOURCE),
+        preet_cli.CliCommand.Replay { input } => {
+            preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_REPLAY)
+            preet_daemon.push_str_field(mut w, TAG_CMD_ARG_STR, input)
+        },
+        preet_cli.CliCommand.Probe => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_PROBE),
+        preet_cli.CliCommand.Version => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_VERSION),
+        preet_cli.CliCommand.Help => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_HELP),
+    }
+    std.bytes.Writer.into_vec(move w)
+}
+
+// Encodes a typed CliCommand into a length-delimited preet_daemon frame.
+pub fn encode_cli_command_frame(cmd: preet_cli.CliCommand) -> Vec<u8> fails { preet_contract.IpcErr } {
+    let payload = encode_cli_command_payload(cmd)
+    preet_daemon.frame(payload.view_of())?
+}
+
+// Returns a trimmed socket path when PREET_SOCKET_PATH is set and non-blank.
+pub fn resolve_socket_path(env_val: Option<str>) -> Option<str> {
+    match env_val {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                .None
+            } else {
+                .Some(trimmed.clone())
+            }
+        },
+        .None => .None,
+    }
+}
+
+// Validates a raw UDS payload length before attempting socket I/O.
+pub fn validate_uds_payload(payload: [u8]) -> () fails { preet_contract.IpcErr } {
+    let n = payload.len()
+    if n == 0 {
+        fail preet_contract.IpcErr {
+            kind: .MalformedFrame,
+            message: "uds frame payload is empty",
+        }
+    }
+    if n > MAX_UDS_FRAME_BYTES {
+        fail preet_contract.IpcErr {
+            kind: .FrameTooLarge,
+            message: "uds frame payload exceeds 1 MiB limit",
+        }
+    }
+}
+
+// Decodes a raw UDS response frame payload as sanitized UTF-8 text.
+pub fn decode_uds_response(resp: [u8]) -> str fails { preet_contract.IpcErr } {
+    validate_uds_payload(resp)?
+    let owned: Vec<u8> = Vec.with_capacity(resp.len())
+    for i in 0..resp.len() {
+        owned.push(resp[i])
+    }
+    let text = try {
+        std.text.from_utf8(owned)?
+    } catch {
+        _ => {
+            fail preet_contract.IpcErr {
+                kind: .MalformedFrame,
+                message: "uds response is not valid utf-8",
+            }
+        },
+    }
+    sanitize_output(text)
+}
+
+// Performs a single live POSIX UDS round-trip:
+// connect -> send_frame -> fixed 1 MiB recv_frame -> close.
+// Always closes the socket descriptor on error or normal completion.
+pub fn uds_exchange(
+    socket_path: str,
+    payload: [u8],
+) -> Vec<u8> needs { preet_daemon_uds_ffi.UdsC, std.mem.Arena } fails { preet_contract.IpcErr } {
+    if socket_path.trim().is_empty() {
+        fail preet_contract.IpcErr {
+            kind: .MalformedFrame,
+            message: "uds socket path is empty",
+        }
+    }
+    validate_uds_payload(payload)?
+
+    let fd = preet_daemon_uds_ffi.connect(socket_path)?
+    let resp = try {
+        preet_daemon_uds_ffi.send_frame(fd, payload)?
+        let recv_buf: Vec<u8> = Vec.with_capacity(MAX_UDS_FRAME_BYTES)
+        for _ in 0..MAX_UDS_FRAME_BYTES {
+            recv_buf.push(0u8)
+        }
+        let got_len = preet_daemon_uds_ffi.recv_frame(
+            fd,
+            mut recv_buf.items.slice_mut(0, MAX_UDS_FRAME_BYTES),
+        )?
+        if got_len == 0u64 {
+            fail preet_contract.IpcErr {
+                kind: .MalformedFrame,
+                message: "uds response frame is empty",
+            }
+        }
+        if got_len > MAX_UDS_FRAME_BYTES {
+            fail preet_contract.IpcErr {
+                kind: .FrameTooLarge,
+                message: "uds response frame exceeds 1 MiB limit",
+            }
+        }
+        let out: Vec<u8> = Vec.with_capacity(got_len)
+        for i in 0..got_len {
+            out.push(recv_buf[i])
+        }
+        out
+    } catch {
+        err => {
+            preet_daemon_uds_ffi.close(fd)
+            fail err
+        },
+    }
+    preet_daemon_uds_ffi.close(fd)
+    resp
+}
+
+// Local loopback descriptor describing where live UDS transport plugs in.
+pub fn loopback_transport_config() -> preet_daemon.TransportConfig {
+    preet_daemon.unix_transport_config(DEFAULT_LOOPBACK_DIR)
+}
+
+// Rejects any raw output containing obvious credential/token markers.
+// Never echoes secrets back on stdout or stderr.
+pub fn contains_secret_marker(text: str) -> bool {
+    text.contains("SAPISID")
+        || text.contains("APISID")
+        || text.contains("HSID")
+        || text.contains("SSID")
+        || text.contains("LOGIN_INFO")
+        || text.contains("po_token")
+        || text.contains("signature=")
+        || text.contains("Authorization:")
+        || text.contains("Cookie:")
+}
+
+pub fn format_parse_error(err: preet_contract.ParseErr) -> str {
+    if contains_secret_marker(err.message) || contains_secret_marker(err.field) {
+        return "error: invalid argument [redacted]"
+    }
+    if err.field == "command" && err.message.contains("=") {
+        return "error: unknown command [redacted]"
+    }
+    "error [${err.field}]: ${err.message}"
+}
+
+pub fn sanitize_output(text: str) -> str {
+    if contains_secret_marker(text) {
+        "[redacted]"
+    } else {
+        text.clone()
+    }
+}
+
+// Live POSIX UDS DaemonClient layer, enabled when PREET_SOCKET_PATH is set.
+pub layer DaemonClient.LiveUds: preet_cli.DaemonClient
+    needs { std.sys.Env, preet_daemon_uds_ffi.UdsC, std.mem.Arena }
+{
+    fn send_command(cmd: preet_cli.CliCommand) -> str fails { preet_contract.ParseErr } {
+        let sock_path = match resolve_socket_path(std.sys.Env.var(SOCKET_PATH_ENV)) {
+            .Some(p) => p,
+            .None => {
+                fail preet_contract.ParseErr {
+                    field: "ipc",
+                    message: "PREET_SOCKET_PATH is not set",
+                }
+            },
+        }
+        try {
+            let payload = encode_cli_command_payload(cmd)
+            let resp = uds_exchange(sock_path, payload.view_of())?
+            decode_uds_response(resp.view_of())?
+        } catch {
+            preet_contract.IpcErr { message, .. } => {
+                fail preet_contract.ParseErr {
+                    field: "ipc",
+                    message: sanitize_output(message),
+                }
+            },
+        }
+    }
+}
+
+// Thin loopback DaemonClient layer.
+// Validates transport policy and length-delimited frame round-trip using preet_daemon.
+pub layer DaemonClient.Loopback: preet_cli.DaemonClient {
+    fn send_command(cmd: preet_cli.CliCommand) -> str fails { preet_contract.ParseErr } {
+        let cfg = loopback_transport_config()
+        let ok_frame = try {
+            preet_daemon.validate_transport_config(cfg)?
+            let framed = encode_cli_command_frame(cmd)?
+            let _ = preet_daemon.unframe(framed.view_of())?
+            true
+        } catch {
+            preet_contract.IpcErr { message, .. } => {
+                fail preet_contract.ParseErr {
+                    field: "ipc",
+                    message: sanitize_output(message),
+                }
+            },
+        }
+        if !ok_frame {
+            fail preet_contract.ParseErr {
+                field: "ipc",
+                message: "loopback framing check failed",
+            }
+        }
+        match cmd {
+            preet_cli.CliCommand.Play => "ok: play",
+            preet_cli.CliCommand.Pause => "ok: pause",
+            preet_cli.CliCommand.Toggle => "ok: toggle",
+            preet_cli.CliCommand.Next => "ok: next",
+            preet_cli.CliCommand.Prev => "ok: prev",
+            preet_cli.CliCommand.SeekMs { pos_ms } => "ok: seek ${pos_ms}ms",
+            preet_cli.CliCommand.Volume { pct } => "ok: volume ${pct}%",
+            preet_cli.CliCommand.Status => "status: stopped | volume 100% | queue 0 | transport loopback",
+            preet_cli.CliCommand.QueueList => "queue: 0 items",
+            preet_cli.CliCommand.QueueClear => "ok: queue clear",
+            preet_cli.CliCommand.ThemeList => "themes: studio, paper, nocturne, sleeve, dynamic-bg, grayspin, annie, frotia, everforest-dark, daylight-paper",
+            preet_cli.CliCommand.ThemeGet => "theme: studio",
+            preet_cli.CliCommand.ThemeSet { id } => "ok: theme ${id}",
+            preet_cli.CliCommand.ThemePalette { id } => "ok: palette ${id}",
+            preet_cli.CliCommand.ShowSource => "source: none",
+            preet_cli.CliCommand.Replay { input } => "replay: ok: replay ${input.len()} bytes",
+            preet_cli.CliCommand.Probe => "probe: ok",
+            preet_cli.CliCommand.Version => "preet ${preet_cli.CLI_VERSION}",
+            preet_cli.CliCommand.Help => preet_cli.format_help(),
+        }
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> CliOutcome needs { preet_cli.DaemonClient } {
+    let cmd = try {
+        preet_cli.parse_args(args)?
+    } catch {
+        err => {
+            return CliOutcome {
+                exit_code: EXIT_USAGE,
+                stdout: "",
+                stderr: format_parse_error(err),
+            }
+        },
+    }
+    try {
+        let output = preet_cli.dispatch(cmd)?
+        CliOutcome {
+            exit_code: EXIT_OK,
+            stdout: sanitize_output(output),
+            stderr: "",
+        }
+    } catch {
+        err => {
+            let code = preet_cli.exit_code_for_error(err)
+            CliOutcome {
+                exit_code: code,
+                stdout: "",
+                stderr: format_parse_error(err),
+            }
+        },
+    }
+}
+
+// Executes parsed CLI arguments directly over a live POSIX UDS socket.
+pub fn run_cli_args_live(args: [str], sock_path: str) -> CliOutcome
+    needs { preet_daemon_uds_ffi.UdsC, std.mem.Arena }
+{
+    let cmd = try {
+        preet_cli.parse_args(args)?
+    } catch {
+        err => {
+            return CliOutcome {
+                exit_code: EXIT_USAGE,
+                stdout: "",
+                stderr: format_parse_error(err),
+            }
+        },
+    }
+    try {
+        let payload = encode_cli_command_payload(cmd)
+        let resp = uds_exchange(sock_path, payload.view_of())?
+        let output = decode_uds_response(resp.view_of())?
+        CliOutcome {
+            exit_code: EXIT_OK,
+            stdout: sanitize_output(output),
+            stderr: "",
+        }
+    } catch {
+        preet_contract.IpcErr { message, .. } => CliOutcome {
+            exit_code: EXIT_IPC_ERROR,
+            stdout: "",
+            stderr: "error [ipc]: ${sanitize_output(message)}",
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let sock_opt = resolve_socket_path(std.sys.Env.var(SOCKET_PATH_ENV))
+        let outcome = match sock_opt {
+            .Some(sock_path) => provide { preet_daemon_uds_ffi.UdsC, std.mem.Arena } {
+                run_cli_args_live(args.view_of(), sock_path)
+            },
+            .None => provide { DaemonClient.Loopback } {
+                run_cli_args(args.view_of())
+            },
+        }
+        let io_ok = try {
+            if !outcome.stdout.is_empty() {
+                std.sys.Stdio.write_out("${outcome.stdout}\n")?
+            }
+            if !outcome.stderr.is_empty() {
+                std.sys.Stdio.eprintln(outcome.stderr)
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if io_ok {
+            outcome.exit_code
+        } else {
+            EXIT_IPC_ERROR
+        }
+    }
+}

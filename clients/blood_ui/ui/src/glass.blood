@@ -1,0 +1,237 @@
+namespace preet_blood_ui;
+
+// 7-material glass pyramid matching Preet's locked visual architecture.
+// Nested translucent panels and blur inside virtual lists are forbidden.
+@derive(Copy, Eq, Show)
+pub enum GlassLayer {
+    AmbientField,
+    WindowChrome,
+    NavRail,
+    Dock,
+    MiniPlayer,
+    Queue,
+    OverlaySheet,
+    ContextMenu,
+    ModalDialog,
+}
+
+@derive(Copy)
+pub struct GlassStyle {
+    pub layer: GlassLayer,
+    pub alpha: f32,
+    pub blur_dp: f32,
+    pub frost_active: bool,
+    pub opaque_fallback: bool,
+    pub hairline_width_dp: f32,
+    pub specular_hairline: bool,
+}
+
+// Guard descriptor for virtual list rows and album tiles.
+// Invariant: blur_dp == 0.0 and nested_translucent == false.
+@derive(Copy)
+pub struct VirtualListSurface {
+    pub blur_dp: f32,
+    pub nested_translucent: bool,
+}
+
+// Astra Studio Tier B Kawarp defaults.
+pub const KAWARP_BROWSE_MIX: f32 = 0.18
+pub const KAWARP_IMMERSIVE_MIX: f32 = 0.80
+pub const KAWARP_ZOOM: f32 = 1.42
+pub const KAWARP_WARP: f32 = 0.105
+pub const KAWARP_SAT: f32 = 1.12
+pub const KAWARP_MAX_PULSE: f32 = 0.030
+pub const KAWARP_DITHER: f32 = 0.70
+pub const KAWARP_CROSSFADE_MS: u32 = 820
+
+pub const TIER_B_LANDSCAPE_W: u32 = 96
+pub const TIER_B_LANDSCAPE_H: u32 = 54
+pub const TIER_B_PORTRAIT_W: u32 = 54
+pub const TIER_B_PORTRAIT_H: u32 = 96
+pub const TIER_B_PLAYBACK_MAX_HZ: u32 = 12
+pub const TIER_B_BROWSE_MAX_HZ: u32 = 6
+
+@derive(Copy, Eq, Show)
+pub enum KawarpOrientation {
+    Landscape,
+    Portrait,
+}
+
+@derive(Copy, Eq, Show)
+pub enum KawarpSurfaceMode {
+    Browse,
+    Immersive,
+}
+
+@derive(Copy)
+pub struct KawarpTierBState {
+    pub width: u32,
+    pub height: u32,
+    pub target_hz: u32,
+    pub animating: bool,
+    pub browse_mix: f32,
+    pub immersive_mix: f32,
+    pub zoom: f32,
+    pub warp: f32,
+    pub sat: f32,
+    pub pulse: f32,
+    pub dither: f32,
+    pub crossfade_ms: u32,
+}
+
+pub fn glass_pyramid() -> [GlassLayer; 7] {
+    [
+        .WindowChrome,
+        .NavRail,
+        .Dock,
+        .MiniPlayer,
+        .Queue,
+        .ContextMenu,
+        .ModalDialog,
+    ]
+}
+
+pub fn virtual_list_surface() -> VirtualListSurface {
+    VirtualListSurface {
+        blur_dp: 0.0,
+        nested_translucent: false,
+    }
+}
+
+pub fn is_virtual_list_surface_safe(surface: VirtualListSurface) -> bool {
+    surface.blur_dp == 0.0 && !surface.nested_translucent
+}
+
+pub fn guard_virtual_list_surface(_surface: VirtualListSurface) -> VirtualListSurface {
+    virtual_list_surface()
+}
+
+pub fn layer_blur_dp(layer: GlassLayer) -> f32 {
+    match layer {
+        .AmbientField => 0.0,
+        .WindowChrome => 16.0,
+        .NavRail => 18.0,
+        .Dock => 24.0,
+        .MiniPlayer => 20.0,
+        .Queue => 24.0,
+        .OverlaySheet => 24.0,
+        .ContextMenu => 20.0,
+        .ModalDialog => 24.0,
+    }
+}
+
+/// Studio dark/light tint alpha table per material role.
+pub fn layer_studio_tint(layer: GlassLayer, dark: bool) -> f32 {
+    if dark {
+        match layer {
+            .AmbientField => 0.50,
+            .WindowChrome => 0.64,
+            .NavRail => 0.72,
+            .Dock => 0.68,
+            .MiniPlayer => 0.74,
+            .Queue => 0.82,
+            .OverlaySheet => 0.82,
+            .ContextMenu => 0.84,
+            .ModalDialog => 0.88,
+        }
+    } else {
+        match layer {
+            .AmbientField => 0.50,
+            .WindowChrome => 0.72,
+            .NavRail => 0.80,
+            .Dock => 0.76,
+            .MiniPlayer => 0.82,
+            .Queue => 0.88,
+            .OverlaySheet => 0.88,
+            .ContextMenu => 0.90,
+            .ModalDialog => 0.92,
+        }
+    }
+}
+
+/// Resolves a glass material for the given pyramid layer.
+/// When frost is unavailable or reduced_transparency is active, alpha is
+/// clamped into the opaque-friendly 0.90..=0.98 fallback band and blur_dp is 0.0.
+pub fn resolve_glass_style(
+    layer: GlassLayer,
+    has_frost: bool,
+    reduced_transparency: bool,
+    base_alpha: f32,
+) -> GlassStyle {
+    let frost_active = has_frost && !reduced_transparency
+    let alpha = preet_blood_ui_platform.glass_tint_alpha(frost_active, base_alpha)
+    let blur_dp = if frost_active {
+        layer_blur_dp(layer)
+    } else {
+        0.0
+    }
+    let has_hairline = layer != .AmbientField
+    GlassStyle {
+        layer,
+        alpha,
+        blur_dp,
+        frost_active,
+        opaque_fallback: !frost_active,
+        hairline_width_dp: if has_hairline { 1.0 } else { 0.0 },
+        specular_hairline: has_hairline,
+    }
+}
+
+/// Theme-aware glass resolution honoring `glass_enabled`.
+/// Paper (`glass_enabled == false`) always disables frost (zero blur, 0.90..=0.98
+/// fallback opacity, 1px specular hairline).
+pub fn resolve_layer_glass_style(
+    layer: GlassLayer,
+    glass_enabled: bool,
+    has_frost: bool,
+    reduced_transparency: bool,
+    base_alpha: f32,
+) -> GlassStyle {
+    resolve_glass_style(layer, glass_enabled && has_frost, reduced_transparency, base_alpha)
+}
+
+/// Resolves Tier B Kawarp prepared-texture parameters and motion cadence.
+/// Stops continuous motion when paused, hidden, reduced_motion is active,
+/// or video is being displayed.
+pub fn resolve_kawarp_tier_b(
+    orientation: KawarpOrientation,
+    mode: KawarpSurfaceMode,
+    is_playing: bool,
+    is_visible: bool,
+    reduced_motion: bool,
+    displaying_video: bool,
+    requested_pulse: f32,
+) -> KawarpTierBState {
+    let width: u32 = match orientation {
+        .Landscape => TIER_B_LANDSCAPE_W,
+        .Portrait => TIER_B_PORTRAIT_W,
+    }
+    let height: u32 = match orientation {
+        .Landscape => TIER_B_LANDSCAPE_H,
+        .Portrait => TIER_B_PORTRAIT_H,
+    }
+    let animating = is_playing && is_visible && !reduced_motion && !displaying_video
+    let target_hz: u32 = if !animating {
+        0
+    } else {
+        match mode {
+            .Immersive => TIER_B_PLAYBACK_MAX_HZ,
+            .Browse => TIER_B_BROWSE_MAX_HZ,
+        }
+    }
+    let pulse = std.f32.clamp(requested_pulse, 0.0, KAWARP_MAX_PULSE)
+    KawarpTierBState {
+        width,
+        height,
+        target_hz,
+        animating,
+        browse_mix: KAWARP_BROWSE_MIX,
+        immersive_mix: KAWARP_IMMERSIVE_MIX,
+        zoom: KAWARP_ZOOM,
+        warp: KAWARP_WARP,
+        sat: KAWARP_SAT,
+        pulse,
+        dither: KAWARP_DITHER,
+        crossfade_ms: KAWARP_CROSSFADE_MS,
+    }
+}

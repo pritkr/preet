@@ -1,0 +1,396 @@
+namespace preet_features;
+
+pub struct ImportEntry {
+    pub title: str,
+    pub feed_url: str,
+}
+
+pub struct ImportPreview {
+    pub entries: Vec<ImportEntry>,
+    pub duplicate_count: u64,
+}
+
+@derive(Copy, Eq)
+pub enum ImportFormat {
+    Opml,
+    NewPipe,
+}
+
+priv fn parse_err(field: str, message: str) -> preet_contract.ParseErr {
+    preet_contract.ParseErr {
+        field: field.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn take_until_url_delim(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 47 || b == 63 || b == 35 || b == 38 || b == 32 || b == 9 || b == 10 || b == 13 {
+            break
+        }
+        i = i + 1
+    }
+    if i == 0 {
+        return ""
+    }
+    s[0..i].clone()
+}
+
+// Canonicalizes YouTube channel/feed URLs to one channel key so feed, channel,
+// and NewPipe URL variants dedupe; other URLs dedupe by trimmed value.
+priv fn normalize_feed_key(url: str) -> str {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let channel_id_marker = "channel_id="
+    let id_idx = trimmed.find(channel_id_marker) catch {
+        NotFound { .. } => std.u64.MAX,
+    }
+    if id_idx != std.u64.MAX {
+        let start = id_idx + channel_id_marker.len()
+        if start < trimmed.len() {
+            let id = take_until_url_delim(trimmed[start..trimmed.len()])
+            if !id.is_empty() {
+                let key = "yt:channel:"
+                key.push(id)
+                return key
+            }
+        }
+    }
+    let channel_marker = "/channel/"
+    let path_idx = trimmed.find(channel_marker) catch {
+        NotFound { .. } => std.u64.MAX,
+    }
+    if path_idx != std.u64.MAX {
+        let start = path_idx + channel_marker.len()
+        if start < trimmed.len() {
+            let id = take_until_url_delim(trimmed[start..trimmed.len()])
+            if !id.is_empty() {
+                let key = "yt:channel:"
+                key.push(id)
+                return key
+            }
+        }
+    }
+    trimmed
+}
+
+pub fn dedupe_entries(raw: [ImportEntry]) -> ImportPreview {
+    let seen: std.Set<str> = std.Set.new()
+    let entries: Vec<ImportEntry> = []
+    let duplicate_count: u64 = 0
+    for item in raw {
+        let key = normalize_feed_key(item.feed_url)
+        if key.is_empty() {
+            continue
+        }
+        if !seen.insert(key) {
+            duplicate_count += 1
+            continue
+        }
+        entries.push(ImportEntry {
+            title: item.title.trim(),
+            feed_url: item.feed_url.trim(),
+        })
+    }
+    ImportPreview {
+        entries: entries,
+        duplicate_count: duplicate_count,
+    }
+}
+
+pub fn parse_opml_preview(xml: str) -> ImportPreview {
+    let raw: Vec<ImportEntry> = []
+    for line in xml.lines() {
+        let trimmed = line.trim()
+        if !trimmed.contains("<outline") {
+            continue
+        }
+        let url = extract_attr(trimmed, "xmlUrl")
+        if url.is_empty() {
+            continue
+        }
+        let title = extract_attr(trimmed, "title")
+        let fallback_title = if title.is_empty() { extract_attr(trimmed, "text") } else { title }
+        let final_title = if fallback_title.is_empty() { url.clone() } else { fallback_title }
+        raw.push(ImportEntry {
+            title: final_title,
+            feed_url: url,
+        })
+    }
+    dedupe_entries(raw.view_of())
+}
+
+priv fn extract_attr(line: str, name: str) -> str {
+    let needle = "$name=\""
+    let start = line.find(needle) catch {
+        NotFound { .. } => return "",
+    }
+    let val_start = start + needle.len()
+    if val_start >= line.len() {
+        return ""
+    }
+    let tail = line[val_start..line.len()]
+    let end = tail.find("\"") catch {
+        NotFound { .. } => return "",
+    }
+    tail[0..end].trim()
+}
+
+
+/// Strictly parses an OPML subscription export into a deduplicated preview.
+/// Malformed root/tags/attributes return typed `ParseErr` failures and never trap.
+pub fn parse_opml_preview_checked(xml: str) -> ImportPreview fails { preet_contract.ParseErr } {
+    let trimmed = xml.trim()
+    if trimmed.is_empty() {
+        fail parse_err("opml", "empty OPML payload")
+    }
+    let open_needle = "<outline"
+    let close_needle = "</outline"
+    if !trimmed.contains("<opml") || !trimmed.contains("</opml>") {
+        fail parse_err("opml", "missing OPML root element")
+    }
+    let raw: Vec<ImportEntry> = []
+    let n = trimmed.len()
+    let pos: u64 = 0
+    let depth: u64 = 0
+    while pos < n {
+        let next_open = trimmed.find_from("<", pos) catch {
+            NotFound { .. } => break,
+        }
+        let rest = trimmed[next_open..n]
+        if rest.starts_with(close_needle) {
+            let after = next_open + close_needle.len()
+            if after < n && (is_xml_space(trimmed.byte(after)) || trimmed.byte(after) == 62) {
+                let close_end = trimmed.find_from(">", after) catch {
+                    NotFound { .. } => fail parse_err("outline", "unterminated closing outline tag"),
+                }
+                if depth == 0 {
+                    fail parse_err("outline", "unmatched closing outline tag")
+                }
+                depth = depth - 1
+                pos = close_end + 1
+                continue
+            }
+        }
+        if rest.starts_with(open_needle) {
+            let after = next_open + open_needle.len()
+            let valid_start = after < n && (is_xml_space(trimmed.byte(after)) || trimmed.byte(after) == 47 || trimmed.byte(after) == 62)
+            if valid_start {
+                let tag_end = find_tag_end(trimmed, next_open)?
+                let tag = trimmed[next_open..tag_end]
+                let self_closing = is_self_closing_tag(tag)
+                let url_opt = extract_attr_strict(tag, "xmlUrl")?
+                if url_opt.is_none() && tag.contains("xmlUrl") {
+                    fail parse_err("xmlUrl", "malformed xmlUrl attribute")
+                }
+                let title_opt = extract_attr_strict(tag, "title")?
+                let text_opt = extract_attr_strict(tag, "text")?
+                if !self_closing {
+                    depth = depth + 1
+                }
+                match url_opt {
+                    .Some(url) => {
+                        let clean_url = url.trim()
+                        if clean_url.is_empty() {
+                            fail parse_err("xmlUrl", "outline feed url must not be empty")
+                        }
+                        let title = match title_opt {
+                            .Some(t) => t.trim(),
+                            .None => "",
+                        }
+                        let fallback = if title.is_empty() {
+                            match text_opt {
+                                .Some(t) => t.trim(),
+                                .None => "",
+                            }
+                        } else {
+                            title
+                        }
+                        let final_title = if fallback.is_empty() { clean_url.clone() } else { fallback.clone() }
+                        raw.push(ImportEntry {
+                            title: final_title,
+                            feed_url: clean_url.clone(),
+                        })
+                    },
+                    .None => {
+                        if self_closing {
+                            fail parse_err("xmlUrl", "outline entry missing xmlUrl")
+                        }
+                    },
+                }
+                pos = tag_end
+                continue
+            }
+        }
+        pos = next_open + 1
+    }
+    if depth != 0 {
+        fail parse_err("outline", "unclosed outline tag")
+    }
+    dedupe_entries(raw.view_of())
+}
+
+priv fn is_xml_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn is_self_closing_tag(tag: str) -> bool {
+    let n = tag.len()
+    if n == 0 {
+        return false
+    }
+    if tag.byte(n - 1) != 62 {
+        return false
+    }
+    let i = n - 1
+    while i > 0 {
+        i = i - 1
+        let b = tag.byte(i)
+        if is_xml_space(b) {
+            continue
+        }
+        return b == 47
+    }
+    false
+}
+
+priv fn find_tag_end(xml: str, start: u64) -> u64 fails { preet_contract.ParseErr } {
+    let n = xml.len()
+    let i = start + 1
+    let quote: u8 = 0
+    while i < n {
+        let b = xml.byte(i)
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+            }
+        } else if b == 34 || b == 39 {
+            quote = b
+        } else if b == 62 {
+            return i + 1
+        }
+        i = i + 1
+    }
+    fail parse_err("outline", "unterminated XML tag")
+}
+
+priv fn extract_attr_strict(tag: str, name: str) -> Option<str> fails { preet_contract.ParseErr } {
+    let needle = "${name}="
+    let n = tag.len()
+    let search: u64 = 0
+    while search < n {
+        let idx = tag.find_from(needle, search) catch {
+            NotFound { .. } => return .None,
+        }
+        let boundary_ok = idx == 0 || is_xml_space(tag.byte(idx - 1)) || tag.byte(idx - 1) == 60
+        if !boundary_ok {
+            search = idx + needle.len()
+            continue
+        }
+        let value_start = idx + needle.len()
+        if value_start >= n {
+            fail parse_err(name, "missing attribute value")
+        }
+        let quote = tag.byte(value_start)
+        if quote != 34 && quote != 39 {
+            fail parse_err(name, "attribute value must be quoted")
+        }
+        let end = value_start + 1
+        while end < n && tag.byte(end) != quote {
+            end = end + 1
+        }
+        if end >= n {
+            fail parse_err(name, "unterminated attribute quote")
+        }
+        return .Some(tag[value_start + 1..end].trim())
+    }
+    .None
+}
+
+/// Strictly parses NewPipe subscriptions JSON into a deduplicated preview.
+/// Malformed JSON or entries return typed `ParseErr` failures and never trap.
+pub fn parse_newpipe_preview(json: str) -> ImportPreview fails { preet_contract.ParseErr } {
+    let trimmed = json.trim()
+    if trimmed.is_empty() {
+        fail parse_err("newpipe", "empty NewPipe payload")
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let probe = std.json.Cursor.new(bytes.view_of())
+    probe.skip_value() catch {
+        std.json.Bad { .. } => fail parse_err("$", "malformed NewPipe JSON"),
+    }
+    if !probe.at_end() {
+        fail parse_err("$", "trailing data after NewPipe JSON root")
+    }
+    let root = std.json.Cursor.new(bytes.view_of())
+    let subs = root.field("subscriptions") catch {
+        std.json.Bad { .. } => fail parse_err("subscriptions", "missing subscriptions array"),
+    }
+    let raw: Vec<ImportEntry> = []
+    loop (it = subs) {
+        let step = it.next_elem() catch {
+            std.json.Bad { .. } => fail parse_err("subscriptions", "subscriptions must be an array"),
+        }
+        match step {
+            .Some(elem) => {
+                let url = read_json_str(elem, "url")?
+                let clean_url = url.trim()
+                if clean_url.is_empty() {
+                    fail parse_err("url", "subscription url must not be empty")
+                }
+                let title = match elem.opt_field("name") catch {
+                    std.json.Bad { .. } => fail parse_err("name", "invalid subscription name field"),
+                } {
+                    .Some(name_node) => name_node.as_str() catch {
+                        std.json.Bad { .. } => fail parse_err("name", "subscription name must be a string"),
+                    },
+                    .None => clean_url.clone(),
+                }
+                let clean_title = title.trim()
+                let final_title = if clean_title.is_empty() { clean_url.clone() } else { clean_title.clone() }
+                raw.push(ImportEntry {
+                    title: final_title,
+                    feed_url: clean_url.clone(),
+                })
+                continue(it)
+            },
+            .None => break,
+        }
+    }
+    dedupe_entries(raw.view_of())
+}
+
+priv fn read_json_str(node: std.json.Cursor, field_name: str) -> str fails { preet_contract.ParseErr } {
+    let field_node = node.field(field_name) catch {
+        std.json.Bad { .. } => fail parse_err(field_name, "missing or invalid JSON field"),
+    }
+    field_node.as_str() catch {
+        std.json.Bad { .. } => fail parse_err(field_name, "expected string field"),
+    }
+}
+
+/// Parses an import preview for the requested format; malformed input is a typed failure.
+pub fn parse_import_preview(raw: str, format: ImportFormat) -> ImportPreview fails { preet_contract.ParseErr } {
+    match format {
+        .Opml => parse_opml_preview_checked(raw)?,
+        .NewPipe => parse_newpipe_preview(raw)?,
+    }
+}
+
+/// Detects OPML vs NewPipe JSON and parses a strict, deduplicated preview.
+pub fn parse_import_preview_auto(raw: str) -> ImportPreview fails { preet_contract.ParseErr } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail parse_err("import", "empty import payload")
+    }
+    if trimmed.starts_with("{") {
+        parse_newpipe_preview(trimmed)?
+    } else {
+        parse_opml_preview_checked(trimmed)?
+    }
+}

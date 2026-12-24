@@ -1,0 +1,586 @@
+namespace preet_http;
+
+@derive(Copy, Eq)
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+pub struct Cookie {
+    pub name: str,
+    pub value: str,
+    pub domain: str,
+    pub host_only: bool,
+    pub path: str,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: SameSite,
+    pub expires_at: Option<i64>,
+}
+
+pub struct CookieStore {
+    pub entries: Vec<Cookie>,
+}
+
+pub fn CookieStore.new() -> CookieStore {
+    CookieStore { entries: [] }
+}
+
+pub fn CookieStore.len(store: CookieStore) -> u64 {
+    store.entries.len()
+}
+
+pub fn CookieStore.clear(mut store: CookieStore) {
+    store.entries.clear()
+}
+
+// Consume sensitive draft cookie text and return an owned empty string so
+// callers clear held state after submit/cancel/dismiss:
+//   draft = clear_cookie_draft(move draft)
+pub fn clear_cookie_draft(move _draft: str) -> str {
+    ""
+}
+
+fn normalize_domain(raw: str) -> str {
+    let trimmed = to_ascii_lower(raw.trim())
+    if trimmed.starts_with(".") {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+}
+
+// RFC 6265 §5.1.3 domain-match.
+pub fn domain_matches(request_host: str, cookie_domain: str, host_only: bool) -> bool {
+    let host = to_ascii_lower(request_host.trim())
+    let dom = normalize_domain(cookie_domain)
+    if host.is_empty() || dom.is_empty() {
+        return false
+    }
+    if host == dom {
+        return true
+    }
+    if host_only {
+        return false
+    }
+    if host.len() <= dom.len() {
+        return false
+    }
+    let prefix_len = host.len() - dom.len()
+    host.ends_with(dom) && host.byte(prefix_len - 1) == 46
+}
+
+// Reject setting a Domain attribute that does not domain-match the request host.
+// Also prevents setting a bare TLD/single-label domain cookie.
+fn valid_cookie_domain(request_host: str, cookie_domain: str) -> bool {
+    let dom = normalize_domain(cookie_domain)
+    if dom.is_empty() || !dom.contains(".") {
+        return false
+    }
+    domain_matches(request_host, dom, false)
+}
+
+// RFC 6265 §5.1.4 default-path calculation.
+pub fn default_path(uri_path: str) -> str {
+    if uri_path.is_empty() || uri_path.byte(0) != 47 {
+        return "/"
+    }
+    let last_slash = loop (i: u64 = 0, last: i64 = -1) {
+        if i >= uri_path.len() {
+            break last
+        }
+        let next_last = if uri_path.byte(i) == 47 { i.to_i64() } else { last }
+        continue(i + 1, next_last)
+    }
+    if last_slash <= 0 {
+        return "/"
+    }
+    uri_path[0..last_slash.to_u64()].clone()
+}
+
+// RFC 6265 §5.1.4 path-match.
+pub fn path_matches(request_path: str, cookie_path: str) -> bool {
+    if request_path == cookie_path {
+        return true
+    }
+    if request_path.starts_with(cookie_path) {
+        if cookie_path.ends_with("/") {
+            return true
+        }
+        if request_path.len() > cookie_path.len() && request_path.byte(cookie_path.len()) == 47 {
+            return true
+        }
+    }
+    false
+}
+
+fn is_expired(cookie: Cookie, now_epoch_s: i64) -> bool {
+    match cookie.expires_at {
+        .Some(ts) => ts <= now_epoch_s,
+        .None => false,
+    }
+}
+
+fn same_cookie_identity(a: Cookie, b: Cookie) -> bool {
+    a.name == b.name && a.domain == b.domain && a.path == b.path
+}
+
+// Remove any cookie matching (name, domain, path) and any expired cookies.
+fn remove_matching(mut store: CookieStore, name: str, domain: str, path: str, now_epoch_s: i64) {
+    let kept: Vec<Cookie> = []
+    for c in store.entries {
+        let match_id = c.name == name && c.domain == domain && c.path == path
+        if !match_id && !is_expired(c, now_epoch_s) {
+            kept.push(c.clone())
+        }
+    }
+    store.entries = kept
+}
+
+// Parse a single Set-Cookie header value according to RFC 6265 §5.2–5.3.
+// Honors Domain, Path, Secure, HttpOnly, SameSite, Expires, and Max-Age
+// (Max-Age takes precedence over Expires; Max-Age <= 0 deletes the cookie).
+pub fn set_cookie_header(
+    mut store: CookieStore,
+    request_host: str,
+    request_path: str,
+    is_https: bool,
+    header_value: str,
+    now_epoch_s: i64,
+) -> bool {
+    let parts = header_value.split(";")
+    if parts.is_empty() {
+        return false
+    }
+    let name_val = parts[0].trim()
+    let eq_idx = name_val.find("=") catch { NotFound => return false }
+    let name = name_val[0..eq_idx].trim()
+    let value = name_val[(eq_idx + 1)..name_val.len()].trim()
+    if name.is_empty() {
+        return false
+    }
+
+    let req_host = to_ascii_lower(request_host.trim())
+    if req_host.is_empty() {
+        return false
+    }
+
+    let domain = req_host.clone()
+    let host_only = true
+    let has_domain_attr = false
+    let path = default_path(request_path)
+    let secure = false
+    let http_only = false
+    let same_site = SameSite.Lax
+    let has_max_age = false
+    let max_age_s: i64 = 0
+    let expires_attr: Option<i64> = Option.None
+
+    for i in 1..parts.len() {
+        let raw_attr = parts[i].trim()
+        if raw_attr.is_empty() {
+            continue
+        }
+        let attr_eq = raw_attr.find("=") catch { NotFound => raw_attr.len() }
+        let attr_name = to_ascii_lower(raw_attr[0..attr_eq].trim())
+        let attr_val = if attr_eq < raw_attr.len() {
+            raw_attr[(attr_eq + 1)..raw_attr.len()].trim()
+        } else {
+            ""
+        }
+
+        if attr_name == "domain" {
+            has_domain_attr = true
+            if !attr_val.is_empty() {
+                if !valid_cookie_domain(req_host, attr_val) {
+                    return false
+                }
+                domain = normalize_domain(attr_val)
+                host_only = false
+            }
+        } else if attr_name == "path" {
+            if !attr_val.is_empty() && attr_val.byte(0) == 47 {
+                path = attr_val.clone()
+            } else {
+                path = default_path(request_path)
+            }
+        } else if attr_name == "secure" {
+            secure = true
+        } else if attr_name == "httponly" {
+            http_only = true
+        } else if attr_name == "samesite" {
+            let ss = to_ascii_lower(attr_val)
+            if ss == "strict" {
+                same_site = SameSite.Strict
+            } else if ss == "none" {
+                same_site = SameSite.None
+            } else {
+                same_site = SameSite.Lax
+            }
+        } else if attr_name == "max-age" {
+            let parsed = std.num.parse_i64(attr_val) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+            has_max_age = true
+            max_age_s = parsed
+        } else if attr_name == "expires" {
+            let parsed_exp = parse_http_date_epoch(attr_val)
+            if parsed_exp is .Some(ts) {
+                expires_attr = Option.Some(ts)
+            }
+        }
+    }
+
+    // __Secure- prefix requires Secure attribute and HTTPS origin.
+    if name.starts_with("__Secure-") && (!secure || !is_https) {
+        return false
+    }
+    // __Host- prefix requires Secure attribute, HTTPS origin, no Domain attribute, and Path=/.
+    if name.starts_with("__Host-") && (!secure || !is_https || has_domain_attr || path != "/") {
+        return false
+    }
+    // SameSite=None requires Secure attribute per modern RFC 6265bis.
+    if same_site == SameSite.None && !secure {
+        return false
+    }
+
+    // Max-Age takes precedence over Expires; Max-Age <= 0 deletes immediately.
+    let final_expires: Option<i64> = if has_max_age {
+        if max_age_s <= 0 {
+            remove_matching(mut store, name, domain, path, now_epoch_s)
+            return true
+        }
+        Option.Some(now_epoch_s + max_age_s)
+    } else {
+        expires_attr
+    }
+
+    // Remove existing cookie with same identity before inserting (or deleting if expired).
+    remove_matching(mut store, name, domain, path, now_epoch_s)
+
+    if final_expires is .Some(ts) && ts <= now_epoch_s {
+        return true
+    }
+
+    store.entries.push(Cookie {
+        name: name.clone(),
+        value: value.clone(),
+        domain,
+        host_only,
+        path,
+        secure,
+        http_only,
+        same_site,
+        expires_at: final_expires,
+    })
+    true
+}
+
+// Return matching cookies for a request in RFC 6265 §5.4 order (longer path first).
+pub fn cookies_for_request(
+    store: CookieStore,
+    request_host: str,
+    request_path: str,
+    is_https: bool,
+    is_cross_site: bool,
+    now_epoch_s: i64,
+) -> Vec<Cookie> {
+    let matched: Vec<Cookie> = []
+    for c in store.entries {
+        if is_expired(c, now_epoch_s) {
+            continue
+        }
+        if c.secure && !is_https {
+            continue
+        }
+        if is_cross_site && c.same_site != SameSite.None {
+            continue
+        }
+        if !domain_matches(request_host, c.domain, c.host_only) {
+            continue
+        }
+        if !path_matches(request_path, c.path) {
+            continue
+        }
+        matched.push(c.clone())
+    }
+    // RFC 6265 §5.4: cookies with longer paths are listed before shorter paths.
+    // Stable insertion sort preserves relative order for equal-length paths.
+    for i in 1..matched.len() {
+        let j = i
+        while j > 0 && matched[j].path.len() > matched[j - 1].path.len() {
+            let tmp = matched[j - 1].clone()
+            matched[j - 1] = matched[j].clone()
+            matched[j] = tmp
+            j = j - 1
+        }
+    }
+    matched
+}
+
+// Format the Cookie request header ("a=1; b=2") for the given request scope.
+pub fn build_cookie_header(
+    store: CookieStore,
+    request_host: str,
+    request_path: str,
+    is_https: bool,
+    is_cross_site: bool,
+    now_epoch_s: i64,
+) -> str {
+    let matched = cookies_for_request(
+        store,
+        request_host,
+        request_path,
+        is_https,
+        is_cross_site,
+        now_epoch_s,
+    )
+    if matched.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..matched.len() {
+        if i > 0 {
+            out.push_str("; ")
+        }
+        out.push_str(matched[i].name)
+        out.push_str("=")
+        out.push_str(matched[i].value)
+    }
+    out.to_str() catch { std.Malformed { .. } => return "" }
+}
+
+// Lookup a single non-expired cookie visible to the given HTTPS host/path.
+pub fn find_cookie_value(
+    store: CookieStore,
+    request_host: str,
+    request_path: str,
+    name: str,
+    now_epoch_s: i64,
+) -> Option<str> {
+    let matched = cookies_for_request(store, request_host, request_path, true, false, now_epoch_s)
+    for c in matched {
+        if c.name == name && !c.value.is_empty() {
+            return Option.Some(c.value.clone())
+        }
+    }
+    Option.None
+}
+
+// Canonical single session validator used across Preet.
+// Requires BOTH a non-empty SAPISID-family cookie AND a non-empty SID-family cookie
+// visible on the target host.
+pub fn has_valid_session(store: CookieStore, host: str, now_epoch_s: i64) -> bool {
+    let has_sapisid =
+        find_cookie_value(store, host, "/", "SAPISID", now_epoch_s).is_some()
+        || find_cookie_value(store, host, "/", "__Secure-3PAPISID", now_epoch_s).is_some()
+        || find_cookie_value(store, host, "/", "__Secure-1PAPISID", now_epoch_s).is_some()
+    let has_sid =
+        find_cookie_value(store, host, "/", "SID", now_epoch_s).is_some()
+        || find_cookie_value(store, host, "/", "__Secure-3PSID", now_epoch_s).is_some()
+        || find_cookie_value(store, host, "/", "__Secure-1PSID", now_epoch_s).is_some()
+    has_sapisid && has_sid
+}
+
+// Minimal HTTP-date (IMF-fixdate) parser returning Unix epoch seconds.
+// Example: "Wed, 21 Oct 2015 07:28:00 GMT"
+pub fn parse_http_date_epoch(raw: str) -> Option<i64> {
+    let trimmed = raw.trim()
+    let comma = trimmed.find(",") catch { NotFound => return Option.None }
+    let after = trimmed[(comma + 1)..trimmed.len()].trim()
+    let tokens = after.split(" ")
+    if tokens.len() < 4 {
+        return Option.None
+    }
+    let day = std.num.parse_i64(tokens[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return Option.None }
+    let month = parse_month_abbrev(tokens[1])
+    if month == 0 {
+        return Option.None
+    }
+    let year = std.num.parse_i64(tokens[2]) catch { std.Malformed { .. } | std.Overflow { .. } => return Option.None }
+    let hms = tokens[3].split(":")
+    if hms.len() != 3 {
+        return Option.None
+    }
+    let hour = std.num.parse_i64(hms[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return Option.None }
+    let minute = std.num.parse_i64(hms[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return Option.None }
+    let second = std.num.parse_i64(hms[2]) catch { std.Malformed { .. } | std.Overflow { .. } => return Option.None }
+    if year < 1970 || day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 {
+        return Option.None
+    }
+    let days = days_from_civil(year, month, day)
+    Option.Some(days * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+fn parse_month_abbrev(m: str) -> i64 {
+    let lm = to_ascii_lower(m)
+    if lm == "jan" { 1 }
+    else if lm == "feb" { 2 }
+    else if lm == "mar" { 3 }
+    else if lm == "apr" { 4 }
+    else if lm == "may" { 5 }
+    else if lm == "jun" { 6 }
+    else if lm == "jul" { 7 }
+    else if lm == "aug" { 8 }
+    else if lm == "sep" { 9 }
+    else if lm == "oct" { 10 }
+    else if lm == "nov" { 11 }
+    else if lm == "dec" { 12 }
+    else { 0 }
+}
+
+// Howard Hinnant's civil-from/to-days algorithm (epoch = 1970-01-01).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y_adj = if m <= 2 { y - 1 } else { y }
+    let era = if y_adj >= 0 { y_adj / 400 } else { (y_adj - 399) / 400 }
+    let yoe = y_adj - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+// --- Pure-Blood SHA-1 for canonical SAPISIDHASH ---
+
+fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32 - n))
+}
+
+fn add_u32_wrap(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 4294967295).to_u32()
+}
+
+fn read_be_u32(data: [u8], offset: u64) -> u32 {
+    (data[offset].to_u32() << 24)
+        | (data[offset + 1].to_u32() << 16)
+        | (data[offset + 2].to_u32() << 8)
+        | data[offset + 3].to_u32()
+}
+
+fn push_hex_u32(mut out: std.bytes.Bytes, v: u32) {
+    let hex = "0123456789abcdef"
+    for shift_i in 0..8 {
+        let shift = (28 - shift_i * 4).to_u32()
+        let nibble = ((v >> shift) & 15).to_u64()
+        out.push_byte(hex.byte(nibble))
+    }
+}
+
+pub fn sha1_hex(input: str) -> str {
+    let bit_len = input.len() * 8
+    let buf = std.bytes.Bytes.with_capacity(input.len() + 72)
+    buf.push_str(input)
+    buf.push_byte(128)
+    while (buf.len() % 64) != 56 {
+        buf.push_byte(0)
+    }
+    buf.push_u64_be(bit_len)
+
+    let data = buf.view_of()
+    let h0: u32 = 1732584193
+    let h1: u32 = 4023233417
+    let h2: u32 = 2562383102
+    let h3: u32 = 271733878
+    let h4: u32 = 3285377520
+
+    let w: Vec<u32> = Vec.with_capacity(80)
+    for _ in 0..80 {
+        w.push(0)
+    }
+
+    let offset: u64 = 0
+    while offset < data.len() {
+        for i in 0..16 {
+            w[i] = read_be_u32(data, offset + i * 4)
+        }
+        for i in 16..80 {
+            w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+        }
+
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+
+        for i in 0..80 {
+            let f: u32 = if i < 20 {
+                (b & c) | ((b ^ 4294967295) & d)
+            } else if i < 40 {
+                b ^ c ^ d
+            } else if i < 60 {
+                (b & c) | (b & d) | (c & d)
+            } else {
+                b ^ c ^ d
+            }
+            let k: u32 = if i < 20 {
+                1518500249
+            } else if i < 40 {
+                1859775393
+            } else if i < 60 {
+                2400959708
+            } else {
+                3395469782
+            }
+            let temp = add_u32_wrap(
+                add_u32_wrap(add_u32_wrap(rotl32(a, 5), f), add_u32_wrap(e, k)),
+                w[i],
+            )
+            e = d
+            d = c
+            c = rotl32(b, 30)
+            b = a
+            a = temp
+        }
+
+        h0 = add_u32_wrap(h0, a)
+        h1 = add_u32_wrap(h1, b)
+        h2 = add_u32_wrap(h2, c)
+        h3 = add_u32_wrap(h3, d)
+        h4 = add_u32_wrap(h4, e)
+        offset = offset + 64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(40)
+    push_hex_u32(mut out, h0)
+    push_hex_u32(mut out, h1)
+    push_hex_u32(mut out, h2)
+    push_hex_u32(mut out, h3)
+    push_hex_u32(mut out, h4)
+    out.to_str() catch { std.Malformed { .. } => return "" }
+}
+
+// Canonical single SAPISIDHASH Authorization header value:
+//   "SAPISIDHASH <timestamp>_<sha1(timestamp + ' ' + sapisid + ' ' + origin)>"
+// Never emits non-standard space-joined triples.
+pub fn format_sapisidhash(sapisid: str, origin: str, timestamp_s: u64) -> str {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u64(timestamp_s)
+    payload.push_str(" ")
+    payload.push_str(sapisid)
+    payload.push_str(" ")
+    payload.push_str(origin)
+    let digest = sha1_hex(payload.to_str() catch { std.Malformed { .. } => return "" })
+    let out = std.bytes.Bytes.new()
+    out.push_str("SAPISIDHASH ")
+    out.push_u64(timestamp_s)
+    out.push_str("_")
+    out.push_str(digest)
+    out.to_str() catch { std.Malformed { .. } => return "" }
+}
+
+// Canonical single SAPISID1PHASH header value.
+pub fn format_sapisid1phash(sapisid1p: str, origin: str, timestamp_s: u64) -> str {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u64(timestamp_s)
+    payload.push_str(" ")
+    payload.push_str(sapisid1p)
+    payload.push_str(" ")
+    payload.push_str(origin)
+    let digest = sha1_hex(payload.to_str() catch { std.Malformed { .. } => return "" })
+    let out = std.bytes.Bytes.new()
+    out.push_str("SAPISID1PHASH ")
+    out.push_u64(timestamp_s)
+    out.push_str("_")
+    out.push_str(digest)
+    out.to_str() catch { std.Malformed { .. } => return "" }
+}

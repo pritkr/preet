@@ -1,0 +1,306 @@
+namespace preetd_app;
+
+// Single-owner live FFI bootstrap helpers for SQLite3 (PREET_DB_PATH) and
+// POSIX Unix domain socket IPC (PREET_SOCKET_PATH).
+//
+// Pure packages (preet_daemon, preet_daemon_host, preet_storage_live) stay
+// untouched; all FFI ownership, framing buffers, and fd/db lifetimes live here.
+
+pub const SETTING_KEY_THEME: str = "theme.id"
+pub const UDS_LISTEN_BACKLOG: i32 = 4
+
+pub struct LiveConfig {
+    pub db_path: Option<str>,
+    pub socket_path: Option<str>,
+    pub theme_id: Option<str>,
+}
+
+pub struct DbBootstrapResult {
+    pub db_version: u32,
+    pub active_theme: Option<str>,
+}
+
+priv fn non_empty_trimmed(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                .None
+            } else {
+                .Some(trimmed)
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Normalizes optional env values by trimming whitespace and treating empty values as `.None`.
+pub fn parse_live_config(
+    db_path_opt: Option<str>,
+    socket_path_opt: Option<str>,
+    theme_opt: Option<str>,
+) -> LiveConfig {
+    LiveConfig {
+        db_path: non_empty_trimmed(db_path_opt),
+        socket_path: non_empty_trimmed(socket_path_opt),
+        theme_id: non_empty_trimmed(theme_opt),
+    }
+}
+
+/// Reads opt-in live daemon configuration from process environment variables.
+pub fn load_live_config() -> LiveConfig needs { std.sys.Env } {
+    parse_live_config(
+        std.sys.Env.var("PREET_DB_PATH"),
+        std.sys.Env.var("PREET_SOCKET_PATH"),
+        std.sys.Env.var("PREET_THEME"),
+    )
+}
+
+/// Validates a theme id against the built-in theme registry without mutating SQLite.
+pub fn validate_theme_id(theme_id: str) -> () fails { preet_contract.ParseErr } {
+    provide {
+        preet_settings.SettingsStore.InMemory,
+        preet_theme_store.ThemeRegistry.InMemory,
+    } {
+        preet_settings.select_theme(theme_id)?
+    }
+}
+
+/// Opens the live SQLite3 database (WAL v1) at `db_path`, validates and persists
+/// `theme_override` when provided (or loads the persisted theme otherwise), and
+/// always closes the native handle via `defer`.
+pub fn bootstrap_sqlite_theme(
+    db_path: str,
+    theme_override: Option<str>,
+) -> DbBootstrapResult needs { preet_storage_sqlite_ffi.SqliteC } fails { preet_contract.ParseErr } {
+    if db_path.is_empty() {
+        fail preet_contract.ParseErr {
+            field: "PREET_DB_PATH",
+            message: "database path must not be empty",
+        }
+    }
+    let validated_override: Option<str> = match theme_override {
+        .Some(theme_id) => {
+            validate_theme_id(theme_id)?
+            .Some(theme_id.clone())
+        },
+        .None => .None,
+    }
+    let store = preet_storage_sqlite_ffi.SqliteStore.open(db_path)?
+    defer { store.close() }
+
+    let raw_version = store.user_version()?
+    if raw_version < 0 {
+        fail preet_contract.ParseErr {
+            field: "user_version",
+            message: "negative sqlite schema version",
+        }
+    }
+    let active_theme: Option<str> = match validated_override {
+        .Some(theme_id) => {
+            store.set_setting(SETTING_KEY_THEME, theme_id)?
+            .Some(theme_id)
+        },
+        .None => store.get_setting(SETTING_KEY_THEME)?,
+    }
+    DbBootstrapResult {
+        db_version: raw_version.to_u32(),
+        active_theme,
+    }
+}
+
+fn is_frame_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Tokenizes a command frame while preserving literal spaces, quotes, escapes,
+/// and UTF-8 payloads inside JSON objects/arrays or quoted arguments. Only
+/// top-level ASCII whitespace separates command tokens.
+pub fn tokenize_command_frame(text: str) -> Vec<str> {
+    let tokens: Vec<str> = Vec.new()
+    let n = text.len()
+    let pos: u64 = 0
+    while pos < n {
+        while pos < n && is_frame_space(text.byte(pos)) {
+            pos = pos + 1
+        }
+        if pos >= n {
+            break
+        }
+        let start = pos
+        let depth: u64 = 0
+        let in_string = false
+        let escaped = false
+        while pos < n {
+            let b = text.byte(pos)
+            if in_string {
+                if escaped {
+                    escaped = false
+                } else if b == 92u8 {
+                    escaped = true
+                } else if b == 34u8 {
+                    in_string = false
+                }
+                pos = pos + 1
+                continue
+            }
+            if b == 34u8 {
+                in_string = true
+                pos = pos + 1
+            } else if b == 123u8 || b == 91u8 {
+                depth = depth + 1
+                pos = pos + 1
+            } else if b == 125u8 || b == 93u8 {
+                if depth > 0 {
+                    depth = depth - 1
+                }
+                pos = pos + 1
+            } else if is_frame_space(b) && depth == 0 {
+                break
+            } else {
+                pos = pos + 1
+            }
+        }
+        tokens.push(text[start..pos].clone())
+    }
+    tokens
+}
+
+/// Decodes a UTF-8 command frame payload into a typed `preet_cli.CliCommand`.
+pub fn decode_command_payload(
+    payload: [u8],
+) -> preet_cli.CliCommand fails { preet_contract.ParseErr } {
+    let text = try {
+        std.text.from_utf8_slice(payload)?
+    } catch {
+        std.Malformed { .. } => fail preet_contract.ParseErr {
+            field: "command",
+            message: "command frame is not valid utf-8",
+        },
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        fail preet_contract.ParseErr {
+            field: "command",
+            message: "command frame is empty",
+        }
+    }
+    let raw_args = tokenize_command_frame(trimmed)
+    if raw_args.len() == 0 {
+        fail preet_contract.ParseErr {
+            field: "command",
+            message: "command frame is empty",
+        }
+    }
+    let args: Vec<str> = Vec.new()
+    let first = raw_args[0]
+    if first == "--input" {
+        args.push("-i")
+    } else {
+        args.push(first.clone())
+    }
+    for i in 1..raw_args.len() {
+        args.push(raw_args[i].clone())
+    }
+    preet_cli.parse_args(args.view_of())?
+}
+
+/// Dispatches a raw request frame payload through the pure daemon command handler,
+/// returning a non-secret response or typed error without trapping.
+pub fn dispatch_frame_payload(
+    move rt: DaemonRuntime,
+    payload: [u8],
+) -> (DaemonRuntime, str) fails { preet_contract.IpcErr } {
+    let cmd_opt: Option<preet_cli.CliCommand> = try {
+        .Some(decode_command_payload(payload)?)
+    } catch {
+        preet_contract.ParseErr { field, message } => {
+            return (rt, "err: parse ${field}: ${message}")
+        },
+    }
+    let .Some(cmd) = cmd_opt else {
+        return (rt, "err: parse command: invalid command frame")
+    }
+    handle_command(move rt, cmd)?
+}
+
+priv fn make_frame_buf() -> Vec<u8> {
+    let cap = preet_daemon_uds_ffi.MAX_FRAME_BYTES
+    let buf: Vec<u8> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        buf.push(0u8)
+    }
+    buf
+}
+
+priv fn try_send_error_frame(client_fd: i32, msg: str) -> () needs { preet_daemon_uds_ffi.UdsC } {
+    let bytes = std.bytes.of_str(msg)
+    let _ = try {
+        preet_daemon_uds_ffi.send_frame(client_fd, bytes.view_of())?
+        true
+    } catch {
+        preet_contract.IpcErr { .. } => false,
+    }
+}
+
+/// Accepts one verified same-UID peer on `listen_fd`, reads one frame into a fixed
+/// 1 MiB buffer, dispatches it through `handle_command`, writes the response frame,
+/// and ALWAYS closes the client fd on completion or error (preventing stream desync).
+pub fn serve_one_uds_client(
+    move rt: DaemonRuntime,
+    listen_fd: i32,
+) -> (DaemonRuntime, bool) needs { preet_daemon_uds_ffi.UdsC } fails { preet_contract.IpcErr } {
+    let client_fd = try {
+        preet_daemon_uds_ffi.accept(listen_fd)?
+    } catch {
+        preet_contract.IpcErr { .. } => return (rt, false),
+    }
+    defer { preet_daemon_uds_ffi.close(client_fd) }
+
+    let recv_buf = make_frame_buf()
+    let got_len: u64 = try {
+        preet_daemon_uds_ffi.recv_frame(
+            client_fd,
+            mut recv_buf.items.slice_mut(0, preet_daemon_uds_ffi.MAX_FRAME_BYTES),
+        )?
+    } catch {
+        preet_contract.IpcErr { message, .. } => {
+            try_send_error_frame(client_fd, "err: ipc: ${message}")
+            return (rt, false)
+        },
+    }
+
+    let (next_rt, resp) = try {
+        dispatch_frame_payload(move rt, recv_buf.view_of()[0..got_len])?
+    } catch {
+        err => {
+            try_send_error_frame(client_fd, "err: ipc: ${err.message}")
+            fail err
+        },
+    }
+    let resp_bytes = std.bytes.of_str(resp)
+    let sent_ok = try {
+        preet_daemon_uds_ffi.send_frame(client_fd, resp_bytes.view_of())?
+        true
+    } catch {
+        preet_contract.IpcErr { .. } => false,
+    }
+    (next_rt, sent_ok)
+}
+
+/// Binds a 0600 Unix domain socket at `socket_path`, serves one verified same-UID
+/// request frame, and closes both client and listener descriptors cleanly via `defer`.
+pub fn serve_one_uds_request(
+    move rt: DaemonRuntime,
+    socket_path: str,
+) -> (DaemonRuntime, bool) needs { preet_daemon_uds_ffi.UdsC, std.mem.Arena } fails { preet_contract.IpcErr } {
+    if socket_path.is_empty() {
+        fail preet_contract.IpcErr {
+            kind: .MalformedFrame,
+            message: "socket path must not be empty",
+        }
+    }
+    let listen_fd = preet_daemon_uds_ffi.listen(socket_path, UDS_LISTEN_BACKLOG)?
+    defer { preet_daemon_uds_ffi.close(listen_fd) }
+    serve_one_uds_client(move rt, listen_fd)?
+}

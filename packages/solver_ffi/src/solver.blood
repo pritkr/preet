@@ -1,0 +1,251 @@
+namespace preet_solver_ffi;
+
+pub const HEAP_STEADY_BYTES: u64 = 33_554_432
+pub const HEAP_PREPROCESS_ANDROID_BYTES: u64 = 100_663_296
+pub const HEAP_PREPROCESS_DESKTOP_BYTES: u64 = 134_217_728
+pub const HEAP_PREPROCESS_BYTES: u64 = HEAP_PREPROCESS_DESKTOP_BYTES
+pub const STACK_STEADY_BYTES: u64 = 524_288
+pub const STACK_PREPROCESS_BYTES: u64 = 1_048_576
+pub const WATCHDOG_MS: u32 = 250
+pub const PREPROCESS_WATCHDOG_MS: u32 = 3_000
+pub const IDLE_TEARDOWN_MS: u32 = 20_000
+pub const SHA256_HEX_LEN: u64 = 64
+
+pub struct SolverManifest {
+    pub schema_version: u32,
+    pub bundle_name: str,
+    pub version: str,
+    pub sha256: str,
+    pub min_app_version: str,
+    pub heap_steady_bytes: u64,
+    pub heap_preprocess_bytes: u64,
+    pub watchdog_ms: u32,
+    pub idle_teardown_ms: u32,
+}
+
+/// Effectful boundary for verified JS challenge evaluation.
+pub service Solver {
+    fn eval_jsc(bundle_js: str, request_json: str) -> str fails { preet_contract.SolverErr };
+}
+
+/// Safe fallback layer used when QuickJS-NG is not linked in the current build.
+pub layer Solver.Unavailable: Solver {
+    fn eval_jsc(bundle_js: str, request_json: str) -> str fails { preet_contract.SolverErr } {
+        let _ = bundle_js
+        let _ = request_json
+        fail preet_contract.SolverErr {
+            kind: .Unavailable,
+            message: "quickjs backend unavailable",
+        }
+    }
+}
+
+priv fn hex_nibble(b: u8) -> i32 {
+    if b >= 48 && b <= 57 {
+        (b - 48).to_i32()
+    } else if b >= 97 && b <= 102 {
+        (b - 87).to_i32()
+    } else if b >= 65 && b <= 70 {
+        (b - 55).to_i32()
+    } else {
+        -1
+    }
+}
+
+/// Constant-time SHA-256 hex digest comparison.
+/// Rejects empty, wrong-length, non-hex, or mismatched digests.
+pub fn sha256_hex_eq_ct(actual: str, expected: str) -> bool {
+    if actual.len() != SHA256_HEX_LEN || expected.len() != SHA256_HEX_LEN {
+        return false
+    }
+    let diff: i32 = 0
+    let invalid: i32 = 0
+    for i in 0..SHA256_HEX_LEN {
+        let a = hex_nibble(actual.byte(i))
+        let e = hex_nibble(expected.byte(i))
+        if a < 0 || e < 0 {
+            invalid = 1
+        }
+        diff = diff | (a ^ e)
+    }
+    invalid == 0 && diff == 0
+}
+
+pub fn verify_bundle_hash(actual_hex: str, expected_hex: str) -> () fails { preet_contract.SolverErr } {
+    if !sha256_hex_eq_ct(actual_hex, expected_hex) {
+        fail preet_contract.SolverErr {
+            kind: .HashMismatch,
+            message: "solver bundle sha256 digest mismatch or invalid",
+        }
+    }
+}
+
+pub fn validate_manifest(m: SolverManifest) -> () fails { preet_contract.SolverErr } {
+    if m.schema_version != 1 {
+        fail preet_contract.SolverErr {
+            kind: .ManifestInvalid,
+            message: "unsupported solver manifest schema_version",
+        }
+    }
+    if m.bundle_name.is_empty() || m.version.is_empty() || m.min_app_version.is_empty() {
+        fail preet_contract.SolverErr {
+            kind: .ManifestInvalid,
+            message: "solver manifest missing required metadata field",
+        }
+    }
+    if m.heap_steady_bytes == 0 || m.heap_preprocess_bytes < m.heap_steady_bytes {
+        fail preet_contract.SolverErr {
+            kind: .ManifestInvalid,
+            message: "invalid solver heap bounds",
+        }
+    }
+    if m.watchdog_ms == 0 || m.idle_teardown_ms == 0 {
+        fail preet_contract.SolverErr {
+            kind: .ManifestInvalid,
+            message: "invalid solver timeout bounds",
+        }
+    }
+    if !sha256_hex_eq_ct(m.sha256, m.sha256) {
+        fail preet_contract.SolverErr {
+            kind: .ManifestInvalid,
+            message: "invalid solver manifest sha256 digest",
+        }
+    }
+}
+
+pub fn status_to_solver_err(code: i32) -> preet_contract.SolverErr {
+    match code {
+        1 => preet_contract.SolverErr { kind: .ManifestInvalid, message: "invalid solver manifest" },
+        2 => preet_contract.SolverErr { kind: .HashMismatch, message: "solver bundle hash mismatch" },
+        3 => preet_contract.SolverErr { kind: .HeapExceeded, message: "solver heap limit exceeded" },
+        4 => preet_contract.SolverErr { kind: .TimedOut, message: "solver watchdog timed out" },
+        5 => preet_contract.SolverErr { kind: .VmFailed, message: "quickjs vm failure" },
+        6 => preet_contract.SolverErr { kind: .Unavailable, message: "quickjs backend unavailable" },
+        _ => preet_contract.SolverErr { kind: .VmFailed, message: "invalid solver ffi argument or status" },
+    }
+}
+
+pub struct SolverEvalInput {
+    pub actual_bundle_sha256: str,
+    pub expected_bundle_sha256: str,
+    pub bundle_js: str,
+    pub request_json: str,
+}
+
+/// Validates bundle SHA-256 digest before delegating to the Solver effect.
+pub fn verify_and_eval(
+    input: SolverEvalInput,
+) -> str needs { Solver } fails { preet_contract.SolverErr } {
+    verify_bundle_hash(input.actual_bundle_sha256, input.expected_bundle_sha256)?
+    Solver.eval_jsc(input.bundle_js, input.request_json)?
+}
+
+test "sha256_hex_eq_ct accepts identical digests and rejects invalid or mismatched" {
+    let a = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let b = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+    let c = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b854"
+    assert sha256_hex_eq_ct(a, a)
+    assert sha256_hex_eq_ct(a, b)
+    assert !sha256_hex_eq_ct(a, c)
+    assert !sha256_hex_eq_ct("", "")
+    assert !sha256_hex_eq_ct("abcd", "abcd")
+}
+
+test "validate_manifest enforces schema, metadata, bounds, and sha256" {
+    let good_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let valid_ok = try {
+        validate_manifest(SolverManifest {
+            schema_version: 1,
+            bundle_name: "yt.solver.lib.min.js",
+            version: "0.1.0",
+            sha256: good_sha.clone(),
+            min_app_version: "0.1.0",
+            heap_steady_bytes: HEAP_STEADY_BYTES,
+            heap_preprocess_bytes: HEAP_PREPROCESS_BYTES,
+            watchdog_ms: WATCHDOG_MS,
+            idle_teardown_ms: IDLE_TEARDOWN_MS,
+        })?
+        true
+    } catch {
+        preet_contract.SolverErr { .. } => false
+    }
+    assert valid_ok
+
+    let bad_sha = try {
+        validate_manifest(SolverManifest {
+            schema_version: 1,
+            bundle_name: "yt.solver.lib.min.js",
+            version: "0.1.0",
+            sha256: "not-a-sha256",
+            min_app_version: "0.1.0",
+            heap_steady_bytes: HEAP_STEADY_BYTES,
+            heap_preprocess_bytes: HEAP_PREPROCESS_BYTES,
+            watchdog_ms: WATCHDOG_MS,
+            idle_teardown_ms: IDLE_TEARDOWN_MS,
+        })?
+        false
+    } catch {
+        preet_contract.SolverErr { kind, .. } => kind == .ManifestInvalid
+    }
+    assert bad_sha
+
+    let bad_heap = try {
+        validate_manifest(SolverManifest {
+            schema_version: 1,
+            bundle_name: "yt.solver.lib.min.js",
+            version: "0.1.0",
+            sha256: good_sha,
+            min_app_version: "0.1.0",
+            heap_steady_bytes: HEAP_PREPROCESS_BYTES,
+            heap_preprocess_bytes: HEAP_STEADY_BYTES,
+            watchdog_ms: WATCHDOG_MS,
+            idle_teardown_ms: IDLE_TEARDOWN_MS,
+        })?
+        false
+    } catch {
+        preet_contract.SolverErr { kind, .. } => kind == .ManifestInvalid
+    }
+    assert bad_heap
+}
+
+test "status_to_solver_err maps status codes without leaking unknown values" {
+    assert status_to_solver_err(1).kind == .ManifestInvalid
+    assert status_to_solver_err(2).kind == .HashMismatch
+    assert status_to_solver_err(3).kind == .HeapExceeded
+    assert status_to_solver_err(4).kind == .TimedOut
+    assert status_to_solver_err(5).kind == .VmFailed
+    assert status_to_solver_err(6).kind == .Unavailable
+    assert status_to_solver_err(7).kind == .VmFailed
+    assert status_to_solver_err(99).kind == .VmFailed
+}
+test "verify_and_eval fails closed on hash mismatch and unavailable solver" {
+    let good = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let bad = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b854"
+    provide { Solver.Unavailable } {
+        let mismatch = try {
+            let _ = verify_and_eval(SolverEvalInput {
+                actual_bundle_sha256: bad,
+                expected_bundle_sha256: good.clone(),
+                bundle_js: "",
+                request_json: "{}",
+            })?
+            false
+        } catch {
+            preet_contract.SolverErr { kind, .. } => kind == .HashMismatch
+        }
+        assert mismatch
+
+        let unavailable = try {
+            let _ = verify_and_eval(SolverEvalInput {
+                actual_bundle_sha256: good.clone(),
+                expected_bundle_sha256: good,
+                bundle_js: "",
+                request_json: "{}",
+            })?
+            false
+        } catch {
+            preet_contract.SolverErr { kind, .. } => kind == .Unavailable
+        }
+        assert unavailable
+    }
+}

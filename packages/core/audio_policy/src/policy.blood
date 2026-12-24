@@ -1,0 +1,171 @@
+namespace preet_audio_policy;
+
+pub const MAX_VOLUME_PCT: u16 = 200
+pub const LIMITER_CEILING_DBTP: f32 = preet_contract.LIMITER_CEILING_DBTP
+pub const DEFAULT_SAMPLE_RATE_HZ: u32 = 48_000
+pub const MIN_REPLAYGAIN_DB: f32 = -18.0
+pub const MAX_REPLAYGAIN_DB: f32 = 12.0
+
+/// Clamps requested volume percentage to 0..=200.
+pub fn clamp_volume_pct(pct: u16) -> u16 {
+    if pct > MAX_VOLUME_PCT {
+        MAX_VOLUME_PCT
+    } else {
+        pct
+    }
+}
+
+/// Converts a volume percentage (clamped to 0..=200) to linear gain (0.0..=2.0).
+pub fn volume_pct_to_linear(pct: u16) -> f32 {
+    let clamped = clamp_volume_pct(pct)
+    clamped.to_f32() / 100.0
+}
+
+/// Returns true for supported PCM output sample rates.
+pub fn is_supported_sample_rate(hz: u32) -> bool {
+    hz == 44_100 || hz == 48_000 || hz == 88_200 || hz == 96_000 || hz == 192_000
+}
+
+/// Clamps ReplayGain adjustment in dB to -18.0..=+12.0, mapping NaN to 0.0.
+pub fn clamp_replaygain_db(gain_db: f32) -> f32 {
+    if gain_db != gain_db {
+        0.0
+    } else if gain_db < MIN_REPLAYGAIN_DB {
+        MIN_REPLAYGAIN_DB
+    } else if gain_db > MAX_REPLAYGAIN_DB {
+        MAX_REPLAYGAIN_DB
+    } else {
+        gain_db
+    }
+}
+
+/// Returns normalized linear crossfade weights `(out_w, in_w)` for `progress` in 0.0..=1.0.
+/// NaN maps to 0.0 (stay on outgoing track).
+pub fn crossfade_weights(progress: f32) -> (f32, f32) {
+    let p = if progress != progress {
+        0.0
+    } else if progress < 0.0 {
+        0.0
+    } else if progress > 1.0 {
+        1.0
+    } else {
+        progress
+    }
+    (1.0 - p, p)
+}
+
+/// Returns true when requested gain percentage exceeds unity (100%) and the limiter engages.
+pub fn limiter_engaged(gain_pct: u16) -> bool {
+    gain_pct > 100
+}
+
+/// Maximum enforced gain percentage (matches MAX_VOLUME_PCT as u32).
+pub const MAX_BOOST_GAIN_PCT: u32 = 200
+/// Unity gain detent; ceiling for any device switch without verified opt-in.
+pub const UNITY_GAIN_PCT: u32 = 100
+
+/// Stable identity for an audio output device.
+pub struct DeviceKey {
+    pub device_id: str,
+    pub name_hash: u64,
+}
+
+/// Persisted boost opt-in for a single output device.
+pub struct DeviceBoostPref {
+    pub key: DeviceKey,
+    pub boost_opted_in: bool,
+    pub max_gain_pct: u32,
+}
+
+@derive(Copy, Eq)
+pub enum ClampReason {
+    NoClamp,
+    UnknownDevice,
+    BoostNotOptedIn,
+    BoostUnsupported,
+    AboveDeviceMax,
+    AboveMaxGain,
+}
+
+@derive(Copy, Eq)
+pub struct DeviceSwitchDecision {
+    pub effective_gain_pct: u32,
+    pub clamped: bool,
+    pub mute_before_apply: bool,
+    pub reason: ClampReason,
+}
+
+/// Inputs for a device switch gain resolution.
+pub struct DeviceSwitchRequest {
+    pub requested_gain_pct: u32,
+    pub pref: Option<DeviceBoostPref>,
+    pub supports_pcm_boost: bool,
+}
+
+priv fn decision_for(requested: u32, effective: u32, reason: ClampReason) -> DeviceSwitchDecision {
+    if effective < requested {
+        DeviceSwitchDecision {
+            effective_gain_pct: effective,
+            clamped: true,
+            mute_before_apply: true,
+            reason,
+        }
+    } else {
+        DeviceSwitchDecision {
+            effective_gain_pct: requested,
+            clamped: false,
+            mute_before_apply: false,
+            reason: ClampReason.NoClamp,
+        }
+    }
+}
+
+priv fn capped_ceiling_decision(requested: u32, ceiling: u32, reason: ClampReason) -> DeviceSwitchDecision {
+    let capped = if requested > MAX_BOOST_GAIN_PCT {
+        MAX_BOOST_GAIN_PCT
+    } else {
+        requested
+    }
+    let effective = if capped > ceiling { ceiling } else { capped }
+    decision_for(requested, effective, reason)
+}
+
+/// Resolves the applied gain on an output device switch.
+///
+/// Any switch to an unknown device, a device without explicit boost opt-in, or a
+/// non-PCM-boost-capable output path is clamped to <= 100% before unmute so a
+/// previous >100% boost is never silently restored onto a new sink. Opted-in PCM
+/// devices may boost up to their per-device ceiling and the global 200% cap.
+pub fn resolve_gain_on_device_switch(request: DeviceSwitchRequest) -> DeviceSwitchDecision {
+    let requested = request.requested_gain_pct
+    let pref = match request.pref {
+        .None => {
+            return capped_ceiling_decision(requested, UNITY_GAIN_PCT, ClampReason.UnknownDevice)
+        }
+        .Some(value) => value
+    }
+    if !request.supports_pcm_boost {
+        return capped_ceiling_decision(requested, UNITY_GAIN_PCT, ClampReason.BoostUnsupported)
+    }
+    if !pref.boost_opted_in {
+        return capped_ceiling_decision(requested, UNITY_GAIN_PCT, ClampReason.BoostNotOptedIn)
+    }
+    let device_ceiling = if pref.max_gain_pct > MAX_BOOST_GAIN_PCT {
+        MAX_BOOST_GAIN_PCT
+    } else {
+        pref.max_gain_pct
+    }
+    if requested > MAX_BOOST_GAIN_PCT {
+        let effective = if device_ceiling < MAX_BOOST_GAIN_PCT {
+            device_ceiling
+        } else {
+            MAX_BOOST_GAIN_PCT
+        }
+        return decision_for(requested, effective, ClampReason.AboveMaxGain)
+    }
+    if requested > device_ceiling {
+        return decision_for(requested, device_ceiling, ClampReason.AboveDeviceMax)
+    }
+    decision_for(requested, requested, ClampReason.NoClamp)
+}
+

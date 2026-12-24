@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Preet Android core library manifest (namespace: dev.preet.music.core).
+
+  Minimal by design:
+  - Zero <uses-permission> entries (the host app owns all permissions).
+  - Zero components, services, receivers, or providers.
+  - No N40 excluded integrations (no ListenBrainz, Last.fm, or Discord RPC).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" />

@@ -1,0 +1,131 @@
+namespace preet_storage_live;
+
+test "validate_pragma_plan accepts valid db_schema pragmas" {
+    let pragmas = preet_db_schema.pragma_statements()
+    let ok: bool = try {
+        validate_pragma_plan(pragmas.view_of())?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert(ok)
+}
+
+test "validate_pragma_plan rejects missing WAL, foreign_keys, busy_timeout, or empty" {
+    let empty: Vec<str> = []
+    let empty_ok: bool = try {
+        validate_pragma_plan(empty.view_of())?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert(!empty_ok)
+
+    let no_wal: Vec<str> = [
+        "PRAGMA foreign_keys = ON;",
+        "PRAGMA busy_timeout = 5000;",
+    ]
+    let no_wal_ok: bool = try {
+        validate_pragma_plan(no_wal.view_of())?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert(!no_wal_ok)
+
+    let no_fk: Vec<str> = [
+        "PRAGMA journal_mode = WAL;",
+        "PRAGMA busy_timeout = 5000;",
+    ]
+    let no_fk_ok: bool = try {
+        validate_pragma_plan(no_fk.view_of())?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert(!no_fk_ok)
+
+    let no_busy: Vec<str> = [
+        "PRAGMA journal_mode = WAL;",
+        "PRAGMA foreign_keys = ON;",
+    ]
+    let no_busy_ok: bool = try {
+        validate_pragma_plan(no_busy.view_of())?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert(!no_busy_ok)
+}
+
+test "check_store_ddl_clean passes v1 schema and rejects forbidden secret columns" {
+    let v1 = preet_db_schema.v1_statements()
+    let v1_ok: bool = try {
+        check_store_ddl_clean(v1.view_of())?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert(v1_ok)
+
+    let with_po_token: Vec<str> = [
+        "CREATE TABLE bad (id TEXT, po_token TEXT);",
+    ]
+    let po_ok: bool = try {
+        check_store_ddl_clean(with_po_token.view_of())?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert(!po_ok)
+
+    let with_cookie: Vec<str> = [
+        "CREATE TABLE bad (id TEXT, COOKIE TEXT);",
+    ]
+    let cookie_ok: bool = try {
+        check_store_ddl_clean(with_cookie.view_of())?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert(!cookie_ok)
+
+    let with_sapisid: Vec<str> = [
+        "CREATE TABLE bad (id TEXT, sapisid TEXT);",
+    ]
+    let sapisid_ok: bool = try {
+        check_store_ddl_clean(with_sapisid.view_of())?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert(!sapisid_ok)
+
+    let with_signed_url: Vec<str> = [
+        "CREATE TABLE bad (id TEXT, signed_url TEXT);",
+    ]
+    let signed_ok: bool = try {
+        check_store_ddl_clean(with_signed_url.view_of())?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert(!signed_ok)
+}
+
+test "bootstrap_store is idempotent under StoreBackend.InMemory" {
+    let target = preet_db_schema.SCHEMA_VERSION
+    let v0: u32 = provide { StoreBackend.InMemory } {
+        bootstrap_store(0) catch {
+            preet_contract.ParseErr { .. } => 0,
+        }
+    }
+    assert(v0 == target)
+
+    let v_same: u32 = provide { StoreBackend.InMemory } {
+        bootstrap_store(target) catch {
+            preet_contract.ParseErr { .. } => 0,
+        }
+    }
+    assert(v_same == target)
+}

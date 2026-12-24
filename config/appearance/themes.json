@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "default_theme": "studio",
+  "themes": [
+    {
+      "id": "studio",
+      "default": true,
+      "appearance": "system",
+      "browse": {
+        "bg_mode": "AccentGradient",
+        "mix": 0.18
+      },
+      "immersive": {
+        "bg_mode": "Kawarp",
+        "mix": 0.80,
+        "zoom": 1.42,
+        "warp": 0.105,
+        "sat": 1.12,
+        "pulse": 0.030,
+        "crossfade_ms": 820,
+        "dither": 0.70
+      },
+      "glass": {
+        "enabled": true,
+        "tint": 0.68
+      }
+    },
+    {
+      "id": "paper",
+      "default": false,
+      "appearance": "light",
+      "browse": {
+        "bg_mode": "Solid"
+      },
+      "immersive": {
+        "bg_mode": "CoverStatic",
+        "mix": 0.32,
+        "blur_sigma": 7.0,
+        "sat": 0.78
+      },
+      "glass": {
+        "enabled": false,
+        "tint": 0.96
+      }
+    },
+    {
+      "id": "nocturne",
+      "default": false,
+      "appearance": "dark",
+      "browse": {
+        "bg_mode": "Solid"
+      },
+      "immersive": {
+        "bg_mode": "AccentGradient",
+        "mix": 0.38
+      },
+      "glass": {
+        "enabled": true,
+        "strength": 0.60,
+        "tint": 0.81
+      }
+    },
+    {
+      "id": "sleeve",
+      "default": false,
+      "appearance": "system",
+      "browse": {
+        "bg_mode": "CoverStatic",
+        "mix": 0.12
+      },
+      "immersive": {
+        "bg_mode": "CoverFullbleed",
+        "mix": 0.66,
+        "blur_sigma": 2.5,
+        "zoom": 1.08
+      },
+      "glass": {
+        "enabled": true,
+        "strength": 0.90,
+        "tint": 0.73
+      }
+    }
+  ]
+}

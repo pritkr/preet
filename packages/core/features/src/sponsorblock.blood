@@ -1,0 +1,82 @@
+namespace preet_features;
+
+@derive(Copy, Eq)
+pub enum SegmentCategory {
+    MusicOfftopic,
+    Sponsor,
+    Intro,
+    Outro,
+    Interaction,
+}
+
+pub struct Segment {
+    pub category: SegmentCategory,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub uuid: str,
+}
+
+pub enum SkipDecision {
+    None,
+    SkipTo {
+        target_ms: u64,
+        undo_from_ms: u64,
+        uuid: str,
+    },
+}
+
+pub struct SkipSuppression {
+    pub uuid: str,
+}
+
+pub fn suppress_segment(uuid: str) -> SkipSuppression {
+    SkipSuppression { uuid: uuid.clone() }
+}
+
+pub fn is_suppressed(suppression: Option<SkipSuppression>, uuid: str) -> bool {
+    match suppression {
+        .Some(s) => s.uuid == uuid,
+        .None => false,
+    }
+}
+
+pub fn should_skip_category(category: SegmentCategory) -> bool {
+    match category {
+        .MusicOfftopic => true,
+        .Sponsor => true,
+        .Intro => true,
+        .Outro => true,
+        .Interaction => true,
+    }
+}
+
+pub fn match_skip_segment(
+    segments: [Segment],
+    position_ms: u64,
+    suppressed_uuid: Option<str>,
+) -> SkipDecision {
+    for seg in segments {
+        if seg.end_ms <= seg.start_ms {
+            continue
+        }
+        if !should_skip_category(seg.category) {
+            continue
+        }
+        if position_ms < seg.start_ms || position_ms >= seg.end_ms {
+            continue
+        }
+        let skipped = match suppressed_uuid {
+            .Some(u) => u == seg.uuid,
+            .None => false,
+        }
+        if skipped {
+            continue
+        }
+        return .SkipTo {
+            target_ms: seg.end_ms,
+            undo_from_ms: position_ms,
+            uuid: seg.uuid.clone(),
+        }
+    }
+    .None
+}

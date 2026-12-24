@@ -1,0 +1,558 @@
+namespace preet_updater;
+
+// Pure Rex-style smooth auto-update state machine and verification policy.
+//
+// This package has zero capabilities (`caps: []`): no FFI, IO, network, or clock
+// access. `preetd` owns the actual background check, download, Ed25519 and
+// SHA-256 verification, atomic swap, WAL handoff, and rollback; this package
+// holds the observable policy and state transitions so UI clients and daemon
+// tests agree on every phase without duplicating rules.
+
+/// Maximum interval between scheduled background update checks (6 hours).
+pub const CHECK_INTERVAL_MS: u64 = 21_600_000
+/// Offline startup health probe timeout (5 seconds).
+pub const HEALTH_PROBE_TIMEOUT_MS: u64 = 5_000
+/// Consecutive failed health probes before a trusted rollback is triggered.
+pub const ROLLBACK_ATTEMPT_THRESHOLD: u32 = 2
+/// Maximum scheduled background checks per day while update policy is Auto.
+pub const AUTO_CHECK_REQUESTS_PER_DAY: u32 = 4
+
+@derive(Copy, Eq)
+pub enum UpdateChannel {
+    Stable,
+    Nightly,
+}
+
+@derive(Copy, Eq)
+pub enum UpdatePolicy {
+    Auto,
+    ManualOnly,
+}
+
+/// Orthogonal update settings: changing policy never changes channel.
+@derive(Copy, Eq)
+pub struct UpdateSettings {
+    pub channel: UpdateChannel,
+    pub policy: UpdatePolicy,
+}
+
+pub fn default_settings() -> UpdateSettings {
+    UpdateSettings { channel: .Stable, policy: .Auto }
+}
+
+/// Changes the update channel while preserving the update policy.
+pub fn set_channel(settings: UpdateSettings, channel: UpdateChannel) -> UpdateSettings {
+    UpdateSettings { channel, policy: settings.policy }
+}
+
+/// Changes the update policy while preserving the update channel.
+pub fn set_policy(settings: UpdateSettings, policy: UpdatePolicy) -> UpdateSettings {
+    UpdateSettings { channel: settings.channel, policy }
+}
+
+/// Number of scheduled background update requests allowed per day.
+/// `ManualOnly` always schedules zero background network requests.
+pub fn scheduled_checks_per_day(settings: UpdateSettings) -> u32 {
+    match settings.policy {
+        .Auto => AUTO_CHECK_REQUESTS_PER_DAY,
+        .ManualOnly => 0,
+    }
+}
+
+/// Returns whether a scheduled background check is due.
+/// `ManualOnly` is permanently silent; `Auto` checks at most every 6 hours.
+pub fn should_schedule_check(
+    settings: UpdateSettings,
+    last_check_ms: Option<u64>,
+    now_ms: u64,
+) -> bool {
+    if settings.policy == .ManualOnly {
+        return false
+    }
+    match last_check_ms {
+        .None => true,
+        .Some(last) => {
+            if now_ms < last {
+                // A wall-clock rollback must not trigger an immediate check storm.
+                false
+            } else {
+                now_ms - last >= CHECK_INTERVAL_MS
+            }
+        },
+    }
+}
+
+@derive(Copy, Eq)
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    Current,
+    Downloading,
+    Verifying,
+    Staged,
+    RestartRequested,
+    Checkpointing,
+    Activating,
+    HealthCheck,
+    Committed,
+    RolledBack,
+    VerificationFailed,
+    InstallationFailed,
+    Offline,
+}
+
+/// Phase transition events. Health probe outcomes are handled by
+/// `evaluate_health_probe` because they carry attempt counting and rollback.
+@derive(Copy, Eq)
+pub enum UpdateEvent {
+    StartCheck,
+    UpToDate,
+    UpdateAvailable,
+    DownloadFinished,
+    VerificationPassed,
+    VerificationFailed,
+    RequestRestart,
+    BeginCheckpoint,
+    CheckpointFlushed,
+    ActivationCompleted,
+    InstallFailed,
+    RollbackCompleted,
+    GoOffline,
+    Reset,
+    CancelRestart,
+}
+
+/// Allowed directed phase edges of the updater state machine.
+pub fn allowed_transition(from: UpdatePhase, to: UpdatePhase) -> bool {
+    match from {
+        .Idle => to == .Checking || to == .Offline,
+        .Checking => to == .Current || to == .Downloading || to == .Offline || to == .Idle,
+        .Current => to == .Checking || to == .Idle,
+        .Downloading => {
+            to == .Verifying || to == .InstallationFailed || to == .Offline || to == .Idle
+        },
+        .Verifying => to == .Staged || to == .VerificationFailed || to == .Idle,
+        .Staged => to == .RestartRequested || to == .Idle,
+        .RestartRequested => to == .Checkpointing || to == .Staged || to == .Idle,
+        .Checkpointing => to == .Activating || to == .InstallationFailed,
+        .Activating => to == .HealthCheck || to == .InstallationFailed || to == .RolledBack,
+        .HealthCheck => to == .Committed || to == .RolledBack,
+        .Committed => to == .Idle,
+        .RolledBack => to == .Idle || to == .Checking,
+        .VerificationFailed => to == .Idle || to == .Checking,
+        .InstallationFailed => to == .Idle || to == .RolledBack,
+        .Offline => to == .Idle || to == .Checking,
+    }
+}
+
+pub fn event_target_phase(event: UpdateEvent) -> UpdatePhase {
+    match event {
+        .StartCheck => .Checking,
+        .UpToDate => .Current,
+        .UpdateAvailable => .Downloading,
+        .DownloadFinished => .Verifying,
+        .VerificationPassed => .Staged,
+        .VerificationFailed => .VerificationFailed,
+        .RequestRestart => .RestartRequested,
+        .BeginCheckpoint => .Checkpointing,
+        .CheckpointFlushed => .Activating,
+        .ActivationCompleted => .HealthCheck,
+        .InstallFailed => .InstallationFailed,
+        .RollbackCompleted => .RolledBack,
+        .GoOffline => .Offline,
+        .Reset => .Idle,
+        .CancelRestart => .Staged,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum UpdateErrKind {
+    BadSignature,
+    BadSha256,
+    PlatformMismatch,
+    DowngradeRejected,
+    BlockedVersion,
+    InvalidTransition,
+}
+
+pub struct UpdateErr {
+    pub kind: UpdateErrKind,
+    pub message: str,
+}
+
+@derive(Copy, Eq)
+pub struct UpdateState {
+    pub settings: UpdateSettings,
+    pub phase: UpdatePhase,
+    pub current_version_code: u64,
+    pub current_protocol_major: u32,
+    pub attempts: u32,
+    pub blocked_version_code: Option<u64>,
+    pub target_version_code: Option<u64>,
+    pub target_protocol_major: Option<u32>,
+    pub recovery_verified: bool,
+}
+
+pub fn initial_state(
+    settings: UpdateSettings,
+    current_version_code: u64,
+    current_protocol_major: u32,
+) -> UpdateState {
+    UpdateState {
+        settings,
+        phase: .Idle,
+        current_version_code,
+        current_protocol_major,
+        attempts: 0,
+        blocked_version_code: .None,
+        target_version_code: .None,
+        target_protocol_major: .None,
+        recovery_verified: false,
+    }
+}
+
+priv fn state_with_phase(state: UpdateState, phase: UpdatePhase) -> UpdateState {
+    let blocked_version_code: Option<u64> = if phase == .RolledBack {
+        match state.target_version_code {
+            .Some(code) => Option.Some(code),
+            .None => state.blocked_version_code,
+        }
+    } else {
+        state.blocked_version_code
+    }
+    UpdateState {
+        settings: state.settings,
+        phase,
+        current_version_code: state.current_version_code,
+        current_protocol_major: state.current_protocol_major,
+        attempts: state.attempts,
+        blocked_version_code,
+        target_version_code: state.target_version_code,
+        target_protocol_major: state.target_protocol_major,
+        // Leaving or freshly entering RolledBack invalidates any prior recovery verification.
+        recovery_verified: false,
+    }
+}
+
+/// Validates a direct phase transition, returning `InvalidTransition` when disallowed.
+pub fn transition(state: UpdateState, next: UpdatePhase) -> UpdateState fails { UpdateErr } {
+    if !allowed_transition(state.phase, next) {
+        fail UpdateErr {
+            kind: .InvalidTransition,
+            message: "update phase transition is not allowed",
+        }
+    }
+    state_with_phase(state, next)
+}
+
+/// Applies a state machine event, rejecting transitions that are not part of the graph.
+pub fn apply_event(state: UpdateState, event: UpdateEvent) -> UpdateState fails { UpdateErr } {
+    let next = transition(state, event_target_phase(event))?
+    if event == .Reset {
+        return UpdateState {
+            settings: next.settings,
+            phase: next.phase,
+            current_version_code: next.current_version_code,
+            current_protocol_major: next.current_protocol_major,
+            attempts: 0,
+            // Keep the loop guard; only a successful newer commit clears it.
+            blocked_version_code: next.blocked_version_code,
+            target_version_code: .None,
+            target_protocol_major: .None,
+            recovery_verified: false,
+        }
+    }
+    next
+}
+
+/// Signed canonical update manifest metadata.
+pub struct ManifestInfo {
+    pub version: str,
+    pub version_code: u64,
+    pub channel: UpdateChannel,
+    pub platform: str,
+    pub protocol_major: u32,
+    pub signature_verified: bool,
+    pub sha256_verified: bool,
+}
+
+/// Validates a manifest against signature, SHA-256, platform target, downgrade
+/// and crash-loop guards. Rejections are typed `UpdateErr` values, never traps.
+pub fn validate_manifest(
+    manifest: ManifestInfo,
+    current_version_code: u64,
+    blocked_version_code: Option<u64>,
+    expected_platform: str,
+) -> () fails { UpdateErr } {
+    if !manifest.signature_verified {
+        fail UpdateErr {
+            kind: .BadSignature,
+            message: "manifest Ed25519 signature verification failed",
+        }
+    }
+    if !manifest.sha256_verified {
+        fail UpdateErr {
+            kind: .BadSha256,
+            message: "artifact SHA-256 verification failed",
+        }
+    }
+    if manifest.platform != expected_platform {
+        fail UpdateErr {
+            kind: .PlatformMismatch,
+            message: "manifest targets a different platform",
+        }
+    }
+    match blocked_version_code {
+        .Some(blocked) => {
+            if manifest.version_code == blocked {
+                fail UpdateErr {
+                    kind: .BlockedVersion,
+                    message: "update version was blocked after a rollback",
+                }
+            }
+        },
+        .None => (),
+    }
+    if manifest.version_code <= current_version_code {
+        fail UpdateErr {
+            kind: .DowngradeRejected,
+            message: "update version_code must exceed current_version_code",
+        }
+    }
+}
+
+/// Validates and accepts a manifest while `Checking`, entering `Downloading`.
+pub fn accept_update(
+    state: UpdateState,
+    manifest: ManifestInfo,
+    expected_platform: str,
+) -> UpdateState fails { UpdateErr } {
+    if state.phase != .Checking {
+        fail UpdateErr {
+            kind: .InvalidTransition,
+            message: "updates can only be accepted while Checking",
+        }
+    }
+    validate_manifest(
+        manifest,
+        state.current_version_code,
+        state.blocked_version_code,
+        expected_platform,
+    )?
+    return UpdateState {
+        settings: state.settings,
+        phase: .Downloading,
+        current_version_code: state.current_version_code,
+        current_protocol_major: state.current_protocol_major,
+        attempts: 0,
+        blocked_version_code: state.blocked_version_code,
+        target_version_code: .Some(manifest.version_code),
+        target_protocol_major: .Some(manifest.protocol_major),
+        recovery_verified: false,
+    }
+}
+
+/// Result of the 5-second startup health probe.
+/// `network_online` is observational only: local readiness must pass offline.
+@derive(Copy, Eq)
+pub struct HealthProbe {
+    pub uds_bind_ok: bool,
+    pub sqlite_quick_check_ok: bool,
+    pub host_registry_ok: bool,
+    pub network_online: bool,
+}
+
+/// Returns true when all local readiness checks pass; network state is ignored.
+/// Unavailable network or provider services never fail the probe.
+pub fn health_probe_passed(probe: HealthProbe) -> bool {
+    probe.uds_bind_ok && probe.sqlite_quick_check_ok && probe.host_registry_ok
+}
+
+/// Scores a health probe while in `HealthCheck`.
+///
+/// A passing probe commits the update. A failed probe increments `attempts`;
+/// at `ROLLBACK_ATTEMPT_THRESHOLD` or more it enters `RolledBack` and records
+/// `blocked_version_code` so the bad version cannot re-download in a loop.
+pub fn evaluate_health_probe(
+    state: UpdateState,
+    probe: HealthProbe,
+) -> UpdateState fails { UpdateErr } {
+    if state.phase != .HealthCheck {
+        fail UpdateErr {
+            kind: .InvalidTransition,
+            message: "health probe only runs during HealthCheck",
+        }
+    }
+    if health_probe_passed(probe) {
+        let committed_version = match state.target_version_code {
+            .Some(code) => code,
+            .None => state.current_version_code,
+        }
+        let committed_protocol = match state.target_protocol_major {
+            .Some(major) => major,
+            .None => state.current_protocol_major,
+        }
+        // Only a successful commit of a strictly newer version clears the rollback block.
+        let blocked_version_code: Option<u64> = if committed_version > state.current_version_code {
+            .None
+        } else {
+            state.blocked_version_code
+        }
+        return UpdateState {
+            settings: state.settings,
+            phase: .Committed,
+            current_version_code: committed_version,
+            current_protocol_major: committed_protocol,
+            attempts: 0,
+            blocked_version_code,
+            target_version_code: .None,
+            target_protocol_major: .None,
+            recovery_verified: false,
+        }
+    }
+    let attempts = if state.attempts == std.u32.MAX {
+        state.attempts
+    } else {
+        state.attempts + 1
+    }
+    if attempts >= ROLLBACK_ATTEMPT_THRESHOLD {
+        let blocked: Option<u64> = match state.target_version_code {
+            .Some(code) => Option.Some(code),
+            .None => state.blocked_version_code,
+        }
+        return UpdateState {
+            settings: state.settings,
+            phase: .RolledBack,
+            current_version_code: state.current_version_code,
+            current_protocol_major: state.current_protocol_major,
+            attempts,
+            blocked_version_code: blocked,
+            target_version_code: state.target_version_code,
+            target_protocol_major: state.target_protocol_major,
+            recovery_verified: false,
+        }
+    }
+    UpdateState {
+        settings: state.settings,
+        phase: .HealthCheck,
+        current_version_code: state.current_version_code,
+        current_protocol_major: state.current_protocol_major,
+        attempts,
+        blocked_version_code: state.blocked_version_code,
+        target_version_code: state.target_version_code,
+        target_protocol_major: state.target_protocol_major,
+        recovery_verified: false,
+    }
+}
+
+/// Verifies post-rollback local readiness with the same offline health probe.
+pub fn mark_recovery_verified(
+    state: UpdateState,
+    probe: HealthProbe,
+) -> UpdateState fails { UpdateErr } {
+    if state.phase != .RolledBack {
+        fail UpdateErr {
+            kind: .InvalidTransition,
+            message: "recovery can only be verified after rollback",
+        }
+    }
+    UpdateState {
+        settings: state.settings,
+        phase: state.phase,
+        current_version_code: state.current_version_code,
+        current_protocol_major: state.current_protocol_major,
+        attempts: state.attempts,
+        blocked_version_code: state.blocked_version_code,
+        target_version_code: state.target_version_code,
+        target_protocol_major: state.target_protocol_major,
+        recovery_verified: health_probe_passed(probe),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RecoveryStatus {
+    Pending,
+    Verified,
+}
+
+pub fn recovery_status(state: UpdateState) -> RecoveryStatus {
+    if state.phase == .RolledBack && state.recovery_verified {
+        .Verified
+    } else {
+        .Pending
+    }
+}
+
+/// One recovery notice helper. Only claims the library and queue are intact
+/// once post-rollback recovery has been verified.
+pub fn rollback_notice(recovered_version: str, status: RecoveryStatus) -> str {
+    let msg = "Preet returned to version "
+    msg.push(recovered_version)
+    match status {
+        .Verified => {
+            msg.push(" because the update couldn't start. Your library and queue are intact.")
+        },
+        .Pending => {
+            msg.push(" because the update couldn't start. Your library and queue are being checked.")
+        },
+    }
+    msg
+}
+
+/// Playback context for restart decisions.
+@derive(Copy, Eq)
+pub struct PlaybackContext {
+    pub is_playing: bool,
+    pub user_forced: bool,
+}
+
+/// Returns whether a staged update is ready to be activated at all.
+pub fn is_ready_for_activation(phase: UpdatePhase) -> bool {
+    phase == .Staged || phase == .RestartRequested
+}
+
+/// Never restarts mid-song unless the user explicitly forced the restart.
+pub fn can_activate_immediately(phase: UpdatePhase, playback: PlaybackContext) -> bool {
+    if !is_ready_for_activation(phase) {
+        return false
+    }
+    if playback.is_playing && !playback.user_forced {
+        return false
+    }
+    true
+}
+
+/// Which part of the install is being updated.
+@derive(Copy, Eq)
+pub enum UpdateScope {
+    ClientOnly,
+    Daemon,
+}
+
+/// How the update should be applied.
+@derive(Copy, Eq)
+pub enum RestartPlan {
+    /// UI-only update with the same protocol major: `preetd` keeps playing.
+    ClientOnly,
+    /// Daemon or protocol-major update: graceful checkpoint, swap, and handoff.
+    CoordinatedDaemon,
+}
+
+/// Chooses the restart plan. Only a client-only update that keeps the same
+/// `protocol_major` lets `preetd` run uninterrupted.
+pub fn plan_restart(
+    current_protocol_major: u32,
+    target_protocol_major: u32,
+    scope: UpdateScope,
+) -> RestartPlan {
+    match scope {
+        .ClientOnly => {
+            if current_protocol_major == target_protocol_major {
+                .ClientOnly
+            } else {
+                .CoordinatedDaemon
+            }
+        },
+        .Daemon => .CoordinatedDaemon,
+    }
+}

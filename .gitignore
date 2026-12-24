@@ -1,0 +1,36 @@
+# Blood compiler store & build caches
+.blood/
+**/.blood/
+
+# Rust / NSH build artifacts
+target/
+**/target/
+
+# JS / Bun
+node_modules/
+**/node_modules/
+
+# Android / Gradle
+.gradle/
+**/.gradle/
+build/
+**/build/
+local.properties
+
+# OS / Editor
+.DS_Store
+**/.DS_Store
+*.swp
+*~
+
+# Local DBs, secrets, partial downloads, compiled test binaries
+*.db
+*.db-wal
+*.db-shm
+*.part
+.env
+.env.*
+*.o
+*.a
+*.so
+*.dylib

@@ -1,0 +1,748 @@
+namespace preet_tui;
+
+@derive(Copy, Eq)
+pub enum SurfaceRole {
+    Foundation,
+    Surface,
+    Elevated,
+    Accent,
+}
+
+@derive(Copy, Eq)
+pub enum InkRole {
+    Active,
+    Near,
+    Middle,
+    Distant,
+    OnAccent,
+    Focus,
+}
+
+@derive(Copy, Eq)
+pub enum TuiPane {
+    Search,
+    Library,
+    Queue,
+    Lyrics,
+    NowPlaying,
+}
+
+@derive(Copy, Eq)
+pub enum TuiAction {
+    FocusNext,
+    FocusPrev,
+    MoveUp,
+    MoveDown,
+    TogglePlay,
+    Play,
+    NextTrack,
+    PrevTrack,
+    Queue,
+    GoHome,
+    GoExplore,
+    GoLibrary,
+    Quit,
+    ShowHelp,
+    ShowLogs,
+}
+
+@derive(Copy, Eq)
+pub struct TuiState {
+    pub pane: TuiPane,
+    pub selected: u64,
+    pub queue_len: u64,
+    pub paused: bool,
+}
+
+pub struct TuiFrame {
+    pub pane: TuiPane,
+    pub surface: SurfaceRole,
+    pub ink: InkRole,
+    pub selected: u64,
+    pub queue_len: u64,
+    pub paused: bool,
+    pub lyric_line: str,
+}
+
+pub service TuiSink {
+    fn render(frame: TuiFrame)
+}
+
+pub layer TuiSink.Noop: TuiSink {
+    fn render(_frame: TuiFrame) {}
+}
+
+pub fn TuiState.new(queue_len: u64) -> TuiState {
+    TuiState {
+        pane: .Queue,
+        selected: 0,
+        queue_len,
+        paused: true,
+    }
+}
+
+pub fn resolve_surface(palette: preet_contract.SchemePalette, role: SurfaceRole) -> preet_contract.Rgb {
+    match role {
+        .Foundation => palette.ramp.foundation,
+        .Surface => palette.surface,
+        .Elevated => palette.elevated,
+        .Accent => palette.accent_vivid,
+    }
+}
+
+pub fn resolve_ink(palette: preet_contract.SchemePalette, role: InkRole) -> preet_contract.Rgb {
+    match role {
+        .Active => palette.ink.active,
+        .Near => palette.ink.near,
+        .Middle => palette.ink.middle,
+        .Distant => palette.ink.distant,
+        .OnAccent => palette.on_accent,
+        .Focus => palette.focus,
+    }
+}
+
+pub fn pane_surface(pane: TuiPane, focused: bool) -> SurfaceRole {
+    if focused {
+        return .Elevated
+    }
+    match pane {
+        .NowPlaying => .Foundation,
+        .Search => .Surface,
+        .Library => .Surface,
+        .Queue => .Surface,
+        .Lyrics => .Foundation,
+    }
+}
+
+pub fn pane_next(pane: TuiPane) -> TuiPane {
+    match pane {
+        .Search => .Library,
+        .Library => .Queue,
+        .Queue => .Lyrics,
+        .Lyrics => .NowPlaying,
+        .NowPlaying => .Search,
+    }
+}
+
+pub fn pane_prev(pane: TuiPane) -> TuiPane {
+    match pane {
+        .Search => .NowPlaying,
+        .Library => .Search,
+        .Queue => .Library,
+        .Lyrics => .Queue,
+        .NowPlaying => .Lyrics,
+    }
+}
+
+priv fn clamp_selection(selected: u64, queue_len: u64) -> u64 {
+    if queue_len == 0 {
+        return 0
+    }
+    let last = queue_len - 1
+    if selected > last { last } else { selected }
+}
+
+// Pure, bounds-checked key handler; zero traps on any key or queue length.
+pub fn handle_key(state: TuiState, key: str) -> (TuiState, Option<TuiAction>) {
+    let cur_selected = clamp_selection(state.selected, state.queue_len)
+    if key == "F1" {
+        return (
+            TuiState {
+                pane: state.pane,
+                selected: cur_selected,
+                queue_len: state.queue_len,
+                paused: state.paused,
+            },
+            .Some(.ShowHelp),
+        )
+    }
+    if key == "F12" {
+        return (
+            TuiState {
+                pane: state.pane,
+                selected: cur_selected,
+                queue_len: state.queue_len,
+                paused: state.paused,
+            },
+            .Some(.ShowLogs),
+        )
+    }
+    if key == "Tab" || key == "l" || key == "Right" {
+        return (
+            TuiState {
+                pane: pane_next(state.pane),
+                selected: cur_selected,
+                queue_len: state.queue_len,
+                paused: state.paused,
+            },
+            .Some(.FocusNext),
+        )
+    }
+    if key == "BackTab" || key == "h" || key == "Left" {
+        return (
+            TuiState {
+                pane: pane_prev(state.pane),
+                selected: cur_selected,
+                queue_len: state.queue_len,
+                paused: state.paused,
+            },
+            .Some(.FocusPrev),
+        )
+    }
+    if key == "j" || key == "Down" {
+        let next_sel = if state.queue_len == 0 {
+            0
+        } else {
+            let last = state.queue_len - 1
+            if cur_selected < last { cur_selected + 1 } else { last }
+        }
+        return (
+            TuiState {
+                pane: state.pane,
+                selected: next_sel,
+                queue_len: state.queue_len,
+                paused: state.paused,
+            },
+            .Some(.MoveDown),
+        )
+    }
+    if key == "k" || key == "Up" {
+        let next_sel = if cur_selected > 0 { cur_selected - 1 } else { 0 }
+        return (
+            TuiState {
+                pane: state.pane,
+                selected: next_sel,
+                queue_len: state.queue_len,
+                paused: state.paused,
+            },
+            .Some(.MoveUp),
+        )
+    }
+    if key == " " || key == "Space" {
+        return (
+            TuiState {
+                pane: state.pane,
+                selected: cur_selected,
+                queue_len: state.queue_len,
+                paused: !state.paused,
+            },
+            .Some(.TogglePlay),
+        )
+    }
+    if key == "n" {
+        return (
+            TuiState {
+                pane: state.pane,
+                selected: cur_selected,
+                queue_len: state.queue_len,
+                paused: state.paused,
+            },
+            .Some(.NextTrack),
+        )
+    }
+    if key == "p" {
+        return (
+            TuiState {
+                pane: state.pane,
+                selected: cur_selected,
+                queue_len: state.queue_len,
+                paused: state.paused,
+            },
+            .Some(.PrevTrack),
+        )
+    }
+    if key == "q" {
+        return (
+            TuiState {
+                pane: state.pane,
+                selected: cur_selected,
+                queue_len: state.queue_len,
+                paused: state.paused,
+            },
+            .Some(.Quit),
+        )
+    }
+    (
+        TuiState {
+            pane: state.pane,
+            selected: cur_selected,
+            queue_len: state.queue_len,
+            paused: state.paused,
+        },
+        .None,
+    )
+}
+
+// Whole-word marker only (`[word]`); zero byte/character slicing so Devanagari,
+// Indic conjuncts, and RTL/bidi shaping remain intact.
+pub fn render_lyric_line_words(words: [str], active_word: u32) -> str {
+    let n = words.len()
+    if n == 0 {
+        return ""
+    }
+    let active_idx = active_word.to_u64()
+    let out = ""
+    for i in 0..n {
+        if i > 0 {
+            out.push(" ")
+        }
+        if i == active_idx {
+            out.push("[")
+            out.push(words[i])
+            out.push("]")
+        } else {
+            out.push(words[i])
+        }
+    }
+    out
+}
+
+pub fn render_frame(state: TuiState, words: [str], cursor: preet_contract.LyricCursor) needs { TuiSink } {
+    let frame = TuiFrame {
+        pane: state.pane,
+        surface: pane_surface(state.pane, true),
+        ink: .Active,
+        selected: clamp_selection(state.selected, state.queue_len),
+        queue_len: state.queue_len,
+        paused: state.paused,
+        lyric_line: render_lyric_line_words(words, cursor.active_word),
+    }
+    TuiSink.render(frame)
+}
+
+pub const CHORD_TIMEOUT_MS: u64 = 900
+
+@derive(Copy, Eq)
+pub enum ChordPrefix {
+    Idle,
+    AwaitEnter,
+    AwaitG,
+}
+
+@derive(Copy, Eq)
+pub struct ChordState {
+    pub pending: ChordPrefix,
+    pub started_at_ms: u64,
+}
+
+pub fn ChordState.new() -> ChordState {
+    ChordState { pending: .Idle, started_at_ms: 0 }
+}
+
+// Dominant key-chord router: Enter-prefixed chords and g-prefixed navigation.
+// A chord expires after CHORD_TIMEOUT_MS, or immediately on a backwards clock,
+// so untrusted/missing timestamps never underflow or trap.
+pub fn route_key(chords: ChordState, key: str, now_ms: u64) -> (ChordState, Option<TuiAction>) {
+    let idle = ChordState.new()
+    let expired = chords.pending != .Idle && (now_ms < chords.started_at_ms || now_ms - chords.started_at_ms > CHORD_TIMEOUT_MS)
+    let pending = if expired { ChordPrefix.Idle } else { chords.pending }
+
+    if pending == .AwaitEnter {
+        if key == "Enter" {
+            return (idle, .Some(.Play))
+        }
+        if key == "p" {
+            return (idle, .Some(.NextTrack))
+        }
+        if key == " " || key == "Space" {
+            return (idle, .Some(.Queue))
+        }
+    }
+    if pending == .AwaitG {
+        if key == "h" {
+            return (idle, .Some(.GoHome))
+        }
+        if key == "e" {
+            return (idle, .Some(.GoExplore))
+        }
+        if key == "l" {
+            return (idle, .Some(.GoLibrary))
+        }
+    }
+
+    if key == "Enter" {
+        return (ChordState { pending: .AwaitEnter, started_at_ms: now_ms }, .None)
+    }
+    if key == "g" {
+        return (ChordState { pending: .AwaitG, started_at_ms: now_ms }, .None)
+    }
+    if key == "F1" {
+        return (idle, .Some(.ShowHelp))
+    }
+    if key == "F12" {
+        return (idle, .Some(.ShowLogs))
+    }
+    (idle, .None)
+}
+
+pub struct HelpEntry {
+    pub keys: str,
+    pub label: str,
+}
+
+pub fn help_entries() -> Vec<HelpEntry> {
+    let entries: Vec<HelpEntry> = [
+        HelpEntry { keys: "Tab / l / Right", label: "Focus next pane" },
+        HelpEntry { keys: "BackTab / h / Left", label: "Focus previous pane" },
+        HelpEntry { keys: "j / Down", label: "Move down" },
+        HelpEntry { keys: "k / Up", label: "Move up" },
+        HelpEntry { keys: "Space", label: "Toggle play / pause" },
+        HelpEntry { keys: "n", label: "Next track" },
+        HelpEntry { keys: "p", label: "Previous track" },
+        HelpEntry { keys: "q", label: "Quit" },
+        HelpEntry { keys: "Enter Enter", label: "Play" },
+        HelpEntry { keys: "Enter p", label: "Next track" },
+        HelpEntry { keys: "Enter Space", label: "Queue" },
+        HelpEntry { keys: "g h / g e / g l", label: "Home / Explore / Library" },
+        HelpEntry { keys: "F1", label: "Toggle help" },
+        HelpEntry { keys: "F12", label: "Toggle redacted logs" },
+    ]
+    entries
+}
+
+// UTF-8 codepoint-safe truncation for narrow or zero-width terminals.
+pub fn fit_text(text: str, width: u64) -> str {
+    let n = text.len()
+    if width == 0 || n == 0 {
+        return ""
+    }
+    let i: u64 = 0
+    let cols: u64 = 0
+    while i < n && cols < width {
+        let b = text.byte(i)
+        let seq: u64 =
+            if b < 128 { 1 }
+            else if b >= 240 { 4 }
+            else if b >= 224 { 3 }
+            else if b >= 192 { 2 }
+            else { 1 }
+        if i + seq > n {
+            break
+        }
+        i = i + seq
+        cols = cols + 1
+    }
+    if i >= n {
+        return text.clone()
+    }
+    text[0..i]
+}
+
+pub fn render_help(width: u64, max_rows: u64) -> str {
+    if width == 0 || max_rows == 0 {
+        return ""
+    }
+    let entries: Vec<HelpEntry> = help_entries()
+    let out = ""
+    let rows: u64 = 0
+    let first = true
+    if rows < max_rows {
+        out.push(fit_text("Preet TUI — Commands & Keys", width))
+        first = false
+        rows = rows + 1
+    }
+    for i in 0..entries.len() {
+        if rows >= max_rows {
+            break
+        }
+        if !first {
+            out.push("\n")
+        }
+        let line = "${entries[i].keys} — ${entries[i].label}"
+        out.push(fit_text(line, width))
+        first = false
+        rows = rows + 1
+    }
+    out
+}
+
+const TUI_REDACTED: str = "[REDACTED]"
+
+fn is_value_delim(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+        || b == 59 || b == 38 || b == 34 || b == 39
+        || b == 44 || b == 41 || b == 93 || b == 125 || b == 35
+}
+
+fn is_key_boundary_before(input: str, idx: u64) -> bool {
+    if idx == 0 {
+        return true
+    }
+    let b = input.byte(idx - 1)
+    let is_alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    !is_alnum && b != 95 && b != 45
+}
+
+fn match_ascii_ci(input: str, pos: u64, needle_lower: str) -> bool {
+    if pos + needle_lower.len() > input.len() {
+        return false
+    }
+    for i in 0..needle_lower.len() {
+        let b = input.byte(pos + i)
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if lb != needle_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+fn skip_ws(input: str, start: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= input.len() {
+            break i
+        }
+        let b = input.byte(i)
+        if b == 32 || b == 9 {
+            continue(i + 1)
+        }
+        break i
+    }
+}
+
+fn skip_until_delim(input: str, start: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= input.len() || is_value_delim(input.byte(i)) {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+fn skip_redacted_value(input: str, start: u64) -> u64 {
+    let rlen = TUI_REDACTED.len()
+    if start + rlen <= input.len() {
+        let after = start + rlen
+        if after == input.len() || is_value_delim(input.byte(after)) {
+            let exact = for j in 0..rlen {
+                if input.byte(start + j) != TUI_REDACTED.byte(j) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if exact {
+                return after
+            }
+        }
+    }
+    skip_until_delim(input, start)
+}
+
+fn skip_until_newline(input: str, start: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= input.len() {
+            break i
+        }
+        let b = input.byte(i)
+        if b == 10 || b == 13 {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+fn skip_json_string_end(input: str, start: u64) -> u64 {
+    loop (i: u64 = start, escaped: bool = false) {
+        if i >= input.len() {
+            break i
+        }
+        let b = input.byte(i)
+        if escaped {
+            continue(i + 1, false)
+        }
+        if b == 92 {
+            continue(i + 1, true)
+        }
+        if b == 34 {
+            break i
+        }
+        continue(i + 1, false)
+    }
+}
+
+fn header_colon_after(input: str, i: u64) -> u64 {
+    if !is_key_boundary_before(input, i) {
+        return 0
+    }
+    let n: u64 =
+        if match_ascii_ci(input, i, "proxy-authorization") { 19 }
+        else if match_ascii_ci(input, i, "authorization") { 13 }
+        else if match_ascii_ci(input, i, "set-cookie") { 10 }
+        else if match_ascii_ci(input, i, "cookie") { 6 }
+        else { 0 }
+    if n == 0 {
+        return 0
+    }
+    let j = skip_ws(input, i + n)
+    if j < input.len() && input.byte(j) == 58 {
+        return j + 1
+    }
+    0
+}
+
+// Structured redactor for the F12 log view. Scrubs on any host while copying
+// non-secret UTF-8 bytes verbatim:
+// - Header forms: Authorization:, Proxy-Authorization:, Cookie:, Set-Cookie:
+// - Cookie keys: SID=, SAPISID=, HSID=, SSID=, APISID=, __Secure-*=
+// - JSON fields: "Authorization", "Cookie", "Set-Cookie", "po_token", "poToken", "SAPISID"
+// - Auth schemes: Bearer <token>, SAPISIDHASH <token>
+// - Signed query params: sig=, n=, pot=, expire=, po_token=, signature=, lsig=
+pub fn redact_log_line(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let at_boundary = is_key_boundary_before(input, i)
+
+        // 1. Header form: "Name:" followed by an opaque value until newline.
+        if at_boundary {
+            let after_colon = header_colon_after(input, i)
+            if after_colon > 0 {
+                out.push_str(input[i..after_colon])
+                out.push_str(" ")
+                out.push_str(TUI_REDACTED)
+                i = skip_until_newline(input, after_colon)
+                continue
+            }
+        }
+
+        // 2. Bearer <token> (case-insensitive).
+        if at_boundary && match_ascii_ci(input, i, "bearer ") {
+            out.push_str(input[i..(i + 7)])
+            out.push_str(TUI_REDACTED)
+            let vstart = skip_ws(input, i + 7)
+            i = skip_redacted_value(input, vstart)
+            continue
+        }
+
+        // 3. SAPISIDHASH <token> auth scheme.
+        if at_boundary && match_ascii_ci(input, i, "sapisidhash ") {
+            out.push_str(input[i..(i + 12)])
+            out.push_str(TUI_REDACTED)
+            let vstart = skip_ws(input, i + 12)
+            i = skip_redacted_value(input, vstart)
+            continue
+        }
+
+        // 4. JSON fields with quoted keys.
+        if input.byte(i) == 34 {
+            let matched_key: u64 =
+                if match_ascii_ci(input, i, "\"proxy-authorization\"") { 21 }
+                else if match_ascii_ci(input, i, "\"authorization\"") { 15 }
+                else if match_ascii_ci(input, i, "\"set-cookie\"") { 12 }
+                else if match_ascii_ci(input, i, "\"cookie\"") { 8 }
+                else if match_ascii_ci(input, i, "\"po_token\"") { 10 }
+                else if match_ascii_ci(input, i, "\"potoken\"") { 9 }
+                else if match_ascii_ci(input, i, "\"sapisid\"") { 9 }
+                else { 0 }
+            if matched_key > 0 {
+                let after_key = skip_ws(input, i + matched_key)
+                if after_key < input.len() && input.byte(after_key) == 58 {
+                    let after_colon = skip_ws(input, after_key + 1)
+                    if after_colon < input.len() && input.byte(after_colon) == 34 {
+                        out.push_str(input[i..(after_colon + 1)])
+                        out.push_str(TUI_REDACTED)
+                        out.push_byte(34)
+                        let val_end = skip_json_string_end(input, after_colon + 1)
+                        i = if val_end < input.len() { val_end + 1 } else { val_end }
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 5. __Secure-<name>=<value>.
+        if at_boundary && match_ascii_ci(input, i, "__secure-") {
+            let eq = loop (j: u64 = i + 9) {
+                if j >= input.len() {
+                    break input.len()
+                }
+                let b = input.byte(j)
+                if b == 61 {
+                    break j
+                }
+                if is_value_delim(b) {
+                    break input.len()
+                }
+                continue(j + 1)
+            }
+            if eq < input.len() {
+                out.push_str(input[i..(eq + 1)])
+                out.push_str(TUI_REDACTED)
+                i = skip_redacted_value(input, eq + 1)
+                continue
+            }
+        }
+
+        // 6. Key=Value secrets (cookies, auth tokens & signed query params on ANY host).
+        if at_boundary {
+            let kv_len: u64 =
+                if match_ascii_ci(input, i, "sapisid=") { 8 }
+                else if match_ascii_ci(input, i, "hsid=") { 5 }
+                else if match_ascii_ci(input, i, "ssid=") { 5 }
+                else if match_ascii_ci(input, i, "apisid=") { 7 }
+                else if match_ascii_ci(input, i, "sid=") { 4 }
+                else if match_ascii_ci(input, i, "cookies=") { 8 }
+                else if match_ascii_ci(input, i, "cookie=") { 7 }
+                else if match_ascii_ci(input, i, "authorization=") { 14 }
+                else if match_ascii_ci(input, i, "auth=") { 5 }
+                else if match_ascii_ci(input, i, "po_token=") { 9 }
+                else if match_ascii_ci(input, i, "potoken=") { 8 }
+                else if match_ascii_ci(input, i, "token=") { 6 }
+                else if match_ascii_ci(input, i, "signature=") { 10 }
+                else if match_ascii_ci(input, i, "expire=") { 7 }
+                else if match_ascii_ci(input, i, "lsig=") { 5 }
+                else if match_ascii_ci(input, i, "sig=") { 4 }
+                else if match_ascii_ci(input, i, "pot=") { 4 }
+                else if match_ascii_ci(input, i, "n=") { 2 }
+                else { 0 }
+            if kv_len > 0 {
+                out.push_str(input[i..(i + kv_len)])
+                out.push_str(TUI_REDACTED)
+                i = skip_redacted_value(input, i + kv_len)
+                continue
+            }
+        }
+
+        out.push_byte(input.byte(i))
+        i = i + 1
+    }
+    out.to_str() catch { std.Malformed { .. } => TUI_REDACTED }
+}
+
+pub fn render_log_view(lines: [str], width: u64, max_rows: u64) -> str {
+    if width == 0 || max_rows == 0 {
+        return ""
+    }
+    let out = ""
+    for i in 0..lines.len() {
+        if i >= max_rows {
+            break
+        }
+        if i > 0 {
+            out.push("\n")
+        }
+        let redacted = redact_log_line(lines[i])
+        out.push(fit_text(redacted, width))
+    }
+    out
+}
+
+pub fn render_frame_sized(state: TuiState, words: [str], cursor: preet_contract.LyricCursor, width: u64, height: u64) needs { TuiSink } {
+    let lyric_line =
+        if width == 0 || height == 0 {
+            ""
+        } else {
+            fit_text(render_lyric_line_words(words, cursor.active_word), width).clone()
+        }
+    let frame = TuiFrame {
+        pane: state.pane,
+        surface: pane_surface(state.pane, true),
+        ink: .Active,
+        selected: clamp_selection(state.selected, state.queue_len),
+        queue_len: state.queue_len,
+        paused: state.paused,
+        lyric_line: lyric_line.clone(),
+    }
+    TuiSink.render(frame)
+}

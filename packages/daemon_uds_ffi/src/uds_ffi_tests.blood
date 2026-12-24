@@ -1,0 +1,164 @@
+namespace preet_daemon_uds_ffi;
+
+priv const TEST_SOCK_PATH: str = "/tmp/preet_uds_ffi_test.sock"
+
+priv fn cleanup_sock(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.remove(path)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn make_long_path() -> str {
+    let s: str = "/tmp/"
+    for _ in 0..160 {
+        s.push("a")
+    }
+    s
+}
+
+test "status_to_ipc_err maps all uds status codes cleanly" {
+    assert status_to_ipc_err(UDS_ERR_INVALID_ARG).kind == .MalformedFrame
+    assert status_to_ipc_err(UDS_ERR_PATH_TOO_LONG).kind == .MalformedFrame
+    assert status_to_ipc_err(UDS_ERR_SYS).kind == .Disconnected
+    assert status_to_ipc_err(UDS_ERR_PEER_AUTH).kind == .UnauthorizedPeer
+    assert status_to_ipc_err(UDS_ERR_FRAME_EMPTY).kind == .MalformedFrame
+    assert status_to_ipc_err(UDS_ERR_FRAME_TOO_LARGE).kind == .FrameTooLarge
+    assert status_to_ipc_err(UDS_ERR_BUFFER_TOO_SMALL).kind == .FrameTooLarge
+    assert status_to_ipc_err(UDS_ERR_EOF).kind == .Disconnected
+    assert status_to_ipc_err(-999).kind == .MalformedFrame
+}
+
+test "overlong socket path is rejected with IpcErr" {
+    provide { std.mem.Arena, UdsC } {
+        let long_path = make_long_path()
+        let listen_rejected = try {
+            let _ = listen(long_path, 4)?
+            false
+        } catch {
+            preet_contract.IpcErr { kind, .. } => kind == .MalformedFrame,
+        }
+        assert listen_rejected
+
+        let connect_rejected = try {
+            let _ = connect(long_path)?
+            false
+        } catch {
+            preet_contract.IpcErr { kind, .. } => kind == .MalformedFrame,
+        }
+        assert connect_rejected
+    }
+}
+
+test "empty and oversized frame sends are rejected with IpcErr" {
+    provide { UdsC } {
+        let empty: Vec<u8> = Vec.new()
+        let empty_rejected = try {
+            send_frame(0, empty.view_of())?
+            false
+        } catch {
+            preet_contract.IpcErr { kind, .. } => kind == .MalformedFrame,
+        }
+        assert empty_rejected
+
+        let big: Vec<u8> = Vec.with_capacity(MAX_FRAME_BYTES + 1)
+        for _ in 0..(MAX_FRAME_BYTES + 1) {
+            big.push(42u8)
+        }
+        let big_rejected = try {
+            send_frame(0, big.view_of())?
+            false
+        } catch {
+            preet_contract.IpcErr { kind, .. } => kind == .FrameTooLarge,
+        }
+        assert big_rejected
+    }
+}
+
+test "listen connect accept send_frame recv_frame round-trip" {
+    provide { std.sys.Host, std.mem.Arena, UdsC } {
+        cleanup_sock(TEST_SOCK_PATH)
+
+        let listen_fd = try {
+            listen(TEST_SOCK_PATH, 4)?
+        } catch {
+            preet_contract.IpcErr { .. } => {
+                cleanup_sock(TEST_SOCK_PATH)
+                assert false
+                return
+            },
+        }
+
+        let client_fd = try {
+            connect(TEST_SOCK_PATH)?
+        } catch {
+            preet_contract.IpcErr { .. } => {
+                close(listen_fd)
+                cleanup_sock(TEST_SOCK_PATH)
+                assert false
+                return
+            },
+        }
+
+        let server_fd = try {
+            accept(listen_fd)?
+        } catch {
+            preet_contract.IpcErr { .. } => {
+                close(client_fd)
+                close(listen_fd)
+                cleanup_sock(TEST_SOCK_PATH)
+                assert false
+                return
+            },
+        }
+
+        let payload: Vec<u8> = Vec.new()
+        payload.push(0x50u8) // 'P'
+        payload.push(0x52u8) // 'R'
+        payload.push(0x45u8) // 'E'
+        payload.push(0x45u8) // 'E'
+        payload.push(0x54u8) // 'T'
+
+        let sent_ok = try {
+            send_frame(client_fd, payload.view_of())?
+            true
+        } catch {
+            preet_contract.IpcErr { .. } => false,
+        }
+        assert sent_ok
+
+        let recv_buf: Vec<u8> = Vec.with_capacity(64)
+        for _ in 0..64 {
+            recv_buf.push(0u8)
+        }
+
+        let got_len: u64 = try {
+            recv_frame(server_fd, mut recv_buf.items.slice_mut(0, 64))?
+        } catch {
+            preet_contract.IpcErr { .. } => {
+                close(server_fd)
+                close(client_fd)
+                close(listen_fd)
+                cleanup_sock(TEST_SOCK_PATH)
+                assert false
+                return
+            },
+        }
+
+        assert got_len == 5u64
+        assert recv_buf[0] == 0x50u8
+        assert recv_buf[1] == 0x52u8
+        assert recv_buf[2] == 0x45u8
+        assert recv_buf[3] == 0x45u8
+        assert recv_buf[4] == 0x54u8
+
+        close(server_fd)
+        close(client_fd)
+        close(listen_fd)
+        let _ = cleanup_sock(TEST_SOCK_PATH)
+    }
+}

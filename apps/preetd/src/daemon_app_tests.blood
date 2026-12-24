@@ -1,0 +1,337 @@
+namespace preetd_app;
+
+test "boot_daemon_in_memory initializes host, storage, settings, and unix 0600 policy" {
+    let rt = boot_daemon_in_memory("/tmp/preet-test")?
+    assert rt.protocol_version == preet_daemon_host.PROTOCOL_VERSION
+    assert rt.storage_version == 1
+    assert rt.host.db_version == 1
+    assert rt.using_in_memory_storage
+    assert rt.transport.kind == preet_daemon.TransportKind.UnixDomainSocket
+    assert rt.transport.socket_mode == preet_daemon.UNIX_SOCKET_MODE
+    assert rt.transport.require_same_uid_peer
+    assert rt.settings.theme_id == "studio"
+    assert rt.settings.volume_pct == 100
+    assert rt.host.cursor.epoch == 1
+    assert rt.host.cursor.seq == 0
+    assert rt.host.cursor.queue_rev == 1
+}
+
+test "transport policy enforces unix 0600 and windows PIPE_REJECT_REMOTE_CLIENTS" {
+    let unix_cfg = transport_for_kind(preet_daemon.TransportKind.UnixDomainSocket, "/tmp/preet-test")
+    preet_daemon.validate_transport_config(unix_cfg)?
+    assert unix_cfg.socket_mode == 0x180
+    assert unix_cfg.require_same_uid_peer
+
+    let bad_unix = preet_daemon.TransportConfig {
+        kind: preet_daemon.TransportKind.UnixDomainSocket,
+        endpoint: unix_cfg.endpoint,
+        lock_path: unix_cfg.lock_path,
+        socket_mode: 0x1b6, // 0666 MUST be rejected
+        require_same_uid_peer: true,
+        reject_remote_clients: false,
+    }
+    let bad_unix_rejected = try {
+        provide {
+            preet_storage_live.StoreBackend.InMemory,
+            preet_settings.SettingsStore.InMemory,
+            preet_db_schema.MigrationRunner.DryRun,
+        } {
+            let _ = boot_daemon(move bad_unix, true)?
+        }
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .UnauthorizedPeer,
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert bad_unix_rejected
+
+    let win_cfg = transport_for_kind(preet_daemon.TransportKind.WindowsNamedPipe, "/tmp/preet-test")
+    preet_daemon.validate_transport_config(win_cfg)?
+    assert win_cfg.reject_remote_clients
+    assert win_cfg.require_same_uid_peer
+    preet_daemon.verify_windows_pipe_flags(preet_daemon.PIPE_REJECT_REMOTE_CLIENTS)?
+
+    let bad_win = preet_daemon.TransportConfig {
+        kind: preet_daemon.TransportKind.WindowsNamedPipe,
+        endpoint: win_cfg.endpoint,
+        lock_path: win_cfg.lock_path,
+        socket_mode: 0,
+        require_same_uid_peer: true,
+        reject_remote_clients: false,
+    }
+    let bad_win_rejected = try {
+        provide {
+            preet_storage_live.StoreBackend.InMemory,
+            preet_settings.SettingsStore.InMemory,
+            preet_db_schema.MigrationRunner.DryRun,
+        } {
+            let _ = boot_daemon(move bad_win, true)?
+        }
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .UnauthorizedPeer,
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert bad_win_rejected
+}
+
+test "format_startup_summary contains zero secrets" {
+    let rt = boot_daemon_in_memory("/tmp/preet-test")?
+    let summary = format_startup_summary(rt)
+    assert summary.contains("preetd ready")
+    assert summary.contains("in-memory")
+    assert summary.contains("mode 0600")
+    assert summary.contains("proto ")
+    assert !summary.contains("SAPISID")
+    assert !summary.contains("cookie")
+    assert !summary.contains("Cookie")
+    assert !summary.contains("po_token")
+    assert !summary.contains("Authorization")
+    assert !summary.contains("api_key")
+}
+
+test "format_startup_summary omits generic credential markers" {
+    let rt = boot_daemon_in_memory("/tmp/preet-test")?
+    let summary = format_startup_summary(rt)
+    assert !preet_cli.contains_secret_marker(summary)
+    assert !summary.contains("secret")
+    assert !summary.contains("token")
+    assert !summary.contains("Bearer")
+    assert !summary.contains("password")
+    assert !summary.contains("SID=")
+    assert summary.contains("preetd ready")
+    assert summary.contains("proto ${preet_daemon_host.PROTOCOL_VERSION}")
+}
+
+test "handle_command routes commands cleanly through DaemonHost" {
+    let rt = boot_daemon_in_memory("/tmp/preet-test")?
+    let (rt1, vol_msg) = handle_command(move rt, preet_cli.CliCommand.Volume { pct: 150 })?
+    assert vol_msg == "ok: volume 150%"
+    assert rt1.host.player.volume_pct == 150
+    assert rt1.host.cursor.seq == 1
+
+    let (rt2, play_msg) = handle_command(move rt1, preet_cli.CliCommand.Play)?
+    assert play_msg == "ok: play"
+    assert rt2.host.player.status == .Playing
+    assert rt2.host.cursor.seq == 2
+
+    let (rt3, status_msg) = handle_command(move rt2, preet_cli.CliCommand.Status)?
+    assert status_msg.contains("playing")
+    assert status_msg.contains("volume 150%")
+    assert rt3.host.cursor.seq == 2
+}
+
+test "apply_theme updates daemon settings snapshot and rejects unknown ids" {
+    provide {
+        preet_storage_live.StoreBackend.InMemory,
+        preet_settings.SettingsStore.InMemory,
+        preet_theme_store.ThemeRegistry.InMemory,
+        preet_db_schema.MigrationRunner.DryRun,
+    } {
+        let transport = transport_for_kind(preet_daemon.TransportKind.UnixDomainSocket, "/tmp/preet-test")
+        let rt = boot_daemon(move transport, true)?
+        assert rt.settings.theme_id == "studio"
+
+        let rt1 = apply_theme(move rt, "everforest-dark")?
+        assert rt1.settings.theme_id == "everforest-dark"
+        assert preet_theme_store.ThemeRegistry.active_id() == "everforest-dark"
+
+        let rejected = try {
+            let _ = apply_theme(move rt1, "not-a-theme")?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "id",
+        }
+        assert rejected
+        assert preet_settings.SettingsStore.load().theme_id == "everforest-dark"
+    }
+}
+
+test "parse_live_config trims whitespace and drops empty env vars" {
+    let cfg = parse_live_config(.Some("  /tmp/p.db  "), .Some("   "), .None)
+    assert cfg.db_path == .Some("/tmp/p.db")
+    assert cfg.socket_path == .None
+    assert cfg.theme_id == .None
+
+    let cfg2 = parse_live_config(.None, .Some("/tmp/p.sock"), .Some(" everforest-dark "))
+    assert cfg2.db_path == .None
+    assert cfg2.socket_path == .Some("/tmp/p.sock")
+    assert cfg2.theme_id == .Some("everforest-dark")
+}
+
+test "parse_live_config normalizes empty and whitespace-only env values" {
+    let empty_cfg = parse_live_config(.Some(""), .Some(""), .Some(""))
+    assert empty_cfg.db_path == .None
+    assert empty_cfg.socket_path == .None
+    assert empty_cfg.theme_id == .None
+
+    let ws_cfg = parse_live_config(.Some("   "), .Some("\t\n"), .Some(" \t "))
+    assert ws_cfg.db_path == .None
+    assert ws_cfg.socket_path == .None
+    assert ws_cfg.theme_id == .None
+
+    let trimmed = parse_live_config(
+        .Some("\t/tmp/preet.db\n"),
+        .Some("  /tmp/preet.sock\t"),
+        .Some("\n paper \t"),
+    )
+    assert trimmed.db_path == .Some("/tmp/preet.db")
+    assert trimmed.socket_path == .Some("/tmp/preet.sock")
+    assert trimmed.theme_id == .Some("paper")
+}
+
+test "dispatch_frame_payload handles valid and malformed frames without panicking" {
+    let rt = boot_daemon_in_memory("/tmp/preet-test")?
+    let (rt1, resp_ok) = dispatch_frame_payload(move rt, std.bytes.of_str("status").view_of())?
+    assert resp_ok.contains("stopped")
+
+    let (rt2, resp_empty) = dispatch_frame_payload(move rt1, std.bytes.of_str("   ").view_of())?
+    assert resp_empty.contains("err: parse command:")
+
+    let (_, resp_bad_cmd) = dispatch_frame_payload(move rt2, std.bytes.of_str("nope-cmd").view_of())?
+    assert resp_bad_cmd.contains("err: parse ")
+}
+
+test "dispatch_frame_payload handles show-source, probe, and replay commands cleanly" {
+    let rt = boot_daemon_in_memory("/tmp/preet-test")?
+    let (rt1, resp_source) = dispatch_frame_payload(move rt, std.bytes.of_str("--show-source").view_of())?
+    assert resp_source == "source: none"
+    assert rt1.host.cursor.seq == 0
+
+    let (rt2, resp_probe) = dispatch_frame_payload(move rt1, std.bytes.of_str("probe").view_of())?
+    assert resp_probe == "probe: ok"
+    assert rt2.host.cursor.seq == 0
+
+    let (rt3, resp_replay) = dispatch_frame_payload(move rt2, std.bytes.of_str("-i {\"ok\":true}").view_of())?
+    assert resp_replay.contains("replay: ok: replay ")
+    assert resp_replay.contains("bytes")
+    assert rt3.host.cursor.seq == 0
+}
+
+test "dispatch_frame_payload replay never echoes secret-like JSON keys or values" {
+    let rt = boot_daemon_in_memory("/tmp/preet-test")?
+    let frame = "-i {\"cookie\":\"SAPISID=SAPISECRET\",\"po_token\":\"POTOKENSECRET\",\"authorization\":\"BEARERSECRET\",\"ok\":true}"
+    let (rt1, resp) = dispatch_frame_payload(move rt, std.bytes.of_str(frame).view_of())?
+    assert resp.contains("replay: ok: replay ")
+    assert !preet_cli.contains_secret_marker(resp)
+    assert !resp.contains("SAPISID")
+    assert !resp.contains("SAPISECRET")
+    assert !resp.contains("cookie")
+    assert !resp.contains("po_token")
+    assert !resp.contains("POTOKENSECRET")
+    assert !resp.contains("authorization")
+    assert !resp.contains("Bearer")
+    assert !resp.contains("BEARERSECRET")
+    assert rt1.host.cursor.seq == 0
+
+    let (rt2, resp_bad) = dispatch_frame_payload(
+        move rt1,
+        std.bytes.of_str("-i {\"cookie\":\"SAPISID=BADSECRET\"").view_of(),
+    )?
+    assert resp_bad.contains("err: parse input:")
+    assert !preet_cli.contains_secret_marker(resp_bad)
+    assert !resp_bad.contains("BADSECRET")
+    assert !resp_bad.contains("SAPISID")
+    assert rt2.host.cursor.seq == 0
+}
+
+test "dispatch_frame_payload replay preserves literal spaces in JSON payload" {
+    let rt = boot_daemon_in_memory("/tmp/preet-test")?
+    let json = "{\"title\": \"Hello world\", \"artist\": \"Test Artist\"}"
+    let frame = "-i ${json}"
+    let cmd = decode_command_payload(std.bytes.of_str(frame).view_of())?
+    match cmd {
+        preet_cli.CliCommand.Replay { input } => assert input == json,
+        _ => assert false,
+    }
+    let (rt1, resp) = dispatch_frame_payload(move rt, std.bytes.of_str(frame).view_of())?
+    assert resp == "replay: ok: replay ${json.len()} bytes"
+    assert rt1.host.cursor.seq == 0
+
+    let alias_frame = "--input   ${json}"
+    let (rt2, resp_alias) = dispatch_frame_payload(
+        move rt1,
+        std.bytes.of_str(alias_frame).view_of(),
+    )?
+    assert resp_alias == "replay: ok: replay ${json.len()} bytes"
+    assert rt2.host.cursor.seq == 0
+
+    let quoted_frame = "-i \"{\\\"title\\\": \\\"Hello world\\\"}\""
+    let (rt3, resp_quoted) = dispatch_frame_payload(
+        move rt2,
+        std.bytes.of_str(quoted_frame).view_of(),
+    )?
+    assert resp_quoted.contains("replay: ok: replay ")
+    assert !resp_quoted.contains("err:")
+    assert rt3.host.cursor.seq == 0
+}
+
+test "dispatch_frame_payload replay preserves Devanagari UTF-8 with spaces" {
+    let rt = boot_daemon_in_memory("/tmp/preet-test")?
+    let json = "{\"lyric\": \"किताबें प्यार\", \"title\": \"नमस्ते दुनिया\"}"
+    let frame = "-i ${json}"
+    let cmd = decode_command_payload(std.bytes.of_str(frame).view_of())?
+    match cmd {
+        preet_cli.CliCommand.Replay { input } => assert input == json,
+        _ => assert false,
+    }
+    let (rt1, resp) = dispatch_frame_payload(move rt, std.bytes.of_str(frame).view_of())?
+    assert resp == "replay: ok: replay ${json.len()} bytes"
+    assert !resp.contains("err:")
+    assert rt1.host.cursor.seq == 0
+}
+
+test "dispatch_frame_payload replay preserves escaped quotes and never echoes secrets" {
+    let rt = boot_daemon_in_memory("/tmp/preet-test")?
+    let json = "{\"title\": \"say \\\"hi\\\" world\", \"cookie\": \"SAPISID=SPACEDSECRET\"}"
+    let frame = "-i ${json}"
+    let cmd = decode_command_payload(std.bytes.of_str(frame).view_of())?
+    match cmd {
+        preet_cli.CliCommand.Replay { input } => {
+            assert input == json
+            assert input.contains("say \\\"hi\\\" world")
+        },
+        _ => assert false,
+    }
+    let (rt1, resp) = dispatch_frame_payload(move rt, std.bytes.of_str(frame).view_of())?
+    assert resp == "replay: ok: replay ${json.len()} bytes"
+    assert !resp.contains("err:")
+    assert !preet_cli.contains_secret_marker(resp)
+    assert !resp.contains("SAPISID")
+    assert !resp.contains("SPACEDSECRET")
+    assert !resp.contains("cookie")
+    assert rt1.host.cursor.seq == 0
+}
+
+test "dispatch_frame_payload preserves single-token commands and malformed input errors" {
+    let rt = boot_daemon_in_memory("/tmp/preet-test")?
+    let (rt1, status) = dispatch_frame_payload(move rt, std.bytes.of_str("status").view_of())?
+    assert status.contains("stopped")
+    assert rt1.host.cursor.seq == 0
+
+    let (rt2, vol) = dispatch_frame_payload(
+        move rt1,
+        std.bytes.of_str("  volume\t150  ").view_of(),
+    )?
+    assert vol == "ok: volume 150%"
+    assert rt2.host.player.volume_pct == 150
+    assert rt2.host.cursor.seq == 1
+
+    let (rt3, source) = dispatch_frame_payload(
+        move rt2,
+        std.bytes.of_str("--show-source").view_of(),
+    )?
+    assert source == "source: none"
+    assert rt3.host.cursor.seq == 1
+
+    let (rt4, probe) = dispatch_frame_payload(move rt3, std.bytes.of_str("probe").view_of())?
+    assert probe == "probe: ok"
+    assert rt4.host.cursor.seq == 1
+
+    let (rt5, bad) = dispatch_frame_payload(
+        move rt4,
+        std.bytes.of_str("-i {\"title\": \"unterminated space").view_of(),
+    )?
+    assert bad.contains("err: parse input:")
+    assert rt5.host.cursor.seq == 1
+}

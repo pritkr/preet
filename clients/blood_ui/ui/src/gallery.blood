@@ -1,0 +1,186 @@
+namespace preet_blood_ui;
+
+pub struct GalleryReport {
+    pub theme_id: str,
+    pub render_tier: preet_contract.RenderTier,
+    pub glass_styles: Vec<GlassStyle>,
+    pub dark_ink_ok: bool,
+    pub light_ink_ok: bool,
+    pub dark_contrasts: preet_palette.InkContrasts,
+    pub light_contrasts: preet_palette.InkContrasts,
+    pub virtual_lists_blur_free: bool,
+    pub lyrics_solid_and_sharp: bool,
+    pub dock_queue_materials_ok: bool,
+    pub paper_disables_frost: bool,
+    pub kawarp_tier_b_ok: bool,
+    pub lyric_pre_onset_zero_lit_ok: bool,
+}
+
+pub service GallerySink {
+    fn record(report: GalleryReport) -> ();
+}
+
+pub layer GallerySink.Noop: GallerySink {
+    fn record(_report: GalleryReport) -> () {}
+}
+
+priv fn find_theme_tint(theme_id: str, has_frost: bool, fallback_alpha: f32) -> f32 {
+    let themes = preet_theme.builtin_themes()
+    for t in themes {
+        if t.id == theme_id {
+            return preet_theme.effective_glass_tint(t.glass, has_frost)
+        }
+    }
+    preet_blood_ui_platform.glass_tint_alpha(has_frost, fallback_alpha)
+}
+
+priv fn find_theme_glass_enabled(theme_id: str) -> bool {
+    let themes = preet_theme.builtin_themes()
+    for t in themes {
+        if t.id == theme_id {
+            return t.glass.enabled
+        }
+    }
+    true
+}
+
+priv fn verify_dock_queue_materials() -> bool {
+    let dock_dark = resolve_glass_style(.Dock, true, false, layer_studio_tint(.Dock, true))
+    let dock_light = resolve_glass_style(.Dock, true, false, layer_studio_tint(.Dock, false))
+    let queue_dark = resolve_glass_style(.Queue, true, false, layer_studio_tint(.Queue, true))
+    let queue_light = resolve_glass_style(.Queue, true, false, layer_studio_tint(.Queue, false))
+    dock_dark.alpha == 0.68 && dock_light.alpha == 0.76 && dock_dark.blur_dp == 24.0
+        && queue_dark.alpha == 0.82 && queue_light.alpha == 0.88 && queue_dark.blur_dp == 24.0
+}
+
+priv fn verify_paper_disables_frost() -> bool {
+    let paper_enabled = find_theme_glass_enabled("paper")
+    if paper_enabled {
+        return false
+    }
+    for layer in glass_pyramid() {
+        let style = resolve_layer_glass_style(layer, paper_enabled, true, false, 0.68)
+        if style.frost_active || !style.opaque_fallback || style.blur_dp != 0.0 {
+            return false
+        }
+        if style.alpha < 0.90 || style.alpha > 0.98 {
+            return false
+        }
+        if !style.specular_hairline || style.hairline_width_dp != 1.0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn verify_kawarp_tier_b() -> bool {
+    let play = resolve_kawarp_tier_b(.Landscape, .Immersive, true, true, false, false, 0.05)
+    let browse = resolve_kawarp_tier_b(.Portrait, .Browse, true, true, false, false, 0.02)
+    let paused = resolve_kawarp_tier_b(.Landscape, .Immersive, false, true, false, false, 0.02)
+    let hidden = resolve_kawarp_tier_b(.Landscape, .Immersive, true, false, false, false, 0.02)
+    let reduced = resolve_kawarp_tier_b(.Landscape, .Immersive, true, true, true, false, 0.02)
+    let video = resolve_kawarp_tier_b(.Landscape, .Immersive, true, true, false, true, 0.02)
+
+    play.width == 96 && play.height == 54 && play.animating && play.target_hz <= 12
+        && browse.width == 54 && browse.height == 96 && browse.animating && browse.target_hz <= 6
+        && play.browse_mix == 0.18 && play.immersive_mix == 0.80
+        && play.zoom == 1.42 && play.warp == 0.105 && play.sat == 1.12
+        && play.pulse <= 0.030 && play.dither == 0.70 && play.crossfade_ms == 820
+        && !paused.animating && paused.target_hz == 0
+        && !hidden.animating && hidden.target_hz == 0
+        && !reduced.animating && reduced.target_hz == 0
+        && !video.animating && video.target_hz == 0
+}
+
+priv fn verify_lyric_pre_onset_zero_lit(ink: preet_contract.InkRamp) -> bool {
+    let lit = count_lit_words_at([800, 1400, 2100], 250)
+    let line = build_lyric_line_from_text(
+        "दिल  ने कहा",
+        [
+            LyricWordRange { start: 0, end: 9 },
+            LyricWordRange { start: 11, end: 17 },
+            LyricWordRange { start: 18, end: 27 },
+        ],
+        ["दिल", "ने", "कहा"],
+        lit,
+        ink,
+        DEVANAGARI_MIN_LINE_HEIGHT,
+    )
+    lit == 0
+        && line.lit_words == 0
+        && line.original_text == "दिल  ने कहा"
+        && line.word_ranges.len() == 3
+        && is_lyric_line_safe(line)
+}
+
+pub fn render_gallery(
+    theme_id: str,
+    bg_mode: preet_contract.BgMode,
+    caps: preet_contract.VisualCapabilities,
+    palette_id: preet_palette.EditorialPaletteId,
+    base_alpha: f32,
+) -> GalleryReport needs { GallerySink } {
+    let render_tier = preet_blood_ui_platform.select_render_tier(caps, bg_mode)
+    let glass_enabled = find_theme_glass_enabled(theme_id)
+    let has_frost = caps.native_frost || caps.backdrop_sampling
+    let effective_frost = has_frost && glass_enabled && !caps.reduced_transparency
+    let resolved_alpha = find_theme_tint(theme_id, effective_frost, base_alpha)
+
+    let glass_styles: Vec<GlassStyle> = Vec.with_capacity(7)
+    for layer in glass_pyramid() {
+        glass_styles.push(resolve_layer_glass_style(
+            layer,
+            glass_enabled,
+            has_frost,
+            caps.reduced_transparency,
+            resolved_alpha,
+        ))
+    }
+
+    let palette = preet_palette.editorial_palette(palette_id)
+    let dark_luma = preet_palette.DARK_READING_LUMA_BOUND.to_f64()
+    let light_luma = preet_palette.LIGHT_READING_LUMA_BOUND.to_f64()
+    let dark_contrasts = preet_palette.ink_ramp_contrasts_at_luminance(palette.dark.ink, dark_luma)
+    let light_contrasts = preet_palette.ink_ramp_contrasts_at_luminance(palette.light.ink, light_luma)
+    let dark_ink_ok = preet_palette.verify_ink_ramp_at_luminance(
+        palette.dark.ink,
+        dark_luma,
+        preet_palette.DARK_INK_MINIMUMS,
+    )
+    let light_ink_ok = preet_palette.verify_ink_ramp_at_luminance(
+        palette.light.ink,
+        light_luma,
+        preet_palette.LIGHT_INK_MINIMUMS,
+    )
+
+    let sample_row = build_track_row_model("t1", "Raag Yaman", "Preet", 240_000, palette.dark)
+    let sample_tile = build_album_tile_model("a1", "Evening Ragas", "Live", palette.dark)
+    let virtual_lists_blur_free = is_virtual_list_surface_safe(sample_row.surface)
+        && is_virtual_list_surface_safe(sample_tile.surface)
+
+    let sample_lyric = build_lyric_line_model(["दिल", "ने", "कहा", "है"], 1, palette.dark.ink)
+    let rtl_lyric = build_lyric_line_model(["مرحبا", "Hello", "بالعالم"], 1, palette.light.ink)
+    let lyrics_solid_and_sharp = is_lyric_line_safe(sample_lyric) && is_lyric_line_safe(rtl_lyric)
+    let dock_queue_materials_ok = verify_dock_queue_materials()
+    let paper_disables_frost = verify_paper_disables_frost()
+    let kawarp_tier_b_ok = verify_kawarp_tier_b()
+    let lyric_pre_onset_zero_lit_ok = verify_lyric_pre_onset_zero_lit(palette.dark.ink)
+
+    let report = GalleryReport {
+        theme_id: theme_id.clone(),
+        render_tier,
+        glass_styles,
+        dark_ink_ok,
+        light_ink_ok,
+        dark_contrasts,
+        light_contrasts,
+        virtual_lists_blur_free,
+        lyrics_solid_and_sharp,
+        dock_queue_materials_ok,
+        paper_disables_frost,
+        kawarp_tier_b_ok,
+        lyric_pre_onset_zero_lit_ok,
+    }
+    GallerySink.record(report)
+    report
+}

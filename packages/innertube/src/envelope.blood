@@ -1,0 +1,452 @@
+namespace preet_innertube;
+
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct ClientIdentity {
+    pub id: preet_contract.InnerTubeClientId,
+    pub client_name: str,
+    pub client_version: str,
+    pub user_agent: str,
+    pub hl: str,
+    pub gl: str,
+}
+
+const REDACTED: str = "[REDACTED]"
+
+pub struct RequestEnvelope {
+    pub identity: ClientIdentity,
+    pub endpoint: str,
+    pub body_json: str,
+    pub headers: Vec<HttpHeader>,
+    pub requested_auth: preet_contract.AuthMode,
+    pub auth_user: Option<str>,
+    pub page_id: Option<str>,
+}
+
+pub fn client_label(id: preet_contract.InnerTubeClientId) -> str {
+    match id {
+        preet_contract.InnerTubeClientId.WebRemix => "WEB_REMIX",
+        preet_contract.InnerTubeClientId.Web => "WEB",
+        preet_contract.InnerTubeClientId.MWeb => "MWEB",
+        preet_contract.InnerTubeClientId.VisionOs => "VISIONOS",
+        preet_contract.InnerTubeClientId.AndroidVr => "ANDROID_VR",
+        preet_contract.InnerTubeClientId.Ios => "IOS",
+        preet_contract.InnerTubeClientId.TvSimply => "TVHTML5_SIMPLY",
+    }
+}
+
+pub fn client_identity(id: preet_contract.InnerTubeClientId) -> ClientIdentity {
+    match id {
+        preet_contract.InnerTubeClientId.WebRemix => ClientIdentity {
+            id,
+            client_name: "WEB_REMIX",
+            client_version: "1.20260101.01.00",
+            user_agent: "Mozilla/5.0 Preet/0.1",
+            hl: "en",
+            gl: "US",
+        },
+        preet_contract.InnerTubeClientId.Web => ClientIdentity {
+            id,
+            client_name: "WEB",
+            client_version: "2.20260101.00.00",
+            user_agent: "Mozilla/5.0 Preet/0.1",
+            hl: "en",
+            gl: "US",
+        },
+        preet_contract.InnerTubeClientId.MWeb => ClientIdentity {
+            id,
+            client_name: "MWEB",
+            client_version: "2.20260101.00.00",
+            user_agent: "Mozilla/5.0 Mobile Preet/0.1",
+            hl: "en",
+            gl: "US",
+        },
+        preet_contract.InnerTubeClientId.VisionOs => ClientIdentity {
+            id,
+            client_name: "VISIONOS",
+            client_version: "0.1",
+            user_agent: "com.google.ios.youtube/0.1",
+            hl: "en",
+            gl: "US",
+        },
+        preet_contract.InnerTubeClientId.AndroidVr => ClientIdentity {
+            id,
+            client_name: "ANDROID_VR",
+            client_version: "1.60.19",
+            user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19",
+            hl: "en",
+            gl: "US",
+        },
+        preet_contract.InnerTubeClientId.Ios => ClientIdentity {
+            id,
+            client_name: "IOS",
+            client_version: "20.10.4",
+            user_agent: "com.google.ios.youtube/20.10.4",
+            hl: "en",
+            gl: "US",
+        },
+        preet_contract.InnerTubeClientId.TvSimply => ClientIdentity {
+            id,
+            client_name: "TVHTML5_SIMPLY",
+            client_version: "1.0",
+            user_agent: "Mozilla/5.0 Preet-TV/0.1",
+            hl: "en",
+            gl: "US",
+        },
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_contains_ignore_case(haystack: str, needle: str) -> bool {
+    let nlen = needle.len()
+    let hlen = haystack.len()
+    if nlen == 0 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let limit = hlen - nlen + 1
+    for i in 0..limit {
+        let matched = for j in 0..nlen {
+            if ascii_lower_byte(haystack.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_auth_header_name(name: str) -> bool {
+    ascii_eq_ignore_case(name, "cookie")
+        || ascii_eq_ignore_case(name, "set-cookie")
+        || ascii_eq_ignore_case(name, "authorization")
+        || ascii_eq_ignore_case(name, "proxy-authorization")
+        || ascii_eq_ignore_case(name, "sapisid")
+        || ascii_eq_ignore_case(name, "x-goog-authuser")
+        || ascii_eq_ignore_case(name, "x-goog-pageid")
+        || ascii_eq_ignore_case(name, "x-youtube-client-auth")
+}
+
+priv fn has_ctl_or_crlf(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_brand_value(val: str) -> bool {
+    !val.is_empty() && !has_ctl_or_crlf(val)
+}
+
+pub fn build_brand_account_headers(
+    auth_mode: preet_contract.AuthMode,
+    auth_user: Option<str>,
+    page_id: Option<str>,
+) -> Vec<HttpHeader> {
+    let out: Vec<HttpHeader> = []
+    if auth_mode == .AnonymousOnly {
+        return out
+    }
+    if auth_user is .Some(u) && is_valid_brand_value(u) {
+        out.push(HttpHeader {
+            name: "X-Goog-AuthUser",
+            value: u.clone(),
+        })
+    }
+    if page_id is .Some(p) && is_valid_brand_value(p) {
+        out.push(HttpHeader {
+            name: "X-Goog-PageId",
+            value: p.clone(),
+        })
+    }
+    out
+}
+
+pub fn apply_brand_account_headers(
+    mut headers: Vec<HttpHeader>,
+    auth_mode: preet_contract.AuthMode,
+    auth_user: Option<str>,
+    page_id: Option<str>,
+) {
+    if auth_mode == .AnonymousOnly {
+        return ()
+    }
+    let extra = build_brand_account_headers(auth_mode, auth_user, page_id)
+    for h in extra {
+        headers.push(HttpHeader {
+            name: h.name.clone(),
+            value: h.value.clone(),
+        })
+    }
+}
+
+pub fn header_looks_secret(name: str, value: str) -> bool {
+    is_auth_header_name(name)
+        || ascii_contains_ignore_case(name, "token")
+        || ascii_contains_ignore_case(name, "secret")
+        || ascii_contains_ignore_case(value, "sapisid")
+        || ascii_contains_ignore_case(value, "sapisidhash")
+        || ascii_contains_ignore_case(value, "bearer ")
+        || ascii_contains_ignore_case(value, "bearer\t")
+        || ascii_contains_ignore_case(value, "basic ")
+        || ascii_contains_ignore_case(value, "basic\t")
+        || ascii_contains_ignore_case(value, "po_token")
+        || ascii_contains_ignore_case(value, "potoken=")
+}
+
+pub fn redact_header_value(name: str, value: str) -> str {
+    if header_looks_secret(name, value) {
+        REDACTED
+    } else {
+        value.clone()
+    }
+}
+
+priv fn slice_eq_ascii_ignore_case(s: str, start: u64, end: u64, target: str) -> bool {
+    if end < start {
+        return false
+    }
+    let len = end - start
+    if len != target.len() {
+        return false
+    }
+    for i in 0..len {
+        if ascii_lower_byte(s.byte(start + i)) != ascii_lower_byte(target.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_sensitive_query_param_range(s: str, start: u64, end: u64) -> bool {
+    slice_eq_ascii_ignore_case(s, start, end, "sig")
+        || slice_eq_ascii_ignore_case(s, start, end, "n")
+        || slice_eq_ascii_ignore_case(s, start, end, "pot")
+        || slice_eq_ascii_ignore_case(s, start, end, "expire")
+        || slice_eq_ascii_ignore_case(s, start, end, "po_token")
+        || slice_eq_ascii_ignore_case(s, start, end, "signature")
+        || slice_eq_ascii_ignore_case(s, start, end, "lsig")
+        || slice_eq_ascii_ignore_case(s, start, end, "key")
+        || slice_eq_ascii_ignore_case(s, start, end, "api_key")
+        || slice_eq_ascii_ignore_case(s, start, end, "sparams")
+}
+
+priv fn find_scheme_end(s: str) -> Option<u64> {
+    if s.len() < 3 {
+        return .None
+    }
+    let limit = s.len() - 2
+    for i in 0..limit {
+        if s.byte(i) == 58 && s.byte(i + 1) == 47 && s.byte(i + 2) == 47 {
+            return .Some(i + 3)
+        }
+        let b = s.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn push_range_bytes(mut out: std.bytes.Bytes, s: str, start: u64, end: u64) {
+    let i = start
+    while i < end {
+        out.push_byte(s.byte(i))
+        i = i + 1
+    }
+}
+
+pub fn redact_endpoint_safe(endpoint: str) -> str {
+    let n = endpoint.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0
+
+    // Scrub URL userinfo (scheme://user:pass@host -> scheme://[REDACTED]@host)
+    if find_scheme_end(endpoint) is .Some(auth_start) {
+        let auth_end = auth_start
+        let last_at: Option<u64> = .None
+        while auth_end < n {
+            let b = endpoint.byte(auth_end)
+            if b == 47 || b == 63 || b == 35 {
+                break
+            }
+            if b == 64 {
+                last_at = .Some(auth_end)
+            }
+            auth_end = auth_end + 1
+        }
+        if last_at is .Some(at_pos) {
+            push_range_bytes(mut out, endpoint, 0, auth_start)
+            out.push_str(REDACTED)
+            out.push_byte(64)
+            pos = at_pos + 1
+        }
+    }
+
+    // Copy path up to '?' or '#' or end.
+    while pos < n {
+        let b = endpoint.byte(pos)
+        out.push_byte(b)
+        pos = pos + 1
+        if b == 63 {
+            // Inside query string: scrub sensitive parameter values until '#' or end.
+            while pos < n {
+                if endpoint.byte(pos) == 35 {
+                    break
+                }
+                let p_start = pos
+                let eq_pos: Option<u64> = .None
+                while pos < n {
+                    let qb = endpoint.byte(pos)
+                    if qb == 38 || qb == 35 {
+                        break
+                    }
+                    if qb == 61 && eq_pos is .None {
+                        eq_pos = .Some(pos)
+                    }
+                    pos = pos + 1
+                }
+                let p_end = pos
+                if eq_pos is .Some(eq) {
+                    if is_sensitive_query_param_range(endpoint, p_start, eq) {
+                        push_range_bytes(mut out, endpoint, p_start, eq + 1)
+                        out.push_str(REDACTED)
+                    } else {
+                        push_range_bytes(mut out, endpoint, p_start, p_end)
+                    }
+                } else {
+                    push_range_bytes(mut out, endpoint, p_start, p_end)
+                }
+                if pos < n && endpoint.byte(pos) == 38 {
+                    out.push_byte(38)
+                    pos = pos + 1
+                }
+            }
+            break
+        }
+        if b == 35 {
+            break
+        }
+    }
+
+    // Copy any remaining fragment bytes.
+    push_range_bytes(mut out, endpoint, pos, n)
+    out.to_str() catch { std.Malformed { .. } => REDACTED }
+}
+
+pub fn validate_auth_isolation(
+    client: preet_contract.InnerTubeClientId,
+    requested: preet_contract.AuthMode,
+    headers: [HttpHeader],
+) fails { preet_contract.AuthErr } {
+    let max_mode = preet_contract.max_allowed_auth_mode(client)
+    let label = client_label(client)
+    let has_auth = false
+    let auth_header_name = ""
+
+    for h in headers {
+        if is_auth_header_name(h.name) {
+            has_auth = true
+            if auth_header_name.is_empty() {
+                auth_header_name = h.name.clone()
+            }
+        }
+    }
+
+    if max_mode == .AnonymousOnly {
+        if requested != .AnonymousOnly {
+            fail preet_contract.AuthErr {
+                kind: .ForbiddenAnonymousClient,
+                message: "client $label is strictly AnonymousOnly",
+            }
+        }
+        if has_auth {
+            fail preet_contract.AuthErr {
+                kind: .ForbiddenAnonymousClient,
+                message: "client $label forbids auth header '$auth_header_name' ($REDACTED)",
+            }
+        }
+        return ()
+    }
+
+    if requested == .AnonymousOnly && has_auth {
+        fail preet_contract.AuthErr {
+            kind: .ForbiddenAnonymousClient,
+            message: "AnonymousOnly request on $label forbids auth header '$auth_header_name' ($REDACTED)",
+        }
+    }
+
+    if requested == .CookiesRequired && !has_auth {
+        fail preet_contract.AuthErr {
+            kind: .MissingCookies,
+            message: "client $label requires auth cookies",
+        }
+    }
+}
+
+pub fn build_envelope(
+    id: preet_contract.InnerTubeClientId,
+    endpoint: str,
+    body_json: str,
+    requested_auth: preet_contract.AuthMode,
+    headers: [HttpHeader],
+) -> RequestEnvelope fails { preet_contract.AuthErr } {
+    validate_auth_isolation(id, requested_auth, headers)?
+    let owned_headers: Vec<HttpHeader> = []
+    for h in headers {
+        owned_headers.push(HttpHeader {
+            name: h.name.clone(),
+            value: h.value.clone(),
+        })
+    }
+    RequestEnvelope {
+        identity: client_identity(id),
+        endpoint: endpoint.clone(),
+        body_json: body_json.clone(),
+        headers: owned_headers,
+        requested_auth,
+        auth_user: .None,
+        page_id: .None,
+    }
+}
+
+pub fn format_envelope_safe(env: RequestEnvelope) -> str {
+    let safe_endpoint = redact_endpoint_safe(env.endpoint)
+    let out = "client=${env.identity.client_name} endpoint=$safe_endpoint"
+    for h in env.headers {
+        let safe_val = redact_header_value(h.name, h.value)
+        out.push(" ${h.name}=$safe_val")
+    }
+    out
+}

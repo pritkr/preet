@@ -1,0 +1,376 @@
+{
+  "version": 1,
+  "description": "Six editorial fallback palettes from docs/architecture_and_build_plan.md section 6.3. Solid 100%-opacity ink only; ramp.active_ink == ink.active.",
+  "ink_ramps": {
+    "dark": {
+      "active": "#FFF9F1",
+      "near": "#E3DED7",
+      "middle": "#CBC7C2",
+      "distant": "#B8B5B1"
+    },
+    "light": {
+      "active": "#181715",
+      "near": "#33312F",
+      "middle": "#494643",
+      "distant": "#595652"
+    }
+  },
+  "reading_luma_bounds": {
+    "dark": 0.06,
+    "light": 0.7
+  },
+  "dim_factors": {
+    "dark": 0.62,
+    "light": 0.58
+  },
+  "palettes": [
+    {
+      "id": "terracotta",
+      "name": "Terracotta",
+      "dark": {
+        "ramp": {
+          "foundation": "#171311",
+          "ambient_primary": "#633B2D",
+          "ambient_secondary": "#473029",
+          "active_ink": "#FFF9F1"
+        },
+        "ink": {
+          "active": "#FFF9F1",
+          "near": "#E3DED7",
+          "middle": "#CBC7C2",
+          "distant": "#B8B5B1"
+        },
+        "accent_vivid": "#FFB58A",
+        "on_accent": "#171311",
+        "focus": "#FFB58A",
+        "surface": "#1B1513",
+        "elevated": "#1F1814",
+        "kawarp_seeds": {
+          "top_left": "#633B2D",
+          "top_right": "#473029",
+          "bottom_left": "#382722",
+          "bottom_right": "#171311"
+        },
+        "dim_factor": 0.62,
+        "reading_luma_bound": 0.06
+      },
+      "light": {
+        "ramp": {
+          "foundation": "#FBF7F2",
+          "ambient_primary": "#EED7C8",
+          "ambient_secondary": "#F3E7DE",
+          "active_ink": "#181715"
+        },
+        "ink": {
+          "active": "#181715",
+          "near": "#33312F",
+          "middle": "#494643",
+          "distant": "#595652"
+        },
+        "accent_vivid": "#A14416",
+        "on_accent": "#FFF9F1",
+        "focus": "#A14416",
+        "surface": "#FAF5EF",
+        "elevated": "#F9F3ED",
+        "kawarp_seeds": {
+          "top_left": "#EED7C8",
+          "top_right": "#F3E7DE",
+          "bottom_left": "#F5ECE4",
+          "bottom_right": "#FBF7F2"
+        },
+        "dim_factor": 0.58,
+        "reading_luma_bound": 0.7
+      }
+    },
+    {
+      "id": "atlantic",
+      "name": "Atlantic",
+      "dark": {
+        "ramp": {
+          "foundation": "#101619",
+          "ambient_primary": "#234B59",
+          "ambient_secondary": "#293A49",
+          "active_ink": "#FFF9F1"
+        },
+        "ink": {
+          "active": "#FFF9F1",
+          "near": "#E3DED7",
+          "middle": "#CBC7C2",
+          "distant": "#B8B5B1"
+        },
+        "accent_vivid": "#91D5DE",
+        "on_accent": "#101619",
+        "focus": "#91D5DE",
+        "surface": "#11191C",
+        "elevated": "#131C20",
+        "kawarp_seeds": {
+          "top_left": "#234B59",
+          "top_right": "#293A49",
+          "bottom_left": "#212F3A",
+          "bottom_right": "#101619"
+        },
+        "dim_factor": 0.62,
+        "reading_luma_bound": 0.06
+      },
+      "light": {
+        "ramp": {
+          "foundation": "#F4F8F8",
+          "ambient_primary": "#CDE4E8",
+          "ambient_secondary": "#DFE8EF",
+          "active_ink": "#181715"
+        },
+        "ink": {
+          "active": "#181715",
+          "near": "#33312F",
+          "middle": "#494643",
+          "distant": "#595652"
+        },
+        "accent_vivid": "#14606D",
+        "on_accent": "#FFF9F1",
+        "focus": "#14606D",
+        "surface": "#F2F7F7",
+        "elevated": "#EFF6F6",
+        "kawarp_seeds": {
+          "top_left": "#CDE4E8",
+          "top_right": "#DFE8EF",
+          "bottom_left": "#E5EDF2",
+          "bottom_right": "#F4F8F8"
+        },
+        "dim_factor": 0.58,
+        "reading_luma_bound": 0.7
+      }
+    },
+    {
+      "id": "olive",
+      "name": "Olive",
+      "dark": {
+        "ramp": {
+          "foundation": "#141610",
+          "ambient_primary": "#414D32",
+          "ambient_secondary": "#3E402D",
+          "active_ink": "#FFF9F1"
+        },
+        "ink": {
+          "active": "#FFF9F1",
+          "near": "#E3DED7",
+          "middle": "#CBC7C2",
+          "distant": "#B8B5B1"
+        },
+        "accent_vivid": "#C5DDA1",
+        "on_accent": "#141610",
+        "focus": "#C5DDA1",
+        "surface": "#161912",
+        "elevated": "#191C14",
+        "kawarp_seeds": {
+          "top_left": "#414D32",
+          "top_right": "#3E402D",
+          "bottom_left": "#313324",
+          "bottom_right": "#141610"
+        },
+        "dim_factor": 0.62,
+        "reading_luma_bound": 0.06
+      },
+      "light": {
+        "ramp": {
+          "foundation": "#F8F8F2",
+          "ambient_primary": "#DCE5CD",
+          "ambient_secondary": "#E9E7D8",
+          "active_ink": "#181715"
+        },
+        "ink": {
+          "active": "#181715",
+          "near": "#33312F",
+          "middle": "#494643",
+          "distant": "#595652"
+        },
+        "accent_vivid": "#486027",
+        "on_accent": "#FFF9F1",
+        "focus": "#486027",
+        "surface": "#F6F7F0",
+        "elevated": "#F5F6EE",
+        "kawarp_seeds": {
+          "top_left": "#DCE5CD",
+          "top_right": "#E9E7D8",
+          "bottom_left": "#EDECE0",
+          "bottom_right": "#F8F8F2"
+        },
+        "dim_factor": 0.58,
+        "reading_luma_bound": 0.7
+      }
+    },
+    {
+      "id": "garnet",
+      "name": "Garnet",
+      "dark": {
+        "ramp": {
+          "foundation": "#191214",
+          "ambient_primary": "#633342",
+          "ambient_secondary": "#4B2B2C",
+          "active_ink": "#FFF9F1"
+        },
+        "ink": {
+          "active": "#FFF9F1",
+          "near": "#E3DED7",
+          "middle": "#CBC7C2",
+          "distant": "#B8B5B1"
+        },
+        "accent_vivid": "#F5A6B5",
+        "on_accent": "#191214",
+        "focus": "#F5A6B5",
+        "surface": "#1D1417",
+        "elevated": "#211619",
+        "kawarp_seeds": {
+          "top_left": "#633342",
+          "top_right": "#4B2B2C",
+          "bottom_left": "#3B2325",
+          "bottom_right": "#191214"
+        },
+        "dim_factor": 0.62,
+        "reading_luma_bound": 0.06
+      },
+      "light": {
+        "ramp": {
+          "foundation": "#FBF5F5",
+          "ambient_primary": "#EED3D9",
+          "ambient_secondary": "#F1E2DD",
+          "active_ink": "#181715"
+        },
+        "ink": {
+          "active": "#181715",
+          "near": "#33312F",
+          "middle": "#494643",
+          "distant": "#595652"
+        },
+        "accent_vivid": "#96334C",
+        "on_accent": "#FFF9F1",
+        "focus": "#96334C",
+        "surface": "#FAF3F3",
+        "elevated": "#FAF1F2",
+        "kawarp_seeds": {
+          "top_left": "#EED3D9",
+          "top_right": "#F1E2DD",
+          "bottom_left": "#F4E8E4",
+          "bottom_right": "#FBF5F5"
+        },
+        "dim_factor": 0.58,
+        "reading_luma_bound": 0.7
+      }
+    },
+    {
+      "id": "cobalt",
+      "name": "Cobalt",
+      "dark": {
+        "ramp": {
+          "foundation": "#11141B",
+          "ambient_primary": "#30476A",
+          "ambient_secondary": "#30334E",
+          "active_ink": "#FFF9F1"
+        },
+        "ink": {
+          "active": "#FFF9F1",
+          "near": "#E3DED7",
+          "middle": "#CBC7C2",
+          "distant": "#B8B5B1"
+        },
+        "accent_vivid": "#A7C8FF",
+        "on_accent": "#11141B",
+        "focus": "#A7C8FF",
+        "surface": "#13171F",
+        "elevated": "#151A24",
+        "kawarp_seeds": {
+          "top_left": "#30476A",
+          "top_right": "#30334E",
+          "bottom_left": "#26293E",
+          "bottom_right": "#11141B"
+        },
+        "dim_factor": 0.62,
+        "reading_luma_bound": 0.06
+      },
+      "light": {
+        "ramp": {
+          "foundation": "#F5F7FB",
+          "ambient_primary": "#D4E0F2",
+          "ambient_secondary": "#E3E3F0",
+          "active_ink": "#181715"
+        },
+        "ink": {
+          "active": "#181715",
+          "near": "#33312F",
+          "middle": "#494643",
+          "distant": "#595652"
+        },
+        "accent_vivid": "#315B9A",
+        "on_accent": "#FFF9F1",
+        "focus": "#315B9A",
+        "surface": "#F3F6FA",
+        "elevated": "#F1F4FA",
+        "kawarp_seeds": {
+          "top_left": "#D4E0F2",
+          "top_right": "#E3E3F0",
+          "bottom_left": "#E8E9F3",
+          "bottom_right": "#F5F7FB"
+        },
+        "dim_factor": 0.58,
+        "reading_luma_bound": 0.7
+      }
+    },
+    {
+      "id": "graphite",
+      "name": "Graphite",
+      "dark": {
+        "ramp": {
+          "foundation": "#121315",
+          "ambient_primary": "#33363A",
+          "ambient_secondary": "#292A2D",
+          "active_ink": "#FFF9F1"
+        },
+        "ink": {
+          "active": "#FFF9F1",
+          "near": "#E3DED7",
+          "middle": "#CBC7C2",
+          "distant": "#B8B5B1"
+        },
+        "accent_vivid": "#E0D9CE",
+        "on_accent": "#121315",
+        "focus": "#E0D9CE",
+        "surface": "#141517",
+        "elevated": "#161719",
+        "kawarp_seeds": {
+          "top_left": "#33363A",
+          "top_right": "#292A2D",
+          "bottom_left": "#222326",
+          "bottom_right": "#121315"
+        },
+        "dim_factor": 0.62,
+        "reading_luma_bound": 0.06
+      },
+      "light": {
+        "ramp": {
+          "foundation": "#F8F7F4",
+          "ambient_primary": "#E3E2DF",
+          "ambient_secondary": "#ECEAE6",
+          "active_ink": "#181715"
+        },
+        "ink": {
+          "active": "#181715",
+          "near": "#33312F",
+          "middle": "#494643",
+          "distant": "#595652"
+        },
+        "accent_vivid": "#514D47",
+        "on_accent": "#FFF9F1",
+        "focus": "#514D47",
+        "surface": "#F7F6F3",
+        "elevated": "#F5F4F1",
+        "kawarp_seeds": {
+          "top_left": "#E3E2DF",
+          "top_right": "#ECEAE6",
+          "bottom_left": "#F0EEEA",
+          "bottom_right": "#F8F7F4"
+        },
+        "dim_factor": 0.58,
+        "reading_luma_bound": 0.7
+      }
+    }
+  ]
+}

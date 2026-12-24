@@ -1,0 +1,525 @@
+namespace preet_tui;
+
+priv layer TuiSink.AssertFits(width: u64): TuiSink {
+    fn render(frame: TuiFrame) {
+        assert fit_text(frame.lyric_line, width) == frame.lyric_line
+    }
+}
+
+test "pane cycling wraps forward and backward across all panes" {
+    let s0 = TuiState { pane: .Search, selected: 0, queue_len: 3, paused: true }
+
+    let (s1, a1) = handle_key(s0, "Tab")
+    assert s1.pane == .Library
+    assert a1 == .Some(.FocusNext)
+
+    let (s2, a2) = handle_key(s1, "Tab")
+    assert s2.pane == .Queue
+    assert a2 == .Some(.FocusNext)
+
+    let (s3, a3) = handle_key(s2, "Tab")
+    assert s3.pane == .Lyrics
+    assert a3 == .Some(.FocusNext)
+
+    let (s4, a4) = handle_key(s3, "Tab")
+    assert s4.pane == .NowPlaying
+    assert a4 == .Some(.FocusNext)
+
+    let (s5, a5) = handle_key(s4, "Tab")
+    assert s5.pane == .Search
+    assert a5 == .Some(.FocusNext)
+
+    let (b1, ba1) = handle_key(s5, "BackTab")
+    assert b1.pane == .NowPlaying
+    assert ba1 == .Some(.FocusPrev)
+
+    let (b2, ba2) = handle_key(b1, "h")
+    assert b2.pane == .Lyrics
+    assert ba2 == .Some(.FocusPrev)
+}
+
+test "selection clamps at 0 and queue_len - 1 including empty queue" {
+    let empty = TuiState.new(0)
+    let (e_down, ad) = handle_key(empty, "j")
+    assert e_down.selected == 0
+    assert ad == .Some(.MoveDown)
+
+    let (e_up, au) = handle_key(e_down, "k")
+    assert e_up.selected == 0
+    assert au == .Some(.MoveUp)
+
+    let s0 = TuiState.new(3)
+    let (at_zero, _) = handle_key(s0, "k")
+    assert at_zero.selected == 0
+
+    let (s1, _) = handle_key(at_zero, "j")
+    assert s1.selected == 1
+    let (s2, _) = handle_key(s1, "j")
+    assert s2.selected == 2
+    let (s3, _) = handle_key(s2, "j")
+    assert s3.selected == 2
+
+    let (back, _) = handle_key(s3, "k")
+    assert back.selected == 1
+
+    // Out-of-bounds initial selection is clamped safely without trapping.
+    let oob = TuiState { pane: .Queue, selected: 99, queue_len: 3, paused: true }
+    let (clamped, _) = handle_key(oob, "j")
+    assert clamped.selected == 2
+}
+
+test "playback and quit key bindings produce expected actions" {
+    let s0 = TuiState.new(2)
+    assert s0.paused
+
+    let (s1, a1) = handle_key(s0, "Space")
+    assert !s1.paused
+    assert a1 == .Some(.TogglePlay)
+
+    let (s2, a2) = handle_key(s1, " ")
+    assert s2.paused
+    assert a2 == .Some(.TogglePlay)
+
+    let (_, an) = handle_key(s2, "n")
+    assert an == .Some(.NextTrack)
+
+    let (_, ap) = handle_key(s2, "p")
+    assert ap == .Some(.PrevTrack)
+
+    let (_, aq) = handle_key(s2, "q")
+    assert aq == .Some(.Quit)
+
+    let (s_unk, a_unk) = handle_key(s2, "z")
+    assert s_unk == s2
+    assert a_unk == .None
+}
+
+test "render_lyric_line_words highlights whole Devanagari and Latin words without char slicing" {
+    let empty: [str] = []
+    assert render_lyric_line_words(empty, 0) == ""
+
+    let hindi: [str] = ["दिल", "से", "रे"]
+    assert render_lyric_line_words(hindi, 0) == "[दिल] से रे"
+    assert render_lyric_line_words(hindi, 1) == "दिल [से] रे"
+    assert render_lyric_line_words(hindi, 2) == "दिल से [रे]"
+    assert render_lyric_line_words(hindi, 9) == "दिल से रे"
+
+    let bidi: [str] = ["مرحبا", "Preet", "موسيقى"]
+    assert render_lyric_line_words(bidi, 1) == "مرحبا [Preet] موسيقى"
+}
+
+test "render_frame runs cleanly under TuiSink.Noop" {
+    let state = TuiState.new(4)
+    let words: [str] = ["चल", "छैंया", "छैंया"]
+    let cursor = preet_contract.LyricCursor {
+        document_revision: 1,
+        media_generation: 1,
+        discontinuity_id: 0,
+        anchor_line: 0,
+        active_line: 0,
+        active_word: 1,
+        lit_words: 2,
+        line_progress: 0.5,
+        position_ms: 1500,
+    }
+    assert pane_surface(state.pane, true) == .Elevated
+    assert pane_surface(.Lyrics, false) == .Foundation
+    provide { TuiSink.Noop } {
+        render_frame(state, words, cursor)
+    }
+}
+
+test "F1 and F12 keys route to help and redacted log views" {
+    let s0 = TuiState.new(3)
+    let (s1, a1) = handle_key(s0, "F1")
+    assert a1 == .Some(.ShowHelp)
+    assert s1 == s0
+
+    let (s2, a2) = handle_key(s0, "F12")
+    assert a2 == .Some(.ShowLogs)
+    assert s2 == s0
+
+    let (_, d1) = route_key(ChordState.new(), "F1", 0)
+    assert d1 == .Some(.ShowHelp)
+    let (_, d2) = route_key(ChordState.new(), "F12", 0)
+    assert d2 == .Some(.ShowLogs)
+}
+
+test "Enter and g chords resolve within 900ms and expire cleanly" {
+    let idle = ChordState.new()
+
+    let (cs1, a1) = route_key(idle, "Enter", 1000)
+    assert cs1.pending == .AwaitEnter
+    assert a1 == .None
+
+    let (cs2, a2) = route_key(cs1, "Enter", 1500)
+    assert cs2.pending == .Idle
+    assert a2 == .Some(.Play)
+
+    let (e2, ep) = route_key(cs1, "p", 1900)
+    assert e2.pending == .Idle
+    assert ep == .Some(.NextTrack)
+
+    let (_, es) = route_key(cs1, " ", 1900)
+    assert es == .Some(.Queue)
+    let (_, esp) = route_key(cs1, "Space", 1900)
+    assert esp == .Some(.Queue)
+
+    // Exactly 900ms is still live; 901ms expires.
+    let (_, at_limit) = route_key(cs1, "p", 1900)
+    assert at_limit == .Some(.NextTrack)
+    let (expired_state, expired_action) = route_key(cs1, "p", 1901)
+    assert expired_action == .None
+    assert expired_state.pending == .Idle
+
+    // Backwards clock cannot underflow; it expires the old chord.
+    let (_, back) = route_key(cs1, "p", 999)
+    assert back == .None
+
+    let (g1, ga1) = route_key(idle, "g", 10)
+    assert g1.pending == .AwaitG
+    assert ga1 == .None
+    let (_, gh) = route_key(g1, "h", 500)
+    assert gh == .Some(.GoHome)
+    let (_, ge) = route_key(g1, "e", 500)
+    assert ge == .Some(.GoExplore)
+    let (_, gl) = route_key(g1, "l", 500)
+    assert gl == .Some(.GoLibrary)
+
+    // Unknown follow-up cancels the chord without emitting an action.
+    let (cancel, unk) = route_key(cs1, "z", 1200)
+    assert unk == .None
+    assert cancel.pending == .Idle
+}
+
+test "F1 help renders from the command table and contains all chords" {
+    let entries: [HelpEntry] = help_entries()
+    assert entries.len() >= 14
+
+    let help = render_help(120, 40)
+    assert help.contains("F1")
+    assert help.contains("F12")
+    assert help.contains("Enter Enter")
+    assert help.contains("Enter p")
+    assert help.contains("Enter Space")
+    assert help.contains("g h / g e / g l")
+    assert help.contains("Toggle play / pause")
+
+    let one = render_help(120, 1)
+    assert one.contains("Preet TUI")
+    assert !one.contains("\n")
+}
+
+test "F12 redactor scrubs cookies, SAPISID, PO tokens, signed URLs and Authorization headers" {
+    let raw = "GET https://rr.example/videoplayback?sig=SIGSECRET&n=THROTSECRET&pot=POTSECRET&expire=999999&itag=251\nCookie: SID=COOKIESECRET; SAPISID=SAPISECRET; __Secure-3PSID=SECURESECRET\nAuthorization: SAPISIDHASH 123_abc\nAuthorization: Bearer BEARERSECRET\nProxy-Authorization: Basic PROXYSECRET\nSet-Cookie: HSID=HIDSECRET\n{\"Authorization\": \"Bearer JSONAUTH\", \"po_token\": \"MNBSECRET\", \"poToken\": \"POTOKENJSON\", \"SAPISID\": \"JSONSAPISID\", \"ok\": \"yes\"}\nBearer STANDALONEBEARER and SAPISIDHASH 777_hash and po_token=KVSECRET and __Secure-1PSID=SECURE2 end"
+    let red = redact_log_line(raw)
+
+    let secrets: [str] = [
+        "SIGSECRET",
+        "THROTSECRET",
+        "POTSECRET",
+        "COOKIESECRET",
+        "SAPISECRET",
+        "SECURESECRET",
+        "123_abc",
+        "BEARERSECRET",
+        "PROXYSECRET",
+        "HIDSECRET",
+        "JSONAUTH",
+        "MNBSECRET",
+        "POTOKENJSON",
+        "JSONSAPISID",
+        "STANDALONEBEARER",
+        "777_hash",
+        "KVSECRET",
+        "SECURE2",
+    ]
+    for i in 0..secrets.len() {
+        assert !red.contains(secrets[i])
+    }
+
+    assert red.contains("[REDACTED]")
+    assert red.contains("itag=251")
+    assert red.contains("\"ok\": \"yes\"")
+    assert red.contains("Cookie: [REDACTED]")
+    assert red.contains("Authorization: [REDACTED]")
+    assert red.contains("Proxy-Authorization: [REDACTED]")
+    assert red.contains("Set-Cookie: [REDACTED]")
+    assert red.contains("https://rr.example/videoplayback?sig=[REDACTED]&n=[REDACTED]&pot=[REDACTED]&expire=[REDACTED]&itag=251")
+}
+
+test "redact_log_line preserves non-secret Unicode bytes and benign text" {
+    let red = redact_log_line("संगीत SAPISID=SECRET123 के लिए")
+    assert red == "संगीत SAPISID=[REDACTED] के लिए"
+    assert redact_log_line("plain line with no secrets") == "plain line with no secrets"
+    assert redact_log_line("") == ""
+}
+
+test "render_log_view redacts rows and respects width and row limits" {
+    let lines: [str] = [
+        "Cookie: SID=SECRET1",
+        "url https://x.invalid/p?sig=SECRET2&itag=251",
+        "Authorization: Bearer SECRET3",
+    ]
+    let view = render_log_view(lines, 120, 10)
+    assert !view.contains("SECRET1")
+    assert !view.contains("SECRET2")
+    assert !view.contains("SECRET3")
+    assert view.contains("itag=251")
+    assert view.contains("\n")
+
+    let limited = render_log_view(lines, 120, 1)
+    assert limited.contains("Cookie: [REDACTED]")
+    assert !limited.contains("SECRET2")
+    assert !limited.contains("Authorization")
+
+    assert render_log_view(lines, 0, 10) == ""
+    assert render_log_view(lines, 120, 0) == ""
+}
+
+test "narrow and zero-width terminals clamp text without splitting UTF-8 or trapping" {
+    assert fit_text("", 0) == ""
+    assert fit_text("abc", 0) == ""
+    assert fit_text("abc", 1) == "a"
+    assert fit_text("abc", 3) == "abc"
+    assert fit_text("abc", 99) == "abc"
+
+    assert fit_text("दिल", 0) == ""
+    assert fit_text("दिल", 1) == "द"
+    assert fit_text("दिल", 2) == "दि"
+    assert fit_text("दिल", 3) == "दिल"
+    assert fit_text("مرحبا", 2) == "مر"
+
+    assert render_help(0, 10) == ""
+    assert render_help(10, 0) == ""
+    assert render_help(1, 1) == "P"
+    assert render_help(2, 2).contains("\n")
+
+    let log = render_log_view(["Cookie: SID=SECRET"], 1, 1)
+    assert log == "C"
+    assert !log.contains("SECRET")
+
+    let state = TuiState { pane: .Lyrics, selected: std.u64.MAX, queue_len: 0, paused: false }
+    let words: [str] = ["दिल", "से"]
+    let cursor = preet_contract.LyricCursor {
+        document_revision: 1,
+        media_generation: 1,
+        discontinuity_id: 0,
+        anchor_line: 0,
+        active_line: 0,
+        active_word: 1,
+        lit_words: 2,
+        line_progress: 0.5,
+        position_ms: 1500,
+    }
+    provide { TuiSink.Noop } {
+        render_frame_sized(state, words, cursor, 0, 0)
+        render_frame_sized(state, words, cursor, 1, 1)
+        render_frame_sized(state, words, cursor, 4, 2)
+        render_frame_sized(TuiState.new(0), words, cursor, std.u64.MAX, std.u64.MAX)
+        render_frame(state, words, cursor)
+    }
+}
+
+
+priv fn assert_lines_bounded(text: str, width: u64, max_lines: u64) {
+    let lines = text.split("\n")
+    assert lines.len() <= max_lines
+    for i in 0..lines.len() {
+        assert fit_text(lines[i], width) == lines[i]
+    }
+}
+
+test "N36 router priority keeps Global above ChordBuffer above ActivePane" {
+    let search = TuiState { pane: .Search, selected: 1, queue_len: 4, paused: true }
+    let idle = ChordState.new()
+
+    // Global keys are unconditional: they win on any pane and cancel pending chords.
+    let (_, f12_pane) = handle_key(search, "F12")
+    assert f12_pane == .Some(.ShowLogs)
+    let (_, f1_pane) = handle_key(search, "F1")
+    assert f1_pane == .Some(.ShowHelp)
+
+    let (await_enter, _) = route_key(idle, "Enter", 1000)
+    assert await_enter.pending == .AwaitEnter
+    let (after_f12, f12_chord) = route_key(await_enter, "F12", 1200)
+    assert f12_chord == .Some(.ShowLogs)
+    assert after_f12.pending == .Idle
+    let (after_f1, f1_chord) = route_key(await_enter, "F1", 1200)
+    assert f1_chord == .Some(.ShowHelp)
+    assert after_f1.pending == .Idle
+
+    // ChordBuffer beats ActivePane: same printable keys have different meanings.
+    let (_, active_p) = handle_key(search, "p")
+    assert active_p == .Some(.PrevTrack)
+    let (_, chord_p) = route_key(await_enter, "p", 1200)
+    assert chord_p == .Some(.NextTrack)
+    let (_, active_space) = handle_key(search, "Space")
+    assert active_space == .Some(.TogglePlay)
+    let (_, chord_space) = route_key(await_enter, "Space", 1200)
+    assert chord_space == .Some(.Queue)
+
+    // During a pending chord, ActivePane bindings (q, n, j) do not fire.
+    let (after_q, chord_q) = route_key(await_enter, "q", 1200)
+    assert chord_q == .None
+    assert after_q.pending == .Idle
+    let (after_z, chord_z) = route_key(await_enter, "z", 1200)
+    assert chord_z == .None
+    assert after_z.pending == .Idle
+    let (_, active_n) = handle_key(search, "n")
+    assert active_n == .Some(.NextTrack)
+    let (_, chord_n) = route_key(await_enter, "n", 1200)
+    assert chord_n == .None
+
+    // g-prefixed navigation also outranks ActivePane h/l bindings.
+    let (await_g, _) = route_key(idle, "g", 1000)
+    assert await_g.pending == .AwaitG
+    let (_, chord_l) = route_key(await_g, "l", 1200)
+    assert chord_l == .Some(.GoLibrary)
+    let (_, chord_h) = route_key(await_g, "h", 1200)
+    assert chord_h == .Some(.GoHome)
+    let (_, active_l) = handle_key(search, "l")
+    assert active_l == .Some(.FocusNext)
+    let (_, active_h) = handle_key(search, "h")
+    assert active_h == .Some(.FocusPrev)
+    let (_, chord_gq) = route_key(await_g, "q", 1200)
+    assert chord_gq == .None
+}
+
+test "N36 Escape and Enter stay reserved out of ActivePane for modal/search input" {
+    let panes: [TuiPane] = [.Search, .Library, .Queue, .Lyrics, .NowPlaying]
+    for i in 0..panes.len() {
+        let state = TuiState { pane: panes[i], selected: 0, queue_len: 2, paused: false }
+        let (esc_state, esc_action) = handle_key(state, "Escape")
+        assert esc_state == state
+        assert esc_action == .None
+        let (enter_state, enter_action) = handle_key(state, "Enter")
+        assert enter_state == state
+        assert enter_action == .None
+    }
+
+    // Escape cancels pending chords without becoming an ActivePane action.
+    let idle = ChordState.new()
+    let (await_enter, _) = route_key(idle, "Enter", 100)
+    let (cancelled_enter, esc_enter) = route_key(await_enter, "Escape", 200)
+    assert esc_enter == .None
+    assert cancelled_enter.pending == .Idle
+    let (await_g, _) = route_key(idle, "g", 100)
+    let (cancelled_g, esc_g) = route_key(await_g, "Escape", 200)
+    assert esc_g == .None
+    assert cancelled_g.pending == .Idle
+    let (idle_esc, esc_idle) = route_key(idle, "Escape", 200)
+    assert esc_idle == .None
+    assert idle_esc.pending == .Idle
+
+    // Enter starts a chord and is only committed on the second Enter within 900ms.
+    let (first_enter, first_action) = route_key(idle, "Enter", 5000)
+    assert first_action == .None
+    assert first_enter.pending == .AwaitEnter
+    let (after_play, play_action) = route_key(first_enter, "Enter", 5900)
+    assert play_action == .Some(.Play)
+    assert after_play.pending == .Idle
+
+    // Past 900ms the stale Enter never commits; the fresh Enter re-arms the chord.
+    let (stale_enter, _) = route_key(idle, "Enter", 5000)
+    let (expired, stale_action) = route_key(stale_enter, "Enter", 5901)
+    assert stale_action == .None
+    assert expired.pending == .AwaitEnter
+}
+
+test "F12 log and status lines redact cookies SAPISID Bearer po_token and signed URLs" {
+    let lines: [str] = [
+        "status: playing https://rr.example/videoplayback?expire=STATUSEXP&sig=STATUSSIG&lsig=STATUSLSIG&n=STATUSTHROT&itag=140",
+        "status: po_token=STATUSPOT Bearer STATUSBEARER SAPISIDHASH 111_statushash",
+        "[status] Cookie: SID=STATUSSID; SAPISID=STATUSSAPISID; __Secure-3PSID=STATUSSECURE",
+        "[status] Set-Cookie: HSID=STATUSHSID",
+        "[status] Authorization: Basic STATUSPROXY",
+    ]
+    let view = render_log_view(lines, 120, 38)
+    let secrets: [str] = [
+        "STATUSEXP",
+        "STATUSSIG",
+        "STATUSLSIG",
+        "STATUSTHROT",
+        "STATUSPOT",
+        "STATUSBEARER",
+        "111_statushash",
+        "STATUSSID",
+        "STATUSSAPISID",
+        "STATUSSECURE",
+        "STATUSHSID",
+        "STATUSPROXY",
+    ]
+    for i in 0..secrets.len() {
+        assert !view.contains(secrets[i])
+    }
+    assert view.contains("[status]")
+    assert view.contains("itag=140")
+    assert view.contains("[REDACTED]")
+    assert view.contains("Cookie: [REDACTED]")
+
+    // Re-redacting already-redacted lines never reintroduces raw secrets.
+    for i in 0..lines.len() {
+        let once = redact_log_line(lines[i])
+        let twice = redact_log_line(once)
+        assert twice.contains("[REDACTED]")
+        for j in 0..secrets.len() {
+            assert !twice.contains(secrets[j])
+        }
+    }
+}
+
+test "80x24 narrow and 120x38 standard layouts stay within bounds" {
+    let help80 = render_help(80, 24)
+    let lines80 = help80.split("\n")
+    assert lines80.len() <= 24
+    assert lines80.len() >= 15
+    assert_lines_bounded(help80, 80, 24)
+    assert help80.contains("Preet TUI")
+    assert help80.contains("F12")
+
+    let help120 = render_help(120, 38)
+    let lines120 = help120.split("\n")
+    assert lines120.len() <= 38
+    assert lines120.len() == lines80.len()
+    assert_lines_bounded(help120, 120, 38)
+    assert help120.contains("Toggle play / pause")
+
+    let many: Vec<str> = []
+    for i in 0..30 {
+        many.push("status: ${i} https://rr.example/videoplayback?sig=BOUNDSECRET${i}&itag=251 with padding text for narrow terminals")
+    }
+
+    let narrow = render_log_view(many, 80, 24)
+    let narrow_lines = narrow.split("\n")
+    assert narrow_lines.len() == 24
+    assert_lines_bounded(narrow, 80, 24)
+    assert !narrow.contains("BOUNDSECRET")
+
+    let standard = render_log_view(many, 120, 38)
+    let standard_lines = standard.split("\n")
+    assert standard_lines.len() == 30
+    assert_lines_bounded(standard, 120, 38)
+    assert !standard.contains("BOUNDSECRET")
+    assert standard.contains("itag=251")
+
+    let words: [str] = ["दिल", "से", "रे", "Preet", "music", "lyrics", "playing", "now"]
+    let cursor = preet_contract.LyricCursor {
+        document_revision: 1,
+        media_generation: 1,
+        discontinuity_id: 0,
+        anchor_line: 0,
+        active_line: 0,
+        active_word: 1,
+        lit_words: 2,
+        line_progress: 0.5,
+        position_ms: 1500,
+    }
+    let state = TuiState { pane: .NowPlaying, selected: 5, queue_len: 7, paused: false }
+    provide { TuiSink.AssertFits(80) } {
+        render_frame_sized(state, words, cursor, 80, 24)
+    }
+    provide { TuiSink.AssertFits(120) } {
+        render_frame_sized(state, words, cursor, 120, 38)
+    }
+}

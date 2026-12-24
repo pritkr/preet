@@ -1,0 +1,144 @@
+namespace preet_sync_state;
+
+priv fn queue_rev_conflict(current: u64, expected: u64) -> bool {
+    try {
+        validate_queue_rev(current, expected)?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, message } => kind == preet_contract.IpcErrKind.QueueRevisionConflict && message == "expected_queue_rev does not match current queue_rev",
+    }
+}
+
+test "classify_event applies next sequential event in same epoch" {
+    let cursor = SyncCursor { epoch: 1, seq: 10, queue_rev: 3 }
+    assert classify_event(cursor, 1, 11) == .Apply
+}
+
+test "classify_event treats duplicate and stale seq as DuplicateStale" {
+    let cursor = SyncCursor { epoch: 1, seq: 10, queue_rev: 3 }
+    assert classify_event(cursor, 1, 10) == .DuplicateStale
+    assert classify_event(cursor, 1, 9) == .DuplicateStale
+    assert classify_event(cursor, 1, 0) == .DuplicateStale
+}
+
+test "classify_event handles max seq without overflow" {
+    let cursor = SyncCursor { epoch: 1, seq: std.u64.MAX, queue_rev: 3 }
+    assert classify_event(cursor, 1, std.u64.MAX) == .DuplicateStale
+    assert classify_event(cursor, 1, std.u64.MAX - 1) == .DuplicateStale
+    assert classify_event(cursor, 2, 0) == .NeedsResync
+}
+
+test "classify_event classifies lower and higher epochs" {
+    let cursor = SyncCursor { epoch: 2, seq: 5, queue_rev: 4 }
+    assert classify_event(cursor, 1, 99) == .DuplicateStale
+    assert classify_event(cursor, 3, 0) == .NeedsResync
+    assert classify_event(cursor, 3, 1) == .NeedsResync
+}
+
+test "classify_event detects sequence gap as NeedsResync" {
+    let cursor = SyncCursor { epoch: 1, seq: 10, queue_rev: 3 }
+    assert classify_event(cursor, 1, 12) == .NeedsResync
+    assert classify_event(cursor, 1, 100) == .NeedsResync
+}
+
+test "advance_cursor updates epoch, seq, and queue_rev without regressing" {
+    let c0 = SyncCursor { epoch: 1, seq: 4, queue_rev: 2 }
+
+    let c1 = advance_cursor(c0, 1, 5, 3)
+    assert c1 == SyncCursor { epoch: 1, seq: 5, queue_rev: 3 }
+
+    // Same seq can update queue_rev.
+    let c2 = advance_cursor(c1, 1, 5, 4)
+    assert c2 == SyncCursor { epoch: 1, seq: 5, queue_rev: 4 }
+
+    // Higher epoch resets seq after resync.
+    let c3 = advance_cursor(c2, 2, 1, 10)
+    assert c3 == SyncCursor { epoch: 2, seq: 1, queue_rev: 10 }
+
+    // Lower epoch or lower seq in same epoch does not regress cursor.
+    assert advance_cursor(c3, 1, 99, 99) == c3
+    assert advance_cursor(c3, 2, 0, 99) == c3
+}
+
+test "audio_levels_hz gates 15 Hz on both subscribed and playing" {
+    assert audio_levels_hz(true, true) == 15
+    assert audio_levels_hz(true, false) == 0
+    assert audio_levels_hz(false, true) == 0
+    assert audio_levels_hz(false, false) == 0
+}
+
+test "validate_queue_rev succeeds on match and fails with QueueRevisionConflict" {
+    validate_queue_rev(7, 7)?
+
+    let matched_conflict = try {
+        validate_queue_rev(7, 6)?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == preet_contract.IpcErrKind.QueueRevisionConflict,
+    }
+    assert matched_conflict
+}
+
+test "SyncSink.Noop provides cleanly" {
+    let cursor = SyncCursor { epoch: 1, seq: 1, queue_rev: 1 }
+    let verdict = classify_event(cursor, 1, 2)
+    assert verdict == .Apply
+    provide { SyncSink.Noop } {
+        SyncSink.on_verdict(verdict, cursor)
+    }
+}
+
+test "audio_levels_hz stays within 0..AUDIO_LEVELS_HZ bounds" {
+    assert AUDIO_LEVELS_HZ == 15
+    assert audio_levels_hz(true, true) == AUDIO_LEVELS_HZ
+    assert audio_levels_hz(true, true) <= AUDIO_LEVELS_HZ
+    assert audio_levels_hz(true, false) <= AUDIO_LEVELS_HZ
+    assert audio_levels_hz(false, true) <= AUDIO_LEVELS_HZ
+    assert audio_levels_hz(false, false) <= AUDIO_LEVELS_HZ
+    assert audio_levels_hz(true, false) >= 0
+    assert audio_levels_hz(false, true) >= 0
+}
+
+test "validate_queue_rev rejects stale, future, and extreme revision mismatches" {
+    validate_queue_rev(0, 0)?
+    validate_queue_rev(42, 42)?
+    validate_queue_rev(std.u64.MAX, std.u64.MAX)?
+
+    assert queue_rev_conflict(5, 4)
+    assert queue_rev_conflict(5, 6)
+    assert queue_rev_conflict(1, 0)
+    assert queue_rev_conflict(0, 1)
+    assert queue_rev_conflict(std.u64.MAX, std.u64.MAX - 1)
+    assert queue_rev_conflict(std.u64.MAX - 1, std.u64.MAX)
+    assert queue_rev_conflict(std.u64.MAX, 0)
+    assert queue_rev_conflict(0, std.u64.MAX)
+}
+
+test "zeroed cursor satisfies default-state invariants" {
+    let zero = SyncCursor { epoch: 0, seq: 0, queue_rev: 0 }
+    assert zero == SyncCursor { epoch: 0, seq: 0, queue_rev: 0 }
+    assert classify_event(zero, 0, 0) == .DuplicateStale
+    assert classify_event(zero, 0, 1) == .Apply
+    assert classify_event(zero, 0, 2) == .NeedsResync
+    assert classify_event(zero, 1, 0) == .NeedsResync
+    assert classify_event(zero, std.u64.MAX, std.u64.MAX) == .NeedsResync
+    assert advance_cursor(zero, 0, 0, 0) == zero
+    assert advance_cursor(zero, 0, 1, 1) == SyncCursor { epoch: 0, seq: 1, queue_rev: 1 }
+    assert advance_cursor(zero, 1, 0, 1) == SyncCursor { epoch: 1, seq: 0, queue_rev: 1 }
+    validate_queue_rev(zero.queue_rev, 0)?
+}
+
+test "advance_cursor rejects stale events without mutating queue_rev" {
+    let cursor = SyncCursor { epoch: 3, seq: 7, queue_rev: 9 }
+    assert advance_cursor(cursor, 2, 100, 99) == cursor
+    assert advance_cursor(cursor, 3, 6, 99) == cursor
+    assert advance_cursor(cursor, 3, 0, 99) == cursor
+    assert advance_cursor(cursor, 3, 7, 10) == SyncCursor { epoch: 3, seq: 7, queue_rev: 10 }
+}
+
+test "advance_cursor handles max epoch and seq without overflow" {
+    let maxed = SyncCursor { epoch: std.u64.MAX, seq: std.u64.MAX, queue_rev: std.u64.MAX }
+    assert advance_cursor(maxed, std.u64.MAX, std.u64.MAX, std.u64.MAX) == maxed
+    assert advance_cursor(maxed, std.u64.MAX, std.u64.MAX - 1, 0) == maxed
+    assert advance_cursor(maxed, std.u64.MAX, std.u64.MAX, 0) == SyncCursor { epoch: std.u64.MAX, seq: std.u64.MAX, queue_rev: 0 }
+}

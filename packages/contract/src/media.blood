@@ -1,0 +1,67 @@
+namespace preet_contract;
+
+@derive(Copy, Eq)
+pub enum MediaKind {
+    Song,
+    Video,
+    PodcastEpisode,
+    LocalFile,
+}
+
+pub struct ArtistRef {
+    pub id: str,
+    pub name: str,
+}
+
+pub struct AlbumRef {
+    pub id: str,
+    pub title: str,
+}
+
+pub struct Track {
+    pub id: str,
+    pub title: str,
+    pub artists: Vec<ArtistRef>,
+    pub album: Option<AlbumRef>,
+    pub duration_ms: u64,
+    pub kind: MediaKind,
+    pub artwork_rev: u64,
+    pub is_explicit: bool,
+    pub is_local: bool,
+}
+
+pub struct Album {
+    pub id: str,
+    pub title: str,
+    pub artists: Vec<ArtistRef>,
+    pub year: Option<u32>,
+    pub track_count: u32,
+    pub artwork_rev: u64,
+}
+
+pub struct Artist {
+    pub id: str,
+    pub name: str,
+    pub subscriber_text: Option<str>,
+    pub artwork_rev: u64,
+}
+
+pub struct Chapter {
+    pub title: str,
+    pub start_ms: u64,
+}
+
+pub struct CaptionTrack {
+    pub language_code: str,
+    pub label: str,
+    pub is_auto_generated: bool,
+}
+
+pub struct VideoWatch {
+    pub video_id: str,
+    pub title: str,
+    pub channel_name: str,
+    pub duration_ms: u64,
+    pub chapters: Vec<Chapter>,
+    pub captions: Vec<CaptionTrack>,
+}

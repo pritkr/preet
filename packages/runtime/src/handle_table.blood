@@ -1,0 +1,279 @@
+namespace preet_runtime;
+
+// Pure, generation-checked opaque handle table for the runtime ABI.
+//
+// Handle encoding (non-zero u64; 0 is permanently reserved as invalid/null):
+//   bits [63..32]: generation (u32, always >= 1; wraps MAX -> 1)
+//   bits [31..0]:  slot index (u32, 0..MAX_HANDLES)
+//
+// Zero runtime traps: all lookups bounds-check via `get_view` before access.
+
+pub const MAX_HANDLES: u64 = 64
+
+@derive(Copy)
+pub struct HandleSlot {
+    pub generation: u32,
+    pub alive: bool,
+    pub label_code: u32,
+    pub shutting_down: bool,
+    pub next_request_id: u64,
+}
+
+@derive(Copy)
+pub enum NextRequestStatus {
+    Assigned(u64)
+    InvalidHandle
+    ShuttingDown
+    Exhausted
+}
+
+pub struct HandleTable {
+    pub slots: Vec<HandleSlot>,
+}
+
+pub fn new_handle_table() -> HandleTable {
+    HandleTable { slots: Vec.new<HandleSlot>() }
+}
+
+fn next_generation(gen: u32) -> u32 {
+    if gen == std.u32.MAX {
+        1
+    } else {
+        gen + 1
+    }
+}
+
+fn pack_handle(generation: u32, slot_index: u64) -> u64 {
+    (generation.to_u64() << 32) | (slot_index & 0xFFFF_FFFF)
+}
+
+fn unpack_generation(handle: u64) -> u64 {
+    handle >> 32
+}
+
+fn unpack_index(handle: u64) -> u64 {
+    handle & 0xFFFF_FFFF
+}
+
+/// Allocates a non-zero generation-tagged handle with `label_code`.
+/// Reuses the first dead slot if available; returns `.None` when full.
+pub fn alloc(move table: HandleTable, label_code: u32) -> (HandleTable, Option<u64>) {
+    let n = table.slots.len()
+    let i: u64 = 0
+    while i < n {
+        let .Some(slot) = table.slots.get_view(i) else {
+            return (table, .None)
+        }
+        if !slot.alive {
+            let gen = if slot.generation == 0 { 1 } else { slot.generation }
+            let updated = HandleSlot {
+                generation: gen,
+                alive: true,
+                label_code: label_code,
+                shutting_down: false,
+                next_request_id: 1,
+            }
+            let replaced = try {
+                let _ = table.slots.replace(i, updated)?
+                true
+            } catch {
+                std.NotFound { .. } => false
+            }
+            if !replaced {
+                return (table, .None)
+            }
+            return (table, .Some(pack_handle(gen, i)))
+        }
+        i += 1
+    }
+
+    if n >= MAX_HANDLES {
+        return (table, .None)
+    }
+
+    let gen: u32 = 1
+    let fresh = HandleSlot {
+        generation: gen,
+        alive: true,
+        label_code: label_code,
+        shutting_down: false,
+        next_request_id: 1,
+    }
+    table.slots.push(fresh)
+    (table, .Some(pack_handle(gen, n)))
+}
+
+/// Returns true iff `handle` is non-zero, in-bounds, alive, and matches its slot generation.
+pub fn is_valid(table: HandleTable, handle: u64) -> bool {
+    if handle == 0 {
+        return false
+    }
+    let gen = unpack_generation(handle)
+    let idx = unpack_index(handle)
+    if gen == 0 {
+        return false
+    }
+    let .Some(slot) = table.slots.get_view(idx) else {
+        return false
+    }
+    slot.alive && slot.generation.to_u64() == gen
+}
+
+/// Releases `handle` if valid and bumps its slot generation (wrapping MAX -> 1)
+/// so stale handles are permanently rejected. Returns `false` for invalid or
+/// double-free handles without mutating the table.
+pub fn release(move table: HandleTable, handle: u64) -> (HandleTable, bool) {
+    if handle == 0 {
+        return (table, false)
+    }
+    let gen = unpack_generation(handle)
+    let idx = unpack_index(handle)
+    if gen == 0 {
+        return (table, false)
+    }
+    let .Some(slot) = table.slots.get_view(idx) else {
+        return (table, false)
+    }
+    if !slot.alive || slot.generation.to_u64() != gen {
+        return (table, false)
+    }
+    let next_gen = next_generation(slot.generation)
+    let dead = HandleSlot {
+        generation: next_gen,
+        alive: false,
+        label_code: 0,
+        shutting_down: false,
+        next_request_id: 1,
+    }
+    let replaced = try {
+        let _ = table.slots.replace(idx, dead)?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+    (table, replaced)
+}
+
+/// Returns the number of currently live handles in `table`.
+pub fn live_count(table: HandleTable) -> u64 {
+    let n = table.slots.len()
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < n {
+        if table.slots.get_view(i) is .Some(slot) {
+            if slot.alive {
+                count += 1
+            }
+        }
+        i += 1
+    }
+    count
+}
+
+/// Marks a valid handle as shutting down (idempotent). Returns `false` if invalid.
+pub fn begin_shutdown(mut table: HandleTable, handle: u64) -> bool {
+    if handle == 0 {
+        return false
+    }
+    let gen = unpack_generation(handle)
+    let idx = unpack_index(handle)
+    if gen == 0 {
+        return false
+    }
+    let .Some(slot) = table.slots.get_view(idx) else {
+        return false
+    }
+    if !slot.alive || slot.generation.to_u64() != gen {
+        return false
+    }
+    if slot.shutting_down {
+        return true
+    }
+    let updated = HandleSlot {
+        generation: slot.generation,
+        alive: true,
+        label_code: slot.label_code,
+        shutting_down: true,
+        next_request_id: slot.next_request_id,
+    }
+    try {
+        let _ = table.slots.replace(idx, updated)?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+}
+
+/// Returns `true` iff `handle` is valid and has begun orderly shutdown.
+pub fn is_shutting_down(table: HandleTable, handle: u64) -> bool {
+    if handle == 0 {
+        return false
+    }
+    let gen = unpack_generation(handle)
+    let idx = unpack_index(handle)
+    if gen == 0 {
+        return false
+    }
+    let .Some(slot) = table.slots.get_view(idx) else {
+        return false
+    }
+    slot.alive && slot.generation.to_u64() == gen && slot.shutting_down
+}
+
+/// Allocates the next non-zero monotonic request_id for a live, non-shutting-down handle.
+pub fn next_request_id(mut table: HandleTable, handle: u64) -> NextRequestStatus {
+    if handle == 0 {
+        return .InvalidHandle
+    }
+    let gen = unpack_generation(handle)
+    let idx = unpack_index(handle)
+    if gen == 0 {
+        return .InvalidHandle
+    }
+    let .Some(slot) = table.slots.get_view(idx) else {
+        return .InvalidHandle
+    }
+    if !slot.alive || slot.generation.to_u64() != gen {
+        return .InvalidHandle
+    }
+    if slot.shutting_down {
+        return .ShuttingDown
+    }
+    if slot.next_request_id == std.u64.MAX {
+        return .Exhausted
+    }
+    let req_id = slot.next_request_id
+    let updated = HandleSlot {
+        generation: slot.generation,
+        alive: true,
+        label_code: slot.label_code,
+        shutting_down: false,
+        next_request_id: req_id + 1,
+    }
+    let replaced = try {
+        let _ = table.slots.replace(idx, updated)?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+    if !replaced {
+        return .InvalidHandle
+    }
+    .Assigned(req_id)
+}
+
+/// Returns `true` iff `handle` is valid and `request_id` was previously assigned on it.
+pub fn has_request(table: HandleTable, handle: u64, request_id: u64) -> bool {
+    if handle == 0 || request_id == 0 {
+        return false
+    }
+    let gen = unpack_generation(handle)
+    let idx = unpack_index(handle)
+    if gen == 0 {
+        return false
+    }
+    let .Some(slot) = table.slots.get_view(idx) else {
+        return false
+    }
+    slot.alive && slot.generation.to_u64() == gen && request_id < slot.next_request_id
+}

@@ -1,0 +1,501 @@
+namespace preet_runtime;
+
+test "handle 0 is always invalid and cannot be released" {
+    let table = new_handle_table()
+    assert !is_valid(table, 0)
+    assert live_count(table) == 0
+
+    let (table2, ok) = release(move table, 0)
+    assert !ok
+    assert !is_valid(table2, 0)
+    assert live_count(table2) == 0
+}
+
+test "alloc returns non-zero valid handle and updates live_count" {
+    let table = new_handle_table()
+    let (table1, h1_opt) = alloc(move table, 42)
+    let .Some(h1) = h1_opt else {
+        assert false
+        return
+    }
+    assert h1 != 0
+    assert is_valid(table1, h1)
+    assert live_count(table1) == 1
+
+    let (table2, h2_opt) = alloc(move table1, 99)
+    let .Some(h2) = h2_opt else {
+        assert false
+        return
+    }
+    assert h2 != 0
+    assert h2 != h1
+    assert is_valid(table2, h1)
+    assert is_valid(table2, h2)
+    assert live_count(table2) == 2
+}
+
+test "release invalidates handle and rejects double-free" {
+    let table = new_handle_table()
+    let (table1, h1_opt) = alloc(move table, 7)
+    let .Some(h1) = h1_opt else {
+        assert false
+        return
+    }
+    let (table2, first_ok) = release(move table1, h1)
+    assert first_ok
+    assert !is_valid(table2, h1)
+    assert live_count(table2) == 0
+
+    let (table3, second_ok) = release(move table2, h1)
+    assert !second_ok
+    assert !is_valid(table3, h1)
+    assert live_count(table3) == 0
+}
+
+test "re-alloc reuses slot with bumped generation while old handle stays invalid" {
+    let table = new_handle_table()
+    let (table1, h1_opt) = alloc(move table, 1)
+    let .Some(h1) = h1_opt else {
+        assert false
+        return
+    }
+    let (table2, ok) = release(move table1, h1)
+    assert ok
+
+    let (table3, h2_opt) = alloc(move table2, 2)
+    let .Some(h2) = h2_opt else {
+        assert false
+        return
+    }
+    assert h2 != 0
+    assert h2 != h1
+    // Same low-32 slot index, strictly bumped generation.
+    assert (h1 & 0xFFFF_FFFF) == (h2 & 0xFFFF_FFFF)
+    assert (h2 >> 32) > (h1 >> 32)
+    assert !is_valid(table3, h1)
+    assert is_valid(table3, h2)
+    assert live_count(table3) == 1
+
+    // Releasing the stale handle must fail and leave the reused handle live.
+    let (table4, stale_ok) = release(move table3, h1)
+    assert !stale_ok
+    assert is_valid(table4, h2)
+    assert live_count(table4) == 1
+}
+
+test "out-of-bounds and forged generation-zero handles are rejected" {
+    let table = new_handle_table()
+    let (table1, h1_opt) = alloc(move table, 5)
+    let .Some(h1) = h1_opt else {
+        assert false
+        return
+    }
+    // Forged generation 0 with valid slot index.
+    let forged_zero_gen: u64 = h1 & 0xFFFF_FFFF
+    assert !is_valid(table1, forged_zero_gen)
+    // Out-of-bounds slot index with valid generation 1.
+    let oob_handle: u64 = (1 << 32) | 999
+    assert !is_valid(table1, oob_handle)
+
+    let (table2, ok_zero) = release(move table1, forged_zero_gen)
+    assert !ok_zero
+    let (table3, ok_oob) = release(move table2, oob_handle)
+    assert !ok_oob
+    assert is_valid(table3, h1)
+    assert live_count(table3) == 1
+}
+
+test "table enforces MAX_HANDLES cap and live_count tracks fill and drain" {
+    let table = new_handle_table()
+    let i: u64 = 0
+    while i < MAX_HANDLES {
+        let (next_table, h_opt) = alloc(move table, i.to_u32())
+        table = next_table
+        assert h_opt.is_some()
+        i += 1
+    }
+    assert live_count(table) == MAX_HANDLES
+
+    let (full_table, overflow_opt) = alloc(move table, 999)
+    assert overflow_opt.is_none()
+    assert live_count(full_table) == MAX_HANDLES
+}
+
+test "abi full lifecycle create -> submit -> poll -> resource_read -> cancel -> shutdown -> destroy" {
+    let table = new_handle_table()
+
+    // create (NULL config with len 0 is allowed per preet_core_abi.h)
+    let (table1, create_rc, h1) = abi_create(move table, false, 0, true)
+    assert create_rc == PREET_OK
+    assert h1 != 0
+    assert is_valid(table1, h1)
+    assert !is_shutting_down(table1, h1)
+
+    // submit two requests; IDs are non-zero and monotonic
+    let (sub1_rc, req1) = abi_submit(mut table1, h1, true, 64, true)
+    assert sub1_rc == PREET_OK
+    assert req1 == 1
+    let (sub2_rc, req2) = abi_submit(mut table1, h1, true, PREET_MAX_CONTROL_FRAME_BYTES, true)
+    assert sub2_rc == PREET_OK
+    assert req2 == 2
+
+    // poll returns EMPTY with 0 bytes written when no event is queued
+    let (poll_rc, poll_len) = abi_poll(table1, h1, true, 1024, true)
+    assert poll_rc == PREET_STATUS_EMPTY
+    assert poll_len == 0
+
+    // resource_read returns NOT_FOUND with 0 bytes copied for unknown revision
+    let (res_rc, res_len) = abi_resource_read(table1, h1, 1, 0, true, 1024, true)
+    assert res_rc == PREET_ERR_NOT_FOUND
+    assert res_len == 0
+
+    // cancel known request succeeds; unknown request returns NOT_FOUND
+    assert abi_cancel(table1, h1, req1) == PREET_OK
+    assert abi_cancel(table1, h1, req2) == PREET_OK
+    assert abi_cancel(table1, h1, 999) == PREET_ERR_NOT_FOUND
+
+    // shutdown is idempotent and blocks subsequent submits
+    assert abi_shutdown(mut table1, h1) == PREET_OK
+    assert is_shutting_down(table1, h1)
+    assert abi_shutdown(mut table1, h1) == PREET_OK
+    let (post_sub_rc, post_req) = abi_submit(mut table1, h1, true, 16, true)
+    assert post_sub_rc == PREET_ERR_SHUTTING_DOWN
+    assert post_req == 0
+
+    // destroy succeeds and invalidates the handle
+    let (table2, destroy_rc) = abi_destroy(move table1, h1)
+    assert destroy_rc == PREET_OK
+    assert !is_valid(table2, h1)
+    assert live_count(table2) == 0
+}
+
+test "abi rejects double-destroy and stale generation handles" {
+    let table = new_handle_table()
+    let (table1, rc1, h1) = abi_create(move table, false, 0, true)
+    assert rc1 == PREET_OK
+    assert h1 != 0
+
+    let (table2, d1) = abi_destroy(move table1, h1)
+    assert d1 == PREET_OK
+
+    // Double-destroy must return PREET_ERR_INVALID_HANDLE
+    let (table3, d2) = abi_destroy(move table2, h1)
+    assert d2 == PREET_ERR_INVALID_HANDLE
+
+    // Reallocate same slot -> bumped generation
+    let (table4, rc2, h2) = abi_create(move table3, false, 0, true)
+    assert rc2 == PREET_OK
+    assert h2 != h1
+    assert (h1 & 0xFFFF_FFFF) == (h2 & 0xFFFF_FFFF)
+    assert (h2 >> 32) > (h1 >> 32)
+
+    // Stale handle h1 must be rejected on every lifecycle op while h2 remains live
+    let (sub_rc, sub_id) = abi_submit(mut table4, h1, true, 8, true)
+    assert sub_rc == PREET_ERR_INVALID_HANDLE
+    assert sub_id == 0
+    let (poll_rc, poll_len) = abi_poll(table4, h1, true, 64, true)
+    assert poll_rc == PREET_ERR_INVALID_HANDLE
+    assert poll_len == 0
+    let (res_rc, res_len) = abi_resource_read(table4, h1, 1, 0, true, 64, true)
+    assert res_rc == PREET_ERR_INVALID_HANDLE
+    assert res_len == 0
+    assert abi_cancel(table4, h1, 1) == PREET_ERR_INVALID_HANDLE
+    assert abi_shutdown(mut table4, h1) == PREET_ERR_INVALID_HANDLE
+    let (table5, stale_destroy_rc) = abi_destroy(move table4, h1)
+    assert stale_destroy_rc == PREET_ERR_INVALID_HANDLE
+    assert is_valid(table5, h2)
+    assert live_count(table5) == 1
+}
+
+test "abi rejects null pointers, zero handles, and oversized frames" {
+    let table = new_handle_table()
+    let oversized: u64 = PREET_MAX_CONTROL_FRAME_BYTES + 1
+
+    // create: null out_handle, null config with len > 0, oversized config
+    let (t1, rc_no_out, h_no_out) = abi_create(move table, false, 0, false)
+    assert rc_no_out == PREET_ERR_INVALID_ARG
+    assert h_no_out == 0
+    let (t2, rc_null_cfg, h_null_cfg) = abi_create(move t1, true, 0, true)
+    assert rc_null_cfg == PREET_OK
+    assert h_null_cfg != 0
+    let (t3, rc_null_cfg_nz, h_null_cfg_nz) = abi_create(move t2, false, 10, true)
+    assert rc_null_cfg_nz == PREET_ERR_INVALID_ARG
+    assert h_null_cfg_nz == 0
+    let (t4, rc_big_cfg, h_big_cfg) = abi_create(move t3, true, oversized, true)
+    assert rc_big_cfg == PREET_ERR_FRAME_TOO_LARGE
+    assert h_big_cfg == 0
+
+    // submit: zero handle, null req, zero len, null out_request_id, oversized frame
+    let (s_zero_h, _) = abi_submit(mut t4, 0, true, 8, true)
+    assert s_zero_h == PREET_ERR_INVALID_ARG
+    let (s_null_req, _) = abi_submit(mut t4, h_null_cfg, false, 8, true)
+    assert s_null_req == PREET_ERR_INVALID_ARG
+    let (s_zero_len, _) = abi_submit(mut t4, h_null_cfg, true, 0, true)
+    assert s_zero_len == PREET_ERR_INVALID_ARG
+    let (s_null_out, _) = abi_submit(mut t4, h_null_cfg, true, 8, false)
+    assert s_null_out == PREET_ERR_INVALID_ARG
+    let (s_big, _) = abi_submit(mut t4, h_null_cfg, true, oversized, true)
+    assert s_big == PREET_ERR_FRAME_TOO_LARGE
+
+    // poll & resource_read: zero handle, null out_len, null out_buf with cap > 0
+    let (p_zero_h, _) = abi_poll(t4, 0, true, 16, true)
+    assert p_zero_h == PREET_ERR_INVALID_ARG
+    let (p_null_len, _) = abi_poll(t4, h_null_cfg, true, 16, false)
+    assert p_null_len == PREET_ERR_INVALID_ARG
+    let (p_null_buf, _) = abi_poll(t4, h_null_cfg, false, 16, true)
+    assert p_null_buf == PREET_ERR_INVALID_ARG
+    let (p_zero_cap, p_zero_cap_len) = abi_poll(t4, h_null_cfg, false, 0, true)
+    assert p_zero_cap == PREET_STATUS_EMPTY
+    assert p_zero_cap_len == 0
+
+    let (r_zero_h, _) = abi_resource_read(t4, 0, 1, 0, true, 16, true)
+    assert r_zero_h == PREET_ERR_INVALID_ARG
+    let (r_null_len, _) = abi_resource_read(t4, h_null_cfg, 1, 0, true, 16, false)
+    assert r_null_len == PREET_ERR_INVALID_ARG
+    let (r_null_buf, _) = abi_resource_read(t4, h_null_cfg, 1, 0, false, 16, true)
+    assert r_null_buf == PREET_ERR_INVALID_ARG
+
+    // cancel, shutdown, destroy: zero handle / zero request_id
+    assert abi_cancel(t4, 0, 1) == PREET_ERR_INVALID_ARG
+    assert abi_cancel(t4, h_null_cfg, 0) == PREET_ERR_INVALID_ARG
+    assert abi_shutdown(mut t4, 0) == PREET_ERR_INVALID_ARG
+    let (_t5, d_zero) = abi_destroy(move t4, 0)
+    assert d_zero == PREET_ERR_INVALID_ARG
+}
+
+test "adversarial: double-free does not bump generation twice or disturb siblings" {
+    let table = new_handle_table()
+    let (table1, rc1, h1) = abi_create(move table, false, 0, true)
+    assert rc1 == PREET_OK
+    let (table2, rc2, h2) = abi_create(move table1, false, 0, true)
+    assert rc2 == PREET_OK
+
+    let (sub_rc, req_h2) = abi_submit(mut table2, h2, true, 16, true)
+    assert sub_rc == PREET_OK
+    assert req_h2 == 1
+
+    // Shutdown h1, destroy once (OK), destroy twice more (INVALID_HANDLE).
+    assert abi_shutdown(mut table2, h1) == PREET_OK
+    let (table3, d1) = abi_destroy(move table2, h1)
+    assert d1 == PREET_OK
+    let (table4, d2) = abi_destroy(move table3, h1)
+    assert d2 == PREET_ERR_INVALID_HANDLE
+    let (table5, d3) = abi_destroy(move table4, h1)
+    assert d3 == PREET_ERR_INVALID_HANDLE
+
+    // Sibling h2 and its request history must be untouched.
+    assert is_valid(table5, h2)
+    assert has_request(table5, h2, req_h2)
+    assert live_count(table5) == 1
+
+    // Reallocating h1's slot must yield generation exactly (gen(h1) + 1), not +3.
+    let (table6, rc3, h3) = abi_create(move table5, false, 0, true)
+    assert rc3 == PREET_OK
+    assert (h3 & 0xFFFF_FFFF) == (h1 & 0xFFFF_FFFF)
+    assert (h3 >> 32) == (h1 >> 32) + 1
+    assert !is_shutting_down(table6, h3)
+    assert is_valid(table6, h2)
+    assert is_valid(table6, h3)
+    assert live_count(table6) == 2
+}
+
+test "adversarial: multi-generation churn, stale request_id, and forged handles" {
+    let table = new_handle_table()
+    let (t1, rc1, h1) = abi_create(move table, false, 0, true)
+    assert rc1 == PREET_OK
+    let (s1, req1) = abi_submit(mut t1, h1, true, 12, true)
+    assert s1 == PREET_OK
+    assert req1 == 1
+    let (t2, d1) = abi_destroy(move t1, h1)
+    assert d1 == PREET_OK
+
+    let (t3, rc2, h2) = abi_create(move t2, false, 0, true)
+    assert rc2 == PREET_OK
+    assert (h2 >> 32) == (h1 >> 32) + 1
+    // Old request_id must not leak onto reused slot.
+    assert !has_request(t3, h1, req1)
+    assert !has_request(t3, h2, req1)
+    assert abi_cancel(t3, h1, req1) == PREET_ERR_INVALID_HANDLE
+    assert abi_cancel(t3, h2, req1) == PREET_ERR_NOT_FOUND
+
+    let (t4, d2) = abi_destroy(move t3, h2)
+    assert d2 == PREET_OK
+    let (t5, rc3, h3) = abi_create(move t4, false, 0, true)
+    assert rc3 == PREET_OK
+    assert (h3 >> 32) == (h1 >> 32) + 2
+
+    // Both older generations remain invalid across all operations.
+    assert !is_valid(t5, h1)
+    assert !is_valid(t5, h2)
+    assert !is_shutting_down(t5, h1)
+    assert !is_shutting_down(t5, h2)
+    assert abi_shutdown(mut t5, h1) == PREET_ERR_INVALID_HANDLE
+    assert abi_shutdown(mut t5, h2) == PREET_ERR_INVALID_HANDLE
+    assert next_request_id(mut t5, h1) is .InvalidHandle
+    assert next_request_id(mut t5, h2) is .InvalidHandle
+
+    // Forged future generation on a live slot and MAX u64 handle are rejected without trap.
+    let future_gen_handle: u64 = ((h3 >> 32) + 1) << 32 | (h3 & 0xFFFF_FFFF)
+    assert !is_valid(t5, future_gen_handle)
+    assert !is_valid(t5, std.u64.MAX)
+    assert !begin_shutdown(mut t5, future_gen_handle)
+    assert !begin_shutdown(mut t5, std.u64.MAX)
+    assert !has_request(t5, future_gen_handle, 1)
+    assert !has_request(t5, std.u64.MAX, 1)
+    let (s_future, id_future) = abi_submit(mut t5, future_gen_handle, true, 8, true)
+    assert s_future == PREET_ERR_INVALID_HANDLE
+    assert id_future == 0
+    let (s_max, id_max) = abi_submit(mut t5, std.u64.MAX, true, 8, true)
+    assert s_max == PREET_ERR_INVALID_HANDLE
+    assert id_max == 0
+    assert is_valid(t5, h3)
+    assert live_count(t5) == 1
+}
+
+test "adversarial: generation wraps from u32.MAX to 1 and rejects old MAX handle" {
+    let table = new_handle_table()
+    let max_slot = HandleSlot {
+        generation: std.u32.MAX,
+        alive: true,
+        label_code: 7,
+        shutting_down: false,
+        next_request_id: 1,
+    }
+    table.slots.push(max_slot)
+    let max_handle: u64 = std.u32.MAX.to_u64() << 32
+    assert is_valid(table, max_handle)
+
+    let (table2, d1) = abi_destroy(move table, max_handle)
+    assert d1 == PREET_OK
+    assert !is_valid(table2, max_handle)
+    let (table3, d2) = abi_destroy(move table2, max_handle)
+    assert d2 == PREET_ERR_INVALID_HANDLE
+
+    // Reuse must wrap generation to 1 (never 0) and keep max_handle invalid.
+    let (table4, rc, wrapped) = abi_create(move table3, false, 0, true)
+    assert rc == PREET_OK
+    assert wrapped != 0
+    assert (wrapped >> 32) == 1
+    assert (wrapped & 0xFFFF_FFFF) == 0
+    assert is_valid(table4, wrapped)
+    assert !is_valid(table4, max_handle)
+}
+
+test "adversarial: abi_create capacity exhaustion returns typed error and recovers after destroy" {
+    let table = new_handle_table()
+    let last_handle: u64 = 0
+    let i: u64 = 0
+    while i < MAX_HANDLES {
+        let (next_table, rc, h) = abi_create(move table, false, 0, true)
+        table = next_table
+        assert rc == PREET_OK
+        assert h != 0
+        last_handle = h
+        i += 1
+    }
+    assert live_count(table) == MAX_HANDLES
+
+    // Overflowing capacity must return PREET_ERR_INTERNAL and handle 0 without trapping.
+    let (t_full, overflow_rc, overflow_h) = abi_create(move table, false, 0, true)
+    assert overflow_rc == PREET_ERR_INTERNAL
+    assert overflow_h == 0
+    assert live_count(t_full) == MAX_HANDLES
+    assert is_valid(t_full, last_handle)
+
+    // Destroying one handle frees exactly one slot for reuse with bumped generation.
+    let (t_freed, d_rc) = abi_destroy(move t_full, last_handle)
+    assert d_rc == PREET_OK
+    assert live_count(t_freed) == MAX_HANDLES - 1
+
+    let (t_reused, reuse_rc, reused_h) = abi_create(move t_freed, false, 0, true)
+    assert reuse_rc == PREET_OK
+    assert reused_h != 0
+    assert (reused_h & 0xFFFF_FFFF) == (last_handle & 0xFFFF_FFFF)
+    assert (reused_h >> 32) == (last_handle >> 32) + 1
+    assert !is_valid(t_reused, last_handle)
+    assert is_valid(t_reused, reused_h)
+    assert live_count(t_reused) == MAX_HANDLES
+
+    // Full again after reuse.
+    let (_t_full2, overflow_rc2, overflow_h2) = abi_create(move t_reused, false, 0, true)
+    assert overflow_rc2 == PREET_ERR_INTERNAL
+    assert overflow_h2 == 0
+}
+
+test "adversarial: request_id exhaustion returns typed error without overflow" {
+    let table = new_handle_table()
+    let near_max = HandleSlot {
+        generation: 1,
+        alive: true,
+        label_code: 3,
+        shutting_down: false,
+        next_request_id: std.u64.MAX - 1,
+    }
+    table.slots.push(near_max)
+    let h: u64 = 1 << 32
+    assert is_valid(table, h)
+
+    // Final valid request_id is u64.MAX - 1.
+    let (rc_last, req_last) = abi_submit(mut table, h, true, 16, true)
+    assert rc_last == PREET_OK
+    assert req_last == std.u64.MAX - 1
+    assert has_request(table, h, std.u64.MAX - 1)
+    assert !has_request(table, h, std.u64.MAX)
+
+    // Subsequent submits return PREET_ERR_INTERNAL / 0 with zero overflow or trap.
+    let (rc_ex1, req_ex1) = abi_submit(mut table, h, true, 16, true)
+    assert rc_ex1 == PREET_ERR_INTERNAL
+    assert req_ex1 == 0
+    assert next_request_id(mut table, h) is .Exhausted
+    assert is_valid(table, h)
+}
+
+test "adversarial: empty and invalid IPC submit paths do not advance request_id" {
+    let table = new_handle_table()
+    let (t1, rc_c, h1) = abi_create(move table, false, 0, true)
+    assert rc_c == PREET_OK
+
+    // Empty frame, missing pointer, missing out_request_id, u64.MAX frame size.
+    let (s_empty, id_empty) = abi_submit(mut t1, h1, true, 0, true)
+    assert s_empty == PREET_ERR_INVALID_ARG
+    assert id_empty == 0
+    let (s_null_zero, id_null_zero) = abi_submit(mut t1, h1, false, 0, true)
+    assert s_null_zero == PREET_ERR_INVALID_ARG
+    assert id_null_zero == 0
+    let (s_null_max, id_null_max) = abi_submit(mut t1, h1, false, std.u64.MAX, true)
+    assert s_null_max == PREET_ERR_INVALID_ARG
+    assert id_null_max == 0
+    let (s_no_out, id_no_out) = abi_submit(mut t1, h1, true, 32, false)
+    assert s_no_out == PREET_ERR_INVALID_ARG
+    assert id_no_out == 0
+    let (s_u64_max, id_u64_max) = abi_submit(mut t1, h1, true, std.u64.MAX, true)
+    assert s_u64_max == PREET_ERR_FRAME_TOO_LARGE
+    assert id_u64_max == 0
+
+    // No invalid submit may have consumed request_id 1.
+    assert !has_request(t1, h1, 1)
+    let (s_ok, id_ok) = abi_submit(mut t1, h1, true, 1, true)
+    assert s_ok == PREET_OK
+    assert id_ok == 1
+    assert has_request(t1, h1, 1)
+
+    // Oversized config_len edge cases in abi_create.
+    let (t2, rc_cfg_max_null, h_cfg_max_null) = abi_create(move t1, false, std.u64.MAX, true)
+    assert rc_cfg_max_null == PREET_ERR_INVALID_ARG
+    assert h_cfg_max_null == 0
+    let (t3, rc_cfg_max, h_cfg_max) = abi_create(move t2, true, std.u64.MAX, true)
+    assert rc_cfg_max == PREET_ERR_FRAME_TOO_LARGE
+    assert h_cfg_max == 0
+
+    // Argument validation precedes shutting-down check on abi_submit.
+    assert abi_shutdown(mut t3, h1) == PREET_OK
+    let (sd_empty, sd_empty_id) = abi_submit(mut t3, h1, true, 0, true)
+    assert sd_empty == PREET_ERR_INVALID_ARG
+    assert sd_empty_id == 0
+    let (sd_big, sd_big_id) = abi_submit(mut t3, h1, true, PREET_MAX_CONTROL_FRAME_BYTES + 1, true)
+    assert sd_big == PREET_ERR_FRAME_TOO_LARGE
+    assert sd_big_id == 0
+    let (sd_ok_frame, sd_ok_id) = abi_submit(mut t3, h1, true, 16, true)
+    assert sd_ok_frame == PREET_ERR_SHUTTING_DOWN
+    assert sd_ok_id == 0
+}

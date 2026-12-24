@@ -1,0 +1,336 @@
+namespace preet_player;
+
+// VideoPresentationLease: single-owner state machine for music-video Watch
+// presentations. The Watch surface is strictly AuthMode.AnonymousOnly, and the
+// lease guarantees a single active video/audio owner per daemon session.
+//
+// Invariants encoded here:
+// - N25: holder conn EOF/drop revokes the lease and settles to Idle in one step.
+// - N26: music restoration is only valid while the prior playback intent is
+//   unchanged and has not been cancelled by a newer pause/stop/queue/session.
+// - N27: a new lease is Granted only after the video backend is ready AND the
+//   prior audio owner has relinquished audible output (zero overlapping audio).
+
+@derive(Copy, Eq)
+pub enum VideoLeaseState {
+    Idle,
+    Requesting,
+    Granted,
+    OwnedElsewhere,
+    Revoked,
+    Failed,
+    Closed,
+}
+
+@derive(Copy, Eq)
+pub enum VideoLeaseErrKind {
+    NonAnonymousAuth,
+    InvalidState,
+    NotHolder,
+    BackendNotReady,
+    HandoffNotConfirmed,
+    GenerationExhausted,
+}
+
+@derive(Copy, Eq)
+pub struct VideoLeaseErr {
+    pub kind: VideoLeaseErrKind,
+}
+
+@derive(Copy, Eq)
+pub enum PriorPlayback {
+    Playing { queue_rev: u64 },
+    NotPlaying,
+}
+
+@derive(Copy, Eq)
+pub struct VideoLeaseRequest {
+    pub conn_id: u64,
+    pub auth_mode: preet_contract.AuthMode,
+    pub prior: PriorPlayback,
+}
+
+@derive(Copy, Eq)
+pub enum HandoffAudio {
+    Released,
+    StillAudible,
+}
+
+@derive(Copy, Eq)
+pub struct VideoHandoffRequest {
+    pub from_conn_id: u64,
+    pub new_conn_id: u64,
+    pub auth_mode: preet_contract.AuthMode,
+    pub prior: PriorPlayback,
+    pub old_audio: HandoffAudio,
+}
+
+@derive(Copy, Eq)
+pub enum PlaybackIntentChange {
+    Pause,
+    Stop,
+    QueueReplaced,
+    SessionSwitch,
+}
+
+@derive(Copy, Eq)
+pub struct VideoPresentationLease {
+    pub state: VideoLeaseState,
+    pub holder_conn_id: u64,
+    pub lease_gen: u64,
+    pub prior_was_playing: bool,
+    pub prior_queue_rev: u64,
+    pub restore_cancelled: bool,
+    pub audio_relinquished: bool,
+    pub backend_ready: bool,
+}
+
+pub fn VideoPresentationLease.new() -> VideoPresentationLease {
+    VideoPresentationLease {
+        state: .Idle,
+        holder_conn_id: 0,
+        lease_gen: 0,
+        prior_was_playing: false,
+        prior_queue_rev: 0,
+        restore_cancelled: false,
+        audio_relinquished: false,
+        backend_ready: false,
+    }
+}
+
+priv fn validate_watch_auth(auth_mode: preet_contract.AuthMode) -> () fails { VideoLeaseErr } {
+    if auth_mode != preet_contract.AuthMode.AnonymousOnly {
+        fail VideoLeaseErr { kind: .NonAnonymousAuth }
+    }
+}
+
+priv fn is_held_state(state: VideoLeaseState) -> bool {
+    match state {
+        .Requesting => true,
+        .Granted => true,
+        .OwnedElsewhere => true,
+        .Idle => false,
+        .Revoked => false,
+        .Failed => false,
+        .Closed => false,
+    }
+}
+
+// A lease in OwnedElsewhere may still be preparing when a competing request
+// arrived while the original request had not yet relinquished audio. A fully
+// Granted lease always has audio_relinquished = true, so this predicate cleanly
+// separates pending preparation from an active owner.
+priv fn is_preparing(lease: VideoPresentationLease) -> bool {
+    match lease.state {
+        .Requesting => true,
+        .OwnedElsewhere => !lease.audio_relinquished,
+        .Idle => false,
+        .Granted => false,
+        .Revoked => false,
+        .Failed => false,
+        .Closed => false,
+    }
+}
+
+priv fn apply_prior(mut lease: VideoPresentationLease, prior: PriorPlayback) -> () {
+    match prior {
+        .Playing { queue_rev } => {
+            lease.prior_was_playing = true
+            lease.prior_queue_rev = queue_rev
+        },
+        .NotPlaying => {
+            lease.prior_was_playing = false
+            lease.prior_queue_rev = 0
+        },
+    }
+}
+
+priv fn begin_requesting(
+    mut lease: VideoPresentationLease,
+    conn_id: u64,
+    prior: PriorPlayback,
+) -> VideoLeaseState fails { VideoLeaseErr } {
+    if lease.lease_gen == std.u64.MAX {
+        fail VideoLeaseErr { kind: .GenerationExhausted }
+    }
+    lease.lease_gen = lease.lease_gen + 1
+    lease.holder_conn_id = conn_id
+    apply_prior(mut lease, prior)
+    lease.restore_cancelled = false
+    lease.audio_relinquished = false
+    lease.backend_ready = false
+    lease.state = .Requesting
+    .Requesting
+}
+
+/// Requests a Watch lease. A competing request never steals an existing lease:
+/// it transitions the machine to OwnedElsewhere (or keeps it there) and
+/// requires an explicit handoff from the current holder.
+pub fn request_lease(
+    mut lease: VideoPresentationLease,
+    req: VideoLeaseRequest,
+) -> VideoLeaseState fails { VideoLeaseErr } {
+    validate_watch_auth(req.auth_mode)?
+    match lease.state {
+        .Idle => begin_requesting(mut lease, req.conn_id, req.prior)?,
+        .Closed => begin_requesting(mut lease, req.conn_id, req.prior)?,
+        .Failed => begin_requesting(mut lease, req.conn_id, req.prior)?,
+        .Requesting => {
+            lease.state = .OwnedElsewhere
+            .OwnedElsewhere
+        },
+        .Granted => {
+            lease.state = .OwnedElsewhere
+            .OwnedElsewhere
+        },
+        .OwnedElsewhere => .OwnedElsewhere,
+        .Revoked => fail VideoLeaseErr { kind: .InvalidState },
+    }
+}
+
+/// Marks the video backend ready. This must happen before pausing/relinquishing
+/// music audio; it alone does not grant the lease.
+pub fn mark_backend_ready(mut lease: VideoPresentationLease) -> VideoLeaseState fails { VideoLeaseErr } {
+    if !is_preparing(lease) {
+        fail VideoLeaseErr { kind: .InvalidState }
+    }
+    lease.backend_ready = true
+    if lease.audio_relinquished {
+        lease.state = .Granted
+    }
+    lease.state
+}
+
+/// Confirms the previous audio owner stopped producing audible output. Requires
+/// the backend to already be ready (prepare-backend-before-pausing-music) and
+/// grants the lease only when both conditions hold. For an explicit handoff the
+/// old presentation's release is already confirmed, so the handoff request is
+/// Requesting with audio_relinquished = true and grants when the backend is ready.
+pub fn confirm_audio_relinquished(mut lease: VideoPresentationLease) -> VideoLeaseState fails { VideoLeaseErr } {
+    if !is_preparing(lease) {
+        fail VideoLeaseErr { kind: .InvalidState }
+    }
+    if !lease.backend_ready {
+        fail VideoLeaseErr { kind: .BackendNotReady }
+    }
+    lease.audio_relinquished = true
+    lease.state = .Granted
+    .Granted
+}
+
+/// Bounds failure recovery during preparation: moves Requesting to Failed and
+/// clears the active holder so a later request can retry with a new generation.
+pub fn fail_preparation(mut lease: VideoPresentationLease) -> VideoLeaseState fails { VideoLeaseErr } {
+    if lease.state != .Requesting {
+        fail VideoLeaseErr { kind: .InvalidState }
+    }
+    lease.state = .Failed
+    lease.holder_conn_id = 0
+    lease.backend_ready = false
+    lease.audio_relinquished = false
+    .Failed
+}
+
+/// Explicit handoff of a lease held by another client. The old holder must be
+/// named, must still own the lease, and its audible output must be confirmed
+/// released before the new holder enters Requesting. The old holder is revoked
+/// by replacing holder_conn_id and bumping lease_gen; the new holder still must
+/// prepare its backend before the lease becomes Granted.
+pub fn handoff_lease(
+    mut lease: VideoPresentationLease,
+    req: VideoHandoffRequest,
+) -> VideoLeaseState fails { VideoLeaseErr } {
+    validate_watch_auth(req.auth_mode)?
+    if lease.state != .OwnedElsewhere {
+        fail VideoLeaseErr { kind: .InvalidState }
+    }
+    if lease.holder_conn_id != req.from_conn_id {
+        fail VideoLeaseErr { kind: .NotHolder }
+    }
+    match req.old_audio {
+        .Released => {},
+        .StillAudible => fail VideoLeaseErr { kind: .HandoffNotConfirmed },
+    }
+    if lease.lease_gen == std.u64.MAX {
+        fail VideoLeaseErr { kind: .GenerationExhausted }
+    }
+    lease.lease_gen = lease.lease_gen + 1
+    lease.holder_conn_id = req.new_conn_id
+    apply_prior(mut lease, req.prior)
+    lease.restore_cancelled = false
+    lease.backend_ready = false
+    lease.audio_relinquished = true
+    lease.state = .Requesting
+    .Requesting
+}
+
+pub fn close_lease(mut lease: VideoPresentationLease, conn_id: u64) -> VideoLeaseState fails { VideoLeaseErr } {
+    if !is_held_state(lease.state) {
+        fail VideoLeaseErr { kind: .InvalidState }
+    }
+    if lease.holder_conn_id != conn_id {
+        fail VideoLeaseErr { kind: .NotHolder }
+    }
+    lease.state = .Closed
+    lease.holder_conn_id = 0
+    lease.backend_ready = false
+    lease.audio_relinquished = false
+    .Closed
+}
+
+/// Revokes a held lease immediately if `conn_id` is the holder. Non-holders
+/// cannot disturb an active lease. Leaves the machine in Revoked so callers can
+/// observe the revocation before settling to Idle.
+pub fn revoke_holder(mut lease: VideoPresentationLease, conn_id: u64) -> VideoLeaseState {
+    if is_held_state(lease.state) && lease.holder_conn_id == conn_id {
+        lease.state = .Revoked
+        lease.holder_conn_id = 0
+        lease.backend_ready = false
+        lease.audio_relinquished = false
+        return .Revoked
+    }
+    lease.state
+}
+
+/// Revoked -> Idle in one step. No-op for other states.
+pub fn settle_revoked(mut lease: VideoPresentationLease) -> VideoLeaseState {
+    if lease.state == .Revoked {
+        lease.state = .Idle
+        return .Idle
+    }
+    lease.state
+}
+
+/// N25: holder conn EOF/drop auto-revokes and settles to Idle within one step.
+pub fn on_client_disconnect(mut lease: VideoPresentationLease, conn_id: u64) -> VideoLeaseState {
+    let revoked = revoke_holder(mut lease, conn_id)
+    if revoked == .Revoked {
+        settle_revoked(mut lease)
+    } else {
+        revoked
+    }
+}
+
+/// N26: cancels any pending music restoration after a newer pause/stop/queue
+/// replacement/session switch has superseded the video's prior playback intent.
+pub fn cancel_restore(mut lease: VideoPresentationLease) -> () {
+    lease.restore_cancelled = true
+}
+
+pub fn on_playback_intent_change(mut lease: VideoPresentationLease, change: PlaybackIntentChange) -> () {
+    match change {
+        .Pause => cancel_restore(mut lease),
+        .Stop => cancel_restore(mut lease),
+        .QueueReplaced => cancel_restore(mut lease),
+        .SessionSwitch => cancel_restore(mut lease),
+    }
+}
+
+/// N26: music is restored on video close only when the prior playback intent
+/// was playing, restoration was not cancelled, and the queue revision is
+/// unchanged. Any newer pause/stop/queue replacement/session switch blocks it.
+pub fn should_restore_music_on_close(lease: VideoPresentationLease, current_queue_rev: u64) -> bool {
+    lease.prior_was_playing
+        && !lease.restore_cancelled
+        && current_queue_rev == lease.prior_queue_rev
+}

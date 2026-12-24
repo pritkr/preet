@@ -1,0 +1,240 @@
+namespace preet_services;
+
+pub const STREAM_READ_MAX: u64 = 262_144
+
+@derive(Copy, Eq)
+pub enum SolverOp {
+    N,
+    Sig,
+}
+
+pub service JsSolver {
+    fn solve(op: SolverOp, challenge: str) -> str fails { preet_contract.SolverErr };
+}
+
+pub layer JsSolver.Mock: JsSolver {
+    fn solve(op: SolverOp, challenge: str) -> str fails { preet_contract.SolverErr } {
+        if challenge.is_empty() {
+            fail preet_contract.SolverErr {
+                kind: .VmFailed,
+                message: "challenge must be non-empty",
+            }
+        }
+        match op {
+            SolverOp.N => "n:$challenge",
+            SolverOp.Sig => "sig:$challenge",
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PoScope {
+    Gvs,
+    Player,
+    Subs,
+}
+
+pub struct PoKey {
+    pub scope: PoScope,
+    pub client: preet_contract.ClientKind,
+    pub identity_hash: u64,
+    pub video_id: Option<str>,
+}
+
+pub struct PoToken {
+    pub value: str,
+}
+
+pub service PoTokenProvider {
+    fn get(key: PoKey) -> PoToken fails { preet_contract.AuthErr };
+    fn invalidate_it(key: PoKey) -> ();
+}
+
+struct CachedPo {
+    key: PoKey,
+    token: str,
+}
+
+struct PoState {
+    entries: Vec<CachedPo>,
+    minted: u64,
+}
+
+priv fn same_po_key(a: PoKey, b: PoKey) -> bool {
+    a.scope == b.scope
+        && a.client == b.client
+        && a.identity_hash == b.identity_hash
+        && a.video_id == b.video_id
+}
+
+pub layer PoTokenProvider.Memory: PoTokenProvider {
+    let state: std.sync.Shared<std.sync.Mutex<PoState>> =
+        std.sync.Shared.new_mutex<PoState>(PoState { entries: [], minted: 0 })
+
+    fn get(key: PoKey) -> PoToken fails { preet_contract.AuthErr } {
+        match key.video_id {
+            .Some(id) => if id.is_empty() {
+                fail preet_contract.AuthErr {
+                    kind: .RateLimited,
+                    message: "video_id binding must be non-empty",
+                }
+            },
+            .None => (),
+        }
+        let out: Option<str> = .None
+        std.sync.Shared.with_mutex<PoState, ()>(state) { mut st => {
+            let i: u64 = 0
+            while i < st.entries.len() {
+                match st.entries.get_cloned(i) {
+                    .Some(e) => {
+                        if same_po_key(e.key, key) {
+                            out = .Some(e.token.clone())
+                            break
+                        }
+                    }
+                    .None => (),
+                }
+                i += 1
+            }
+            if out.is_none() {
+                st.minted += 1
+                let minted: u64 = st.minted
+                let token: str = "mock-po-$minted"
+                st.entries.push(CachedPo { key: key.clone(), token: token.clone() })
+                out = .Some(token)
+            }
+        }}
+        let .Some(value) = out else {
+            fail preet_contract.AuthErr {
+                kind: .RateLimited,
+                message: "po token unavailable",
+            }
+        }
+        PoToken { value: value }
+    }
+
+    fn invalidate_it(key: PoKey) -> () {
+        std.sync.Shared.with_mutex<PoState, ()>(state) { mut st => {
+            let i: u64 = 0
+            while i < st.entries.len() {
+                let matched: bool = match st.entries.get_view(i) {
+                    .Some(e) => same_po_key(e.key, key),
+                    .None => false,
+                }
+                if matched {
+                    let _ = st.entries.try_remove(i)
+                } else {
+                    i += 1
+                }
+            }
+        }}
+    }
+}
+
+pub struct StreamRequest {
+    pub uri: str,
+}
+
+@derive(Copy, Eq)
+pub struct StreamHandle {
+    pub id: u64,
+}
+
+pub service StreamSource {
+    fn open(req: StreamRequest) -> StreamHandle fails { preet_contract.StreamErr };
+    fn read_at(handle: StreamHandle, byte_offset: u64, mut dst: [u8]) -> u64 fails { preet_contract.StreamErr };
+    fn close(handle: StreamHandle) -> ();
+}
+
+struct StreamState {
+    handles: Vec<u64>,
+    next_id: u64,
+}
+
+pub layer StreamSource.Memory(move data: Vec<u8>): StreamSource {
+    let state: std.sync.Shared<std.sync.Mutex<StreamState>> =
+        std.sync.Shared.new_mutex<StreamState>(StreamState { handles: [], next_id: 1 })
+
+    fn open(req: StreamRequest) -> StreamHandle fails { preet_contract.StreamErr } {
+        if req.uri.is_empty() {
+            fail preet_contract.StreamErr {
+                kind: .NotFound,
+                http_status: 404,
+                message: "stream uri must be non-empty",
+            }
+        }
+        let id: u64 = 0
+        std.sync.Shared.with_mutex<StreamState, ()>(state) { mut st => {
+            id = st.next_id
+            st.next_id += 1
+            st.handles.push(id)
+        }}
+        StreamHandle { id: id }
+    }
+
+    fn read_at(handle: StreamHandle, byte_offset: u64, mut dst: [u8]) -> u64 fails { preet_contract.StreamErr } {
+        if dst.len() > STREAM_READ_MAX {
+            fail preet_contract.StreamErr {
+                kind: .RangeRejected,
+                http_status: 416,
+                message: "read exceeds 256 KiB",
+            }
+        }
+        let live: bool = false
+        std.sync.Shared.with_mutex<StreamState, ()>(state) { mut st => {
+            let i: u64 = 0
+            while i < st.handles.len() {
+                match st.handles.get_cloned(i) {
+                    .Some(id) => if id == handle.id {
+                        live = true
+                        break
+                    },
+                    .None => (),
+                }
+                i += 1
+            }
+        }}
+        if !live {
+            fail preet_contract.StreamErr {
+                kind: .NotFound,
+                http_status: 0,
+                message: "unknown stream handle",
+            }
+        }
+        if byte_offset > data.len() {
+            fail preet_contract.StreamErr {
+                kind: .RangeRejected,
+                http_status: 416,
+                message: "byte offset beyond end of stream",
+            }
+        }
+        let remaining: u64 = data.len() - byte_offset
+        let count: u64 = if dst.len() < remaining { dst.len() } else { remaining }
+        let i: u64 = 0
+        while i < count {
+            match data.get_cloned(byte_offset + i) {
+                .Some(b) => dst[i] = b,
+                .None => break,
+            }
+            i += 1
+        }
+        count
+    }
+
+    fn close(handle: StreamHandle) -> () {
+        std.sync.Shared.with_mutex<StreamState, ()>(state) { mut st => {
+            let i: u64 = 0
+            while i < st.handles.len() {
+                let matched: bool = match st.handles.get_cloned(i) {
+                    .Some(id) => id == handle.id,
+                    .None => false,
+                }
+                if matched {
+                    let _ = st.handles.try_remove(i)
+                } else {
+                    i += 1
+                }
+            }
+        }}
+    }
+}

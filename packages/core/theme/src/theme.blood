@@ -1,0 +1,266 @@
+namespace preet_theme;
+
+pub const MAX_AUDIO_PULSE: f32 = 0.030
+pub const FROSTLESS_TINT_MIN: f32 = 0.90
+pub const FROSTLESS_TINT_MAX: f32 = 0.98
+
+@derive(Copy, Eq, Show)
+pub enum AppearanceMode {
+    System,
+    Light,
+    Dark,
+}
+
+@derive(Copy)
+pub struct SurfaceSpec {
+    pub bg_mode: preet_contract.BgMode,
+    pub mix: f32 = 0.0,
+    pub zoom: f32 = 1.0,
+    pub warp: f32 = 0.0,
+    pub sat: f32 = 1.0,
+    pub blur_sigma: f32 = 0.0,
+    pub pulse: f32 = 0.0,
+    pub crossfade_ms: u32 = 0,
+    pub dither: f32 = 0.0,
+}
+
+@derive(Copy)
+pub struct GlassSpec {
+    pub enabled: bool,
+    pub strength: f32 = 1.0,
+    pub tint: f32,
+}
+
+pub struct ThemeSpec {
+    pub id: str,
+    pub is_default: bool,
+    pub appearance: AppearanceMode,
+    pub browse: SurfaceSpec,
+    pub immersive: SurfaceSpec,
+    pub glass: GlassSpec,
+}
+
+/// Effectful theme catalog so apps can serve built-in or validated JSON-loaded themes.
+pub service ThemeCatalog {
+    fn all() -> Vec<ThemeSpec>;
+    fn default_id() -> str;
+}
+
+pub fn parse_bg_mode(raw: str) -> preet_contract.BgMode fails { preet_contract.ParseErr } {
+    match raw {
+        "Kawarp" => .Kawarp,
+        "CoverStatic" => .CoverStatic,
+        "AccentGradient" => .AccentGradient,
+        "CoverFullbleed" => .CoverFullbleed,
+        "Solid" => .Solid,
+        _ => fail preet_contract.ParseErr {
+            field: "bg_mode",
+            message: "unknown bg_mode variant",
+        },
+    }
+}
+
+pub fn parse_appearance(raw: str) -> AppearanceMode fails { preet_contract.ParseErr } {
+    match raw {
+        "system" => .System,
+        "light" => .Light,
+        "dark" => .Dark,
+        _ => fail preet_contract.ParseErr {
+            field: "appearance",
+            message: "unknown appearance mode",
+        },
+    }
+}
+
+priv fn validate_surface(s: SurfaceSpec, field: str) -> () fails { preet_contract.ParseErr } {
+    if s.mix < 0.0 || s.mix > 1.0 {
+        fail preet_contract.ParseErr { field: field.clone(), message: "mix must be within 0.0..=1.0" }
+    }
+    if s.zoom < 1.0 || s.zoom > 2.0 {
+        fail preet_contract.ParseErr { field: field.clone(), message: "zoom must be within 1.0..=2.0" }
+    }
+    if s.warp < 0.0 || s.warp > 0.5 {
+        fail preet_contract.ParseErr { field: field.clone(), message: "warp must be within 0.0..=0.5" }
+    }
+    if s.sat < 0.0 || s.sat > 2.0 {
+        fail preet_contract.ParseErr { field: field.clone(), message: "sat must be within 0.0..=2.0" }
+    }
+    if s.blur_sigma < 0.0 || s.blur_sigma > 32.0 {
+        fail preet_contract.ParseErr { field: field.clone(), message: "blur_sigma must be within 0.0..=32.0" }
+    }
+    if s.pulse < 0.0 || s.pulse > MAX_AUDIO_PULSE {
+        fail preet_contract.ParseErr { field: field.clone(), message: "pulse must not exceed 0.030 (3% zoom cap)" }
+    }
+    if s.dither < 0.0 || s.dither > 1.0 {
+        fail preet_contract.ParseErr { field: field.clone(), message: "dither must be within 0.0..=1.0" }
+    }
+}
+
+/// Validates a declarative theme spec without branching on theme ID.
+pub fn validate_theme(theme: ThemeSpec) -> () fails { preet_contract.ParseErr } {
+    if theme.id.is_empty() {
+        fail preet_contract.ParseErr { field: "id", message: "theme id must be non-empty" }
+    }
+    validate_surface(theme.browse, "browse")?
+    validate_surface(theme.immersive, "immersive")?
+    if theme.glass.tint < 0.0 || theme.glass.tint > 1.0 {
+        fail preet_contract.ParseErr { field: "glass.tint", message: "glass tint must be within 0.0..=1.0" }
+    }
+    if theme.glass.strength < 0.0 || theme.glass.strength > 1.0 {
+        fail preet_contract.ParseErr { field: "glass.strength", message: "glass strength must be within 0.0..=1.0" }
+    }
+}
+
+/// Effective chrome tint alpha: preserves configured tint when glass + frost are active,
+/// otherwise raises into the opaque-friendly 0.90..=0.98 band.
+pub fn effective_glass_tint(glass: GlassSpec, has_frost: bool) -> f32 {
+    if glass.enabled && has_frost {
+        std.f32.clamp(glass.tint, 0.0, 1.0)
+    } else {
+        std.f32.clamp(glass.tint, FROSTLESS_TINT_MIN, FROSTLESS_TINT_MAX)
+    }
+}
+
+/// Resolves a theme by ID from the provided ThemeCatalog effect and validates it.
+pub fn resolve_theme(id: str) -> ThemeSpec needs { ThemeCatalog } fails { preet_contract.ParseErr } {
+    let themes = ThemeCatalog.all()
+    for t in themes {
+        if t.id == id {
+            validate_theme(t)?
+            return ThemeSpec {
+                id: t.id.clone(),
+                is_default: t.is_default,
+                appearance: t.appearance,
+                browse: t.browse,
+                immersive: t.immersive,
+                glass: t.glass,
+            }
+        }
+    }
+    fail preet_contract.ParseErr {
+        field: "id",
+        message: "theme not found in catalog",
+    }
+}
+
+/// Built-in declarative themes mirroring config/appearance/themes.json verbatim.
+pub fn builtin_themes() -> Vec<ThemeSpec> {
+    [
+        ThemeSpec {
+            id: "studio",
+            is_default: true,
+            appearance: .System,
+            browse: SurfaceSpec { bg_mode: .AccentGradient, mix: 0.18 },
+            immersive: SurfaceSpec {
+                bg_mode: .Kawarp,
+                mix: 0.80,
+                zoom: 1.42,
+                warp: 0.105,
+                sat: 1.12,
+                pulse: 0.030,
+                crossfade_ms: 820,
+                dither: 0.70,
+            },
+            glass: GlassSpec { enabled: true, tint: 0.68 },
+        },
+        ThemeSpec {
+            id: "paper",
+            is_default: false,
+            appearance: .Light,
+            browse: SurfaceSpec { bg_mode: .Solid },
+            immersive: SurfaceSpec {
+                bg_mode: .CoverStatic,
+                mix: 0.32,
+                blur_sigma: 7.0,
+                sat: 0.78,
+            },
+            glass: GlassSpec { enabled: false, tint: 0.96 },
+        },
+        ThemeSpec {
+            id: "nocturne",
+            is_default: false,
+            appearance: .Dark,
+            browse: SurfaceSpec { bg_mode: .Solid },
+            immersive: SurfaceSpec { bg_mode: .AccentGradient, mix: 0.38 },
+            glass: GlassSpec { enabled: true, strength: 0.60, tint: 0.81 },
+        },
+        ThemeSpec {
+            id: "sleeve",
+            is_default: false,
+            appearance: .System,
+            browse: SurfaceSpec { bg_mode: .CoverStatic, mix: 0.12 },
+            immersive: SurfaceSpec {
+                bg_mode: .CoverFullbleed,
+                mix: 0.66,
+                blur_sigma: 2.5,
+                zoom: 1.08,
+            },
+            glass: GlassSpec { enabled: true, strength: 0.90, tint: 0.73 },
+        },
+    ]
+}
+
+pub layer ThemeCatalog.Builtin: ThemeCatalog {
+    fn all() -> Vec<ThemeSpec> { builtin_themes() }
+    fn default_id() -> str { "studio" }
+}
+
+test "all four built-in themes pass declarative validation" {
+    provide { ThemeCatalog.Builtin } {
+        let def = resolve_theme(ThemeCatalog.default_id())?
+        assert def.id == "studio"
+        assert def.is_default
+        assert def.immersive.bg_mode == .Kawarp
+        assert def.immersive.crossfade_ms == 820
+        assert def.immersive.pulse == 0.030
+
+        let paper = resolve_theme("paper")?
+        assert paper.appearance == .Light
+        assert !paper.glass.enabled
+        assert effective_glass_tint(paper.glass, true) == 0.96
+
+        let nocturne = resolve_theme("nocturne")?
+        assert nocturne.appearance == .Dark
+        assert nocturne.glass.strength == 0.60
+
+        let sleeve = resolve_theme("sleeve")?
+        assert sleeve.immersive.bg_mode == .CoverFullbleed
+        assert sleeve.immersive.zoom == 1.08
+    }
+}
+
+test "effective_glass_tint enforces opaque fallback band without frost" {
+    let g = GlassSpec { enabled: true, tint: 0.68 }
+    assert effective_glass_tint(g, true) == 0.68
+    assert effective_glass_tint(g, false) == FROSTLESS_TINT_MIN
+    let high = GlassSpec { enabled: true, tint: 0.99 }
+    assert effective_glass_tint(high, false) == FROSTLESS_TINT_MAX
+}
+
+test "validate_theme rejects pulse above 3 percent cap and unknown theme fails cleanly" {
+    let bad = ThemeSpec {
+        id: "overpulse",
+        is_default: false,
+        appearance: .Dark,
+        browse: SurfaceSpec { bg_mode: .Solid },
+        immersive: SurfaceSpec { bg_mode: .Kawarp, pulse: 0.05 },
+        glass: GlassSpec { enabled: true, tint: 0.70 },
+    }
+    let pulse_rejected = try {
+        validate_theme(bad)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "immersive"
+    }
+    assert pulse_rejected
+
+    provide { ThemeCatalog.Builtin } {
+        let missing = try {
+            let _ = resolve_theme("nonexistent")?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "id"
+        }
+        assert missing
+    }
+}

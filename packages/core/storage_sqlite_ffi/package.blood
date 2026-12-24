@@ -1,0 +1,18 @@
+Package {
+    name: "preet_storage_sqlite_ffi"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "preet_contract", source: .Path { path: "../../contract" } }
+    ]
+    caps: []
+    test_caps: [.Fs]
+    ffi: Ffi {
+        symbols: ["preet_db_*"]
+        common: Link {
+            c_sources: ["sqlite_shim.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+            libs: ["sqlite3"]
+        }
+    }
+}

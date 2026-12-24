@@ -1,0 +1,14 @@
+Package {
+    name: "preet_daemon_host"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "preet_contract", source: .Path { path: "../contract" } }
+        Dep { name: "preet_daemon", source: .Path { path: "../daemon" } }
+        Dep { name: "preet_player", source: .Path { path: "../core/player" } }
+        Dep { name: "preet_sync_state", source: .Path { path: "../core/sync_state" } }
+        Dep { name: "preet_db_schema", source: .Path { path: "../core/db_schema" } }
+        Dep { name: "preet_cli", source: .Path { path: "../../clients/cli" } }
+        Dep { name: "preet_queue", source: .Path { path: "../core/queue" } }
+    ]
+    caps: []
+}

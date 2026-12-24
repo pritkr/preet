@@ -1,0 +1,212 @@
+namespace preetd_app;
+
+// Slim runnable daemon entrypoint composing DaemonHost, transport policy,
+// validated zero-secret settings, and storage bootstrap.
+
+pub const APP_NAME: str = "preetd"
+pub const DEFAULT_RUNTIME_DIR: str = ".preet"
+
+pub struct DaemonRuntime {
+    pub host: preet_daemon_host.DaemonHost,
+    pub settings: preet_settings.UserSettings,
+    pub transport: preet_daemon.TransportConfig,
+    pub storage_version: u32,
+    pub protocol_version: u32,
+    pub using_in_memory_storage: bool,
+}
+
+/// Builds the default platform transport policy for a runtime directory.
+pub fn transport_for_kind(
+    kind: preet_daemon.TransportKind,
+    base_dir: str,
+) -> preet_daemon.TransportConfig {
+    match kind {
+        preet_daemon.TransportKind.UnixDomainSocket => {
+            preet_daemon.unix_transport_config(base_dir)
+        },
+        preet_daemon.TransportKind.WindowsNamedPipe => {
+            preet_daemon.windows_transport_config(APP_NAME, preet_daemon.lock_path(base_dir))
+        },
+    }
+}
+
+/// Bootstraps storage, loads and validates zero-secret settings, validates the
+/// IPC transport policy, and initializes `DaemonHost`.
+pub fn boot_daemon(
+    move transport: preet_daemon.TransportConfig,
+    using_in_memory_storage: bool,
+) -> DaemonRuntime needs {
+    preet_storage_live.StoreBackend,
+    preet_settings.SettingsStore,
+    preet_db_schema.MigrationRunner,
+} fails {
+    preet_contract.ParseErr,
+    preet_contract.IpcErr,
+} {
+    preet_daemon.validate_transport_config(transport)?
+
+    let settings = preet_settings.SettingsStore.load()
+    preet_settings.validate_settings(settings)?
+
+    let storage_version = preet_storage_live.bootstrap_store(0)?
+    let host = preet_daemon_host.init_storage(move preet_daemon_host.DaemonHost.new())?
+
+    DaemonRuntime {
+        host,
+        settings,
+        transport,
+        storage_version,
+        protocol_version: preet_daemon_host.PROTOCOL_VERSION,
+        using_in_memory_storage,
+    }
+}
+
+/// Convenience bootstrap using the in-memory storage and settings backends.
+/// Swap `StoreBackend.InMemory` and `MigrationRunner.DryRun` here when live
+/// `bsqlite` storage is wired in.
+pub fn boot_daemon_in_memory(
+    base_dir: str,
+) -> DaemonRuntime fails { preet_contract.ParseErr, preet_contract.IpcErr } {
+    let transport = transport_for_kind(preet_daemon.TransportKind.UnixDomainSocket, base_dir)
+    provide {
+        preet_storage_live.StoreBackend.InMemory,
+        preet_settings.SettingsStore.InMemory,
+        preet_theme_store.ThemeRegistry.InMemory,
+        preet_db_schema.MigrationRunner.DryRun,
+    } {
+        boot_daemon(move transport, true)?
+    }
+}
+
+/// Applies a validated theme selection and updates the daemon runtime's settings snapshot.
+pub fn apply_theme(
+    move rt: DaemonRuntime,
+    theme_id: str,
+) -> DaemonRuntime needs {
+    preet_settings.SettingsStore,
+    preet_theme_store.ThemeRegistry,
+} fails {
+    preet_contract.ParseErr,
+} {
+    preet_settings.select_theme(theme_id)?
+    let settings = preet_settings.SettingsStore.load()
+    DaemonRuntime {
+        host: rt.host,
+        settings,
+        transport: rt.transport,
+        storage_version: rt.storage_version,
+        protocol_version: rt.protocol_version,
+        using_in_memory_storage: rt.using_in_memory_storage,
+    }
+}
+
+/// Dispatches a CLI command through the hosted `DaemonHost` instance.
+pub fn handle_command(
+    move rt: DaemonRuntime,
+    cmd: preet_cli.CliCommand,
+) -> (DaemonRuntime, str) fails { preet_contract.IpcErr } {
+    let (next_host, msg) = preet_daemon_host.execute_cli(move rt.host, cmd)?
+    let next_rt = DaemonRuntime {
+        host: next_host,
+        settings: rt.settings,
+        transport: rt.transport,
+        storage_version: rt.storage_version,
+        protocol_version: rt.protocol_version,
+        using_in_memory_storage: rt.using_in_memory_storage,
+    }
+    (next_rt, msg)
+}
+
+/// Formats a non-secret startup summary for logs or stdout.
+pub fn format_startup_summary(rt: DaemonRuntime) -> str {
+    let storage_label = if rt.using_in_memory_storage { "in-memory" } else { "bsqlite" }
+    let transport_label = match rt.transport.kind {
+        preet_daemon.TransportKind.UnixDomainSocket => "unix (mode 0600, same-uid)",
+        preet_daemon.TransportKind.WindowsNamedPipe => "named-pipe (reject-remote, user-sid)",
+    }
+    let cur = rt.host.cursor
+    "preetd ready | proto ${rt.protocol_version} | db v${rt.storage_version} (${storage_label}) | transport ${transport_label} | endpoint ${rt.transport.endpoint} | lock ${rt.transport.lock_path} | cursor ${cur.epoch}:${cur.seq} qrev=${cur.queue_rev} | theme ${rt.settings.theme_id} vol=${rt.settings.volume_pct}% quota=${rt.settings.offline_quota_mb}MB"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        let base_dir = std.sys.Env.var("PREET_RUNTIME_DIR") ?? DEFAULT_RUNTIME_DIR
+        let live_cfg = load_live_config()
+        let result = try {
+            let booted = boot_daemon_in_memory(base_dir)?
+            match live_cfg.db_path {
+                .Some(db_path) => {
+                    let db_res = provide { preet_storage_sqlite_ffi.SqliteC } {
+                        bootstrap_sqlite_theme(db_path, live_cfg.theme_id)?
+                    }
+                    let themed = match db_res.active_theme {
+                        .Some(theme_id) => provide {
+                            preet_settings.SettingsStore.InMemory,
+                            preet_theme_store.ThemeRegistry.InMemory,
+                        } {
+                            apply_theme(move booted, theme_id)?
+                        },
+                        .None => booted,
+                    }
+                    DaemonRuntime {
+                        host: themed.host,
+                        settings: themed.settings,
+                        transport: themed.transport,
+                        storage_version: db_res.db_version,
+                        protocol_version: themed.protocol_version,
+                        using_in_memory_storage: false,
+                    }
+                },
+                .None => match live_cfg.theme_id {
+                    .Some(theme_id) => provide {
+                        preet_settings.SettingsStore.InMemory,
+                        preet_theme_store.ThemeRegistry.InMemory,
+                    } {
+                        apply_theme(move booted, theme_id)?
+                    },
+                    .None => booted,
+                },
+            }
+        } catch {
+            preet_contract.ParseErr { field, message } => {
+                std.sys.Stdio.eprintln("preetd boot failed (parse ${field}): ${message}")
+                return 1
+            },
+            preet_contract.IpcErr { message, .. } => {
+                std.sys.Stdio.eprintln("preetd boot failed (ipc): ${message}")
+                return 1
+            },
+        }
+        let (ready_rt, status_line) = try {
+            handle_command(move result, preet_cli.CliCommand.Status)?
+        } catch {
+            preet_contract.IpcErr { message, .. } => {
+                std.sys.Stdio.eprintln("preetd status failed (ipc): ${message}")
+                return 1
+            },
+        }
+        let line = "${format_startup_summary(ready_rt)} | ${status_line}\n"
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+        } catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        match live_cfg.socket_path {
+            .Some(socket_path) => {
+                let served_ok = try {
+                    let (_, ok) = provide { preet_daemon_uds_ffi.UdsC, std.mem.Arena } {
+                        serve_one_uds_request(move ready_rt, socket_path)?
+                    }
+                    ok
+                } catch {
+                    preet_contract.IpcErr { message, .. } => {
+                        std.sys.Stdio.eprintln("preetd uds failed (ipc): ${message}")
+                        return 1
+                    },
+                }
+                if served_ok { 0 } else { 1 }
+            },
+            .None => 0,
+        }
+    }
+}
