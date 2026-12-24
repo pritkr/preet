@@ -15,9 +15,10 @@ import {
   verify as cryptoVerify,
   type KeyObject,
 } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { gzipSync } from "node:zlib";
 
 export type UpdateChannel = "stable" | "nightly";
 
@@ -127,44 +128,94 @@ export function verifyManifestEd25519(
   }
 }
 
+const FIXED_MTIME_SEC = 1767225600; // 2026-01-01T00:00:00Z
+
+async function collectSortedEntries(rootDir: string, relPrefix = ""): Promise<string[]> {
+  const dirPath = relPrefix ? join(rootDir, relPrefix) : rootDir;
+  const entries = (await readdir(dirPath)).sort();
+  const out: string[] = [];
+  for (const name of entries) {
+    const rel = relPrefix ? `${relPrefix}/${name}` : name;
+    const info = await stat(join(rootDir, rel));
+    out.push(rel);
+    if (info.isDirectory()) {
+      out.push(...(await collectSortedEntries(rootDir, rel)));
+    }
+  }
+  return out;
+}
+
+function writeOctal(buf: Uint8Array, offset: number, length: number, value: number): void {
+  const str = value.toString(8).padStart(length - 1, "0");
+  buf.set(Buffer.from(str, "ascii"), offset);
+  buf[offset + length - 1] = 0;
+}
+
+function ustarHeader(name: string, size: number, isDir: boolean): Uint8Array {
+  const header = new Uint8Array(512);
+  const fullName = isDir ? `${name}/` : name;
+  const nameBytes = Buffer.from(fullName, "utf8");
+  if (nameBytes.byteLength > 100) {
+    throw new Error(`tar entry path exceeds 100 bytes: ${fullName}`);
+  }
+  header.set(nameBytes, 0);
+  writeOctal(header, 100, 8, isDir ? 0o755 : 0o644);
+  writeOctal(header, 108, 8, 0); // uid
+  writeOctal(header, 116, 8, 0); // gid
+  writeOctal(header, 124, 12, isDir ? 0 : size);
+  writeOctal(header, 136, 12, FIXED_MTIME_SEC);
+  header.fill(0x20, 148, 156); // checksum placeholder spaces
+  header[156] = isDir ? 0x35 : 0x30; // '5' dir, '0' file
+  header.set(Buffer.from("ustar\0", "ascii"), 257);
+  header.set(Buffer.from("00", "ascii"), 263);
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += header[i]!;
+  const chk = sum.toString(8).padStart(6, "0");
+  header.set(Buffer.from(chk, "ascii"), 148);
+  header[154] = 0;
+  header[155] = 0x20;
+  return header;
+}
+
 /**
  * Builds a reproducible `.tar.gz` from `sourceDir` (sorted names, fixed UTC mtime,
- * numeric uid/gid 0, gzip `-n` with no timestamp) and returns its bytes & SHA-256.
+ * numeric uid/gid 0, normalized gzip header) and returns its bytes & SHA-256.
+ * Works identically on macOS, Linux, and Windows without relying on GNU `tar` flags.
  */
 export async function buildReproducibleTarball(
   sourceDir: string,
   outTarGzPath: string,
 ): Promise<{ path: string; sizeBytes: number; sha256: string }> {
-  const proc = Bun.spawn(
-    [
-      "tar",
-      "--sort=name",
-      "--mtime=UTC 2026-01-01 00:00:00",
-      "--owner=0",
-      "--group=0",
-      "--numeric-owner",
-      "-czf",
-      outTarGzPath,
-      "-C",
-      sourceDir,
-      ".",
-    ],
-    {
-      env: { ...process.env, GZIP: "-n", TZ: "UTC" },
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
-  const exitCode = await proc.exited;
-  if (exitCode !== 0) {
-    const stderr = await new Response(proc.stderr).text();
-    throw new Error(`tar failed (${exitCode}): ${stderr.trim()}`);
+  const entries = await collectSortedEntries(sourceDir);
+  const chunks: Uint8Array[] = [];
+  for (const rel of entries) {
+    const abs = join(sourceDir, rel);
+    const info = await stat(abs);
+    if (info.isDirectory()) {
+      chunks.push(ustarHeader(rel, 0, true));
+      continue;
+    }
+    const content = await readFile(abs);
+    chunks.push(ustarHeader(rel, content.byteLength, false));
+    chunks.push(content);
+    const rem = content.byteLength % 512;
+    if (rem !== 0) {
+      chunks.push(new Uint8Array(512 - rem));
+    }
   }
-  const bytes = await readFile(outTarGzPath);
+  chunks.push(new Uint8Array(1024)); // two EOF zero blocks
+  const gz = new Uint8Array(gzipSync(Buffer.concat(chunks), { level: 9 }));
+  // Zero gzip MTIME (bytes 4..7) and OS byte (byte 9) for cross-OS determinism.
+  gz[4] = 0;
+  gz[5] = 0;
+  gz[6] = 0;
+  gz[7] = 0;
+  gz[9] = 0;
+  await writeFile(outTarGzPath, gz);
   return {
     path: outTarGzPath,
-    sizeBytes: bytes.byteLength,
-    sha256: sha256Hex(bytes),
+    sizeBytes: gz.byteLength,
+    sha256: sha256Hex(gz),
   };
 }
 
