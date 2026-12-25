@@ -1,0 +1,5 @@
+{
+  "name": "Preet",
+  "description": "Lightweight YouTube Music and local music client with 0–200% peak-limited volume boost, whole-word Devanagari-safe synced lyrics, and artwork-reactive themes.",
+  "requestFramePermissions": []
+}

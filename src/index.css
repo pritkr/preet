@@ -1,0 +1,182 @@
+@import "tailwindcss";
+
+:root {
+  --preet-foundation: #121315;
+  --preet-surface: #141517;
+  --preet-elevated: #161719;
+  --preet-card: #161719;
+  --preet-popover: #191b1f;
+  --preet-border: rgba(255, 249, 241, 0.14);
+  --preet-input: rgba(255, 249, 241, 0.15);
+  --preet-accent: #e0d9ce;
+  --preet-on-accent: #121315;
+  --preet-focus: #e0d9ce;
+  --preet-active-ink: #fff9f1;
+  --preet-ink-active: #fff9f1;
+  --preet-ink-near: #e3ded7;
+  --preet-ink-middle: #cbc7c2;
+  --preet-ink-distant: #b8b5b1;
+  --preet-destructive: #f5a6b5;
+  --preet-status-ok: #c5dda1;
+  --preet-status-warning: #ffb58a;
+  --preet-ambient-primary: #33363a;
+  --preet-ambient-secondary: #292a2d;
+  --preet-hairline-top: rgba(255, 255, 255, 0.2);
+  --preet-backdrop-browse: #121315;
+  --preet-backdrop-immersive: #121315;
+  --preet-glass-sidebar-bg: rgba(25, 27, 31, 0.72);
+  --preet-glass-sidebar-blur: 18px;
+  --preet-glass-topbar-bg: rgba(25, 27, 31, 0.64);
+  --preet-glass-topbar-blur: 16px;
+  --preet-glass-dock-bg: rgba(25, 27, 31, 0.68);
+  --preet-glass-dock-blur: 24px;
+  --preet-glass-queue-bg: rgba(25, 27, 31, 0.82);
+  --preet-glass-queue-blur: 24px;
+  --preet-glass-sheet-bg: rgba(25, 27, 31, 0.88);
+  --preet-glass-sheet-blur: 24px;
+  --preet-font-ui: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Noto Sans Devanagari", sans-serif;
+  --preet-font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  font-family: var(--preet-font-ui);
+  background-color: var(--preet-foundation);
+  color: var(--preet-ink-active);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Custom hairline scrollbars using semantic tokens */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--preet-border);
+  border-radius: 9999px;
+}
+
+/* Accessible focus ring using semantic focus token */
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--preet-focus);
+  outline-offset: 2px;
+}
+
+/* Glass surfaces — respect Paper matte & opaque fallback automatically via CSS vars */
+.preet-glass-sidebar {
+  background: var(--preet-glass-sidebar-bg);
+  backdrop-filter: blur(var(--preet-glass-sidebar-blur));
+  -webkit-backdrop-filter: blur(var(--preet-glass-sidebar-blur));
+  border-right: 1px solid var(--preet-border);
+}
+
+.preet-glass-topbar {
+  background: var(--preet-glass-topbar-bg);
+  backdrop-filter: blur(var(--preet-glass-topbar-blur));
+  -webkit-backdrop-filter: blur(var(--preet-glass-topbar-blur));
+  border-bottom: 1px solid var(--preet-border);
+}
+
+.preet-glass-dock {
+  background: var(--preet-glass-dock-bg);
+  backdrop-filter: blur(var(--preet-glass-dock-blur));
+  -webkit-backdrop-filter: blur(var(--preet-glass-dock-blur));
+  border: 1px solid var(--preet-border);
+  border-top-color: var(--preet-hairline-top);
+}
+
+.preet-glass-queue {
+  background: var(--preet-glass-queue-bg);
+  backdrop-filter: blur(var(--preet-glass-queue-blur));
+  -webkit-backdrop-filter: blur(var(--preet-glass-queue-blur));
+  border-left: 1px solid var(--preet-border);
+}
+
+.preet-glass-sheet {
+  background: var(--preet-glass-sheet-bg);
+  backdrop-filter: blur(var(--preet-glass-sheet-blur));
+  -webkit-backdrop-filter: blur(var(--preet-glass-sheet-blur));
+  border: 1px solid var(--preet-border);
+  border-top-color: var(--preet-hairline-top);
+}
+
+/* Virtual rows & album tiles: STRICTLY ZERO BLUR per Preet design constitution */
+.preet-tile-solid {
+  background-color: var(--preet-surface);
+  border: 1px solid var(--preet-border);
+  backdrop-filter: none;
+}
+
+.preet-row-solid {
+  background-color: transparent;
+  backdrop-filter: none;
+}
+
+.preet-row-solid:hover {
+  background-color: var(--preet-elevated);
+}
+
+/* Range inputs styled cleanly with semantic accent token */
+input[type="range"].preet-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].preet-slider::-webkit-slider-runnable-track {
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--preet-border);
+}
+
+input[type="range"].preet-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 9999px;
+  background: var(--preet-accent);
+  border: 2px solid var(--preet-foundation);
+  margin-top: -4px;
+}
+
+@keyframes kawarpDrift {
+  0% {
+    transform: translate3d(0%, 0%, 0) scale(1.04);
+  }
+  50% {
+    transform: translate3d(-2%, 2%, 0) scale(1.1);
+  }
+  100% {
+    transform: translate3d(0%, 0%, 0) scale(1.04);
+  }
+}
+
+.preet-kawarp-animated {
+  animation: kawarpDrift 18s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .preet-kawarp-animated {
+    animation: none;
+  }
+}
