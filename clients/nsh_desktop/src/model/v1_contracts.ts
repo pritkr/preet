@@ -101,6 +101,7 @@ export interface PlaybackController {
   getSnapshot(): PlaybackSnapshot;
   subscribe(listener: (snap: PlaybackSnapshot) => void): () => void;
   hydrateFromBridge(): Promise<void>;
+  restorePersistedQueue(snapshot: StoredQueueSnapshot): void;
   playNow(track: Track, seedQueue?: readonly Track[], startIndex?: number): Promise<void>;
   selectEntry(entryId: string): Promise<void>;
   enqueueNext(track: Track): void;
@@ -301,6 +302,7 @@ export interface HydratedSession {
 
 export interface SessionPrefs {
   hydrate(): Promise<HydratedSession>;
+  getSettings(): SessionSettings;
   saveSettings(patch: Partial<SessionSettings>): Promise<void>;
   persistQueue(snapshot: StoredQueueSnapshot): Promise<void>;
   flush(): Promise<void>;
