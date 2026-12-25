@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 /** UI screens/controls that must reference semantic tokens only (zero raw color literals). */
@@ -9,6 +9,8 @@ export const RAW_HEX_FILES = [
   "clients/blood_ui/ui/src/components.blood",
   "clients/blood_ui/ui/src/p3_screens.blood",
 ] as const;
+
+export const NATIVE_UI_DIR = "clients/nsh_desktop/src/native";
 
 export interface RawHexViolation {
   file: string;
@@ -159,9 +161,41 @@ export function scanNoRawHex(text: string, filePath: string): RawHexViolation[] 
   return violations;
 }
 
+/** Discovers non-test `.ts`/`.tsx` files under `NATIVE_UI_DIR`, skipping `.nsh/` and `*.test.*`. */
+export async function listNativeUiFiles(rootDir: string): Promise<string[]> {
+  const results: string[] = [];
+  async function walk(relativeDir: string): Promise<void> {
+    let entries;
+    try {
+      entries = await readdir(join(rootDir, relativeDir), { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT" && relativeDir === NATIVE_UI_DIR) {
+        return;
+      }
+      throw error;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (entry.name === ".nsh") continue;
+        await walk(join(relativeDir, entry.name));
+      } else if (
+        entry.isFile() &&
+        (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) &&
+        !entry.name.includes(".test.")
+      ) {
+        results.push(join(relativeDir, entry.name));
+      }
+    }
+  }
+  await walk(NATIVE_UI_DIR);
+  results.sort();
+  return results;
+}
+
 export async function scanRepo(rootDir: string): Promise<RawHexViolation[]> {
   const violations: RawHexViolation[] = [];
-  for (const relative of RAW_HEX_FILES) {
+  const files = [...RAW_HEX_FILES, ...(await listNativeUiFiles(rootDir))];
+  for (const relative of files) {
     const path = join(rootDir, relative);
     violations.push(...scanNoRawHex(await readFile(path, "utf8"), path));
   }

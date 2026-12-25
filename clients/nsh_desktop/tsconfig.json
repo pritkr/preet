@@ -1,16 +1,12 @@
 {
+  "extends": "./.nsh/tsconfig.json",
   "compilerOptions": {
-    "target": "ES2022",
-    "module": "ESNext",
-    "moduleResolution": "Bundler",
-    "jsx": "react-jsx",
-    "jsxImportSource": "./src/jsx",
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
-    "esModuleInterop": true,
-    "types": ["bun-types"]
+    "esModuleInterop": true
   },
-  "include": ["App.tsx", "App.test.tsx", "src/**/*.ts", "src/**/*.tsx"]
+  "include": ["NativeApp.tsx", "src/native/**/*.ts", "src/native/**/*.tsx", "src/kawarp_shader.ts", "src/live_media.ts", "src/shared_tokens.ts", "src/themes.ts", "src/ytmusic_live.ts"],
+  "exclude": ["**/*.test.ts", "**/*.test.tsx"]
 }

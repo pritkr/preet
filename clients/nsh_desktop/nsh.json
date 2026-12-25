@@ -3,18 +3,6 @@
   "id": "dev.preet.music",
   "version": "0.1.0",
   "build": 1,
-  "entry": "App.tsx",
   "appearance": "system",
-  "theme": "theme.json",
-  "window": {
-    "title": "Preet",
-    "width": 1440,
-    "height": 900,
-    "minWidth": 800,
-    "minHeight": 600
-  },
-  "android": {
-    "abi": "arm64-v8a",
-    "minSdk": 28
-  }
+  "theme": "theme.json"
 }

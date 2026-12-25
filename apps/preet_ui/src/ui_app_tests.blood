@@ -30,6 +30,42 @@ test "all four canonical themes produce distinct foundation RGB tokens and corre
     assert l.dock_glass.frost_active && l.dock_glass.blur_dp == 24.0
 }
 
+test "all seven community themes resolve cleanly and daylight-paper disables frost" {
+    let ids = ["blood", "dynamic-bg", "grayspin", "annie", "frotia", "everforest-dark", "daylight-paper"]
+    for id in ids {
+        let cfg = parse_ui_args(["preet_ui", "--theme", id.clone()])?
+        let snap = build_ui_frame(cfg)?
+        assert snap.theme_id == id
+        assert snap.theme_source == "community"
+        assert snap.dark_ink_ok && snap.light_ink_ok
+        assert snap.virtual_lists_blur_free
+        assert snap.lyrics_solid_and_sharp
+        assert snap.kawarp_tier_b_ok
+        assert snap.paper_disables_frost
+    }
+
+    let blood_dark = build_ui_frame(parse_ui_args(["preet_ui", "--theme", "blood", "--mode", "dark"])?)?
+    let blood_light = build_ui_frame(parse_ui_args(["preet_ui", "--theme", "blood", "--mode", "light"])?)?
+    assert blood_dark.palette_name == "blood"
+    assert blood_light.palette_name == "blood"
+    assert blood_dark.scheme.ramp.foundation != blood_light.scheme.ramp.foundation
+    assert blood_dark.dock_glass.frost_active && blood_dark.dock_glass.blur_dp == 24.0
+    assert blood_light.dock_glass.frost_active && blood_light.dock_glass.blur_dp == 24.0
+
+    let dp = build_ui_frame(parse_ui_args(["preet_ui", "--theme", "daylight-paper"])?)?
+    assert dp.mode == .Light
+    assert !dp.dock_glass.frost_active
+    assert dp.dock_glass.opaque_fallback
+    assert dp.dock_glass.blur_dp == 0.0
+
+    let list_json = run_ui_app(["preet_ui", "--list-themes", "--json"])
+    assert list_json.exit_code == EXIT_OK
+    assert list_json.stdout.contains("\"count\":11")
+    assert list_json.stdout.contains("\"id\":\"blood\"")
+    assert list_json.stdout.contains("\"id\":\"everforest-dark\"")
+    assert list_json.stdout.contains("\"id\":\"daylight-paper\"")
+}
+
 test "dark and light modes repaint foundation and ink tokens while maintaining WCAG InkRamp" {
     let dark_cfg = parse_ui_args(["preet_ui", "--theme", "studio", "--mode", "dark"])?
     let light_cfg = parse_ui_args(["preet_ui", "--theme", "studio", "--mode", "light"])?
@@ -39,6 +75,7 @@ test "dark and light modes repaint foundation and ink tokens while maintaining W
 
     assert d.scheme.ramp.foundation != l.scheme.ramp.foundation
     assert d.scheme.ink.active != l.scheme.ink.active
+    assert d.hairline_top != l.hairline_top
     assert d.dark_ink_ok && d.light_ink_ok
     assert l.dark_ink_ok && l.light_ink_ok
     assert d.virtual_lists_blur_free
@@ -46,12 +83,59 @@ test "dark and light modes repaint foundation and ink tokens while maintaining W
     assert d.kawarp_tier_b_ok
 }
 
-test "viewports and JSON output format cleanly with reserved 160x32 update pill slot" {
+test "all 11 canonical screens plus offline alias are accepted" {
+    let screens = [
+        "home", "search", "library", "collection", "now_playing",
+        "lyrics", "queue", "downloads", "themes", "settings", "video_watch",
+    ]
+    for s in screens {
+        let res = run_ui_app(["preet_ui", "--theme", "studio", "--screen", s.clone(), "--json"])
+        assert res.exit_code == EXIT_OK
+        assert res.stdout.contains("\"screen\":\"${s}\"")
+    }
+    let alias = run_ui_app(["preet_ui", "--screen", "offline", "--json"])
+    assert alias.exit_code == EXIT_OK
+    assert alias.stdout.contains("\"screen\":\"downloads\"")
+}
+
+test "volume boost detent, safety warning, queue pinned/radio, and video_watch AnonymousOnly" {
+    let detent_res = build_ui_frame(parse_ui_args(["preet_ui", "--volume", "101"])?)?
+    assert detent_res.volume_detent_active
+    assert !detent_res.volume_safety_warning
+    assert detent_res.volume.is_boosted
+
+    let warn_res = build_ui_frame(parse_ui_args(["preet_ui", "--volume", "175"])?)?
+    assert !warn_res.volume_detent_active
+    assert warn_res.volume_safety_warning
+    assert warn_res.volume.limiter_active
+    assert warn_res.volume.gr_millidb < 0
+
+    assert warn_res.queue_width_dp == 400
+    assert warn_res.queue_pinned_count == 2
+    assert warn_res.queue_radio_count == 1
+    assert warn_res.queue_undo_available
+
+    assert warn_res.video_watch_anonymous_only
+    assert warn_res.video_watch_scope == "AnonymousOnly"
+}
+
+test "viewports, JSON output, and export-tokens format cleanly with reserved chrome tokens" {
     let desktop = run_ui_app(["preet_ui", "--theme", "studio", "--viewport", "1440x900", "--json"])
     assert desktop.exit_code == EXIT_OK
     assert desktop.stdout.contains("\"theme\":\"studio\"")
+    assert desktop.stdout.contains("\"hairline_top\":\"rgba(255,255,255,0.20)\"")
+    assert desktop.stdout.contains("\"ink_muted\":\"")
+    assert desktop.stdout.contains("\"dock_height_dp\":84")
+    assert desktop.stdout.contains("\"dock_radius_dp\":22")
     assert desktop.stdout.contains("\"update_pill_slot\":\"160x32\"")
     assert desktop.stdout.contains("\"now_playing_split\":\"44/56\"")
+    assert desktop.stdout.contains("\"anonymous_only\":true")
+
+    let exported = run_ui_app(["preet_ui", "--theme", "paper", "--export-tokens"])
+    assert exported.exit_code == EXIT_OK
+    assert exported.stdout.contains("\"schema\":\"preet.tokens.v1\"")
+    assert exported.stdout.contains("\"source\":\"blood_ui\"")
+    assert exported.stdout.contains("\"dock_opaque_fallback\":true")
 
     let compact = run_ui_app(["preet_ui", "--theme", "nocturne", "--viewport", "800x600", "--screen", "lyrics"])
     assert compact.exit_code == EXIT_OK
@@ -62,11 +146,17 @@ test "viewports and JSON output format cleanly with reserved 160x32 update pill 
     assert mobile.stdout.contains("\"viewport\":\"390x844\"")
 }
 
-test "invalid CLI theme or viewport fails cleanly with EXIT_USAGE" {
+test "invalid CLI theme, viewport, screen, or volume fails cleanly with EXIT_USAGE" {
     let bad_theme = run_ui_app(["preet_ui", "--theme", "neon-slop"])
     assert bad_theme.exit_code == EXIT_USAGE
     assert bad_theme.stderr.contains("usage error")
 
     let bad_vp = run_ui_app(["preet_ui", "--viewport", "9999x9999"])
     assert bad_vp.exit_code == EXIT_USAGE
+
+    let bad_screen = run_ui_app(["preet_ui", "--screen", "nonexistent"])
+    assert bad_screen.exit_code == EXIT_USAGE
+
+    let bad_vol = run_ui_app(["preet_ui", "--volume", "250"])
+    assert bad_vol.exit_code == EXIT_USAGE
 }

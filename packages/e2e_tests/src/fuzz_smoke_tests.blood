@@ -330,9 +330,9 @@ test "fuzz: lrc lyrics parser and cursor_at survive 1000 adversarial cases" {
         }
         if parsed_opt is .Some(doc) {
             // Verify cursor_at across boundary timestamps (0, mid, u64.MAX) never traps
-            let _ = preet_lyrics.cursor_at(doc.clone(), 0, 1, 0)
-            let _ = preet_lyrics.cursor_at(doc.clone(), rng, 1, 0)
-            let _ = preet_lyrics.cursor_at(doc.clone(), std.u64.MAX, 1, 0)
+            let _ = preet_lyrics.cursor_at(doc, 0, 1, 0)
+            let _ = preet_lyrics.cursor_at(doc, rng, 1, 0)
+            let _ = preet_lyrics.cursor_at(doc, std.u64.MAX, 1, 0)
             // Verify whole-word safety: no word contains ASCII whitespace
             for li in 0..doc.lines.len() {
                 for wi in 0..doc.lines[li].words.len() {

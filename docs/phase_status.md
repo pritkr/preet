@@ -2,6 +2,8 @@
 
 Snapshot: 2026-12-24 (working tree, **P0–P5 complete + final hardening pass verified, ready to tag `v0.1.0-alpha`**). This document records **four independent statuses** per item; a unit or model test never satisfies #3 or #4.
 
+> **2026-12-25 desktop audit correction:** the NSH desktop was NOT ready to tag — `nsh check clients/nsh_desktop/NativeApp.tsx` failed with ~30 TS errors despite green unit tests. See the corrected wave note at the bottom and `docs/preet_bugfix_pass_results.md`. The P0–P5 rows above describe the Blood/daemon/CLI/bridge subsystems; do not read them as visual/interaction approval of the desktop app.
+
 > **Status convention**
 > - **Implemented** — code/config exists at the path listed. Presence is not proof it runs.
 > - **Unit/contract verified** — a check/fixture/unit test was actually run and passed in this snapshot.
@@ -77,3 +79,20 @@ Snapshot: 2026-12-24 (working tree, **P0–P5 complete + final hardening pass ve
 | **P3 — Daily Driver Clients** (Blood UI & NSH P3 screens, Offline Downloads, Full Devanagari-safe Lyrics, Account/Settings, `clients/tui`, `apps/preet` CLI, Android `Media3LifecycleBridge` & `SafFolderBridge`) | Complete | **PASS** (Blood UI/TUI/CLI tests, Cargo 41/41, `cli_contract_check.ts`, `check_no_raw_hex.ts`, `check_no_excluded.ts`, `golden_scene_check.ts`) | **Partially verified** (compiled native `preet` CLI against live `preetd` UDS verified in `e2e_daemon_smoke.ts`; Android/TTY/GPU not run) | **Not verified** | Interactive TTY check, live GPU desktop render, Android device test |
 | **P4 — Extended Features & Remaining Clients** (Pure-C11 RFC 8032 Ed25519 + SHA-256 Rex updater + `blocked_version_code` + reserved `160×32` pill; Exclusive Video Watch `VideoPresentationLease` + `mpv_adapter.c` + Android `VideoLeaseBridge.kt`; N33 OPML/NewPipe import preview across Blood UI/NSH/CLI; Windows `win_pipe_shim` & WinCred vault seams; `apps/preet` `import`/`update` commands; 4-OS `CAPABILITY_MATRIX.md`) | Complete | **PASS** (C11 `ed25519_verify_test`, `updater_lock_test`, `mpv_adapter_test`, `win_pipe_shim_test`, `vault_shim_test`; Blood `updater_ffi_tests`, `video_watch_tests`, `ui_tests`, `cli_tests`, `cli_app_tests`; Cargo 41/41) | **Partially verified** (native C11/Blood Ed25519 + locked atomic swap/rollback + offline health probe + absent-backend `libmpv` fallback verified on Linux; live `libmpv`, Windows host, and Android Media3 unverified here) | **Not verified** | Live `libmpv` playback test, Windows host named-pipe + Credential Manager verification, Android Media3 video-lease test |
 | **P5 — Release Hardening, CI & Packaging** (`.github/workflows/ci.yml`, opt-in `tools/canary_check.ts`, reproducible `tools/release_package.ts` + `packaging/{preet.desktop,preetd.service}`, static `tools/golden_scene_check.ts`, doc & repo hygiene) | Complete | **PASS** (`canary_check.test.ts`, `release_package.test.ts`, `golden_scene_check.test.ts`; zero stale `0.0.21`/`raag_ipc.proto`/N40 refs in `docs/architecture_and_build_plan.md`) | **Verified** on Linux x86_64: `e2e_daemon_smoke.ts`, `golden_scene_check.ts` (static/contract), `canary_check.ts` (dry-run), `release_package.ts --self-test` (reproducible tar + ephemeral Ed25519 verify) | **Not verified** (`golden_scene_check.ts` is static/contract, not live GPU screenshots) | GitHub Actions remote runner run, opt-in live 3-video YouTube canary, production offline Ed25519 release signing key, 96-screenshot GPU QA, 2-week Android soak |
+
+## Desktop NSH Consolidation Wave (2026-12-25, corrected after audit + parallel bug-fix pass)
+
+- **Verified gates (orchestrator-run after bug-fix integration):**
+  - `nsh check clients/nsh_desktop/NativeApp.tsx` → **exit 0**
+  - `nsh build clients/nsh_desktop/NativeApp.tsx` → **pass** (498.2 KB js → repo-root `.nsh/out`; the old `clients/nsh_desktop/.nsh/preet_app.js` is stale/ignored and not used by the launcher)
+  - `bun test clients/nsh_desktop/` → **436/436 passed** (24 files, 3,851 expects)
+  - `bun test tools/` → **167/167 passed** (17 files, 611 expects)
+  - `check_nsh_desktop.ts` → **`ok`**; `check_no_raw_hex.ts` → **`ok`**; `check_shared_tokens.ts` → 8/8 MATCH
+  - Launch smoke `bun tools/launch_preet_desktop.ts`: bridge healthy at `127.0.0.1:18923` (`backend:"mpv"`), `nsh run` logged `macOS (...) connected, build 1`, clean shutdown left no stray processes.
+- **Honest remaining status (not fixed in this pass):**
+  - **No human visual/audible/interactive verification yet**; only build, tests, and process/health launch smoke.
+  - `NativeApp.tsx` is still ~2,793 LOC and calls live API helpers directly; `PlaybackController`/`NavStore`/`SessionPrefs`/`createDevBridgeTransport` remain unwired; `HomeView`/`ExploreView`/`NowPlayingOverlay` are not mounted; `onSimulateDeviceSwitch` demo wiring remains.
+  - Bridge still lacks per-session bearer-token auth; `auth_vault.redactAuthError` gaps remain.
+  - `check_nsh_desktop.ts` still does not run `nsh check`, and CI still does not run `nsh check`/`nsh build`.
+  - Live `preetd` UDS cutover remains pending behind `createPreetdTransportSkeleton()`.
+  - The next-level plan and one-shot Google AI Studio consensus prompt are in `docs/preet_next_level_plan.md` and `docs/preet_ai_studio_neon_prompt.md`.

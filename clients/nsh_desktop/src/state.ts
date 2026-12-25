@@ -1606,7 +1606,7 @@ export interface KeyEventLike {
  * Global keyboard shortcuts matching Astra's desktop shell contract:
  * Space (play/pause), ←/→ (±5s), ↑/↓ (±5% volume), 0 (reset 100%), L (lyrics),
  * Q (queue), / (search), Cmd/Ctrl+Shift+U (focus update pill without restarting),
- * 1–4 (quick-switch Studio / Paper / Nocturne / Sleeve).
+ * 1–5 (quick-switch Studio / Paper / Nocturne / Sleeve / Blood).
  */
 export function mapKeyboardShortcut(
   state: AppState,
@@ -1646,6 +1646,8 @@ export function mapKeyboardShortcut(
       return { type: "SELECT_THEME", themeId: "nocturne" };
     case "4":
       return { type: "SELECT_THEME", themeId: "sleeve" };
+    case "5":
+      return { type: "SELECT_THEME", themeId: "blood" };
     default:
       return null;
   }

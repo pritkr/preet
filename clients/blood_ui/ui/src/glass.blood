@@ -187,7 +187,19 @@ pub fn resolve_layer_glass_style(
     reduced_transparency: bool,
     base_alpha: f32,
 ) -> GlassStyle {
-    resolve_glass_style(layer, glass_enabled && has_frost, reduced_transparency, base_alpha)
+    let frost_active = glass_enabled && has_frost && !reduced_transparency
+    let resolved_base = if !frost_active && layer == .Dock {
+        if base_alpha == layer_studio_tint(.Dock, true) {
+            0.91
+        } else if base_alpha == layer_studio_tint(.Dock, false) {
+            0.93
+        } else {
+            base_alpha
+        }
+    } else {
+        base_alpha
+    }
+    resolve_glass_style(layer, glass_enabled && has_frost, reduced_transparency, resolved_base)
 }
 
 /// Resolves Tier B Kawarp prepared-texture parameters and motion cadence.

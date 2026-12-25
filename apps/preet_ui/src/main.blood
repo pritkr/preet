@@ -2,17 +2,46 @@ namespace preet_ui_app;
 
 // Runnable Blood UI application entrypoint for Preet (`apps/preet_ui`).
 // Wires preet_blood_ui (components, glass, gallery, p3_screens), preet_blood_ui_platform,
-// preet_theme, and preet_palette into an executable frame renderer & inspector.
+// preet_theme, and preet_palette into an executable frame renderer & token exporter.
 // Zero raw hex literals: all colors derive strictly from preet_palette & preet_theme.
 
 pub const EXIT_OK: u8 = 0
 pub const EXIT_RUNTIME: u8 = 1
 pub const EXIT_USAGE: u8 = 2
 
+// Persistent chrome geometry tokens (matching config/appearance/tokens.json).
+pub const DOCK_HEIGHT_DP: u32 = 84
+pub const DOCK_RADIUS_DP: u32 = 22
+pub const VOLUME_DETENT_PCT: u16 = 2
+pub const VOLUME_SAFETY_WARNING_PCT: u16 = 150
+pub const HAIRLINE_TOP_DARK: str = "rgba(255,255,255,0.20)"
+pub const HAIRLINE_TOP_LIGHT: str = "rgba(255,255,255,0.76)"
+pub const TOTAL_THEME_COUNT: u32 = 11
+pub const CANONICAL_SCREEN_COUNT: u32 = 11
+
 @derive(Copy, Eq, Show)
 pub enum PolarityMode {
     Dark,
     Light,
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueueSourceKind {
+    Pinned,
+    Radio,
+}
+
+pub struct ThemeMeta {
+    pub id: str,
+    pub name: str,
+    pub author: str,
+    pub version: str,
+    pub source: str,
+    pub palette_id: preet_palette.EditorialPaletteId,
+    pub has_dark: bool,
+    pub has_light: bool,
+    pub default_mode: PolarityMode,
+    pub artwork_reactive: bool,
 }
 
 pub struct UiAppConfig {
@@ -23,7 +52,10 @@ pub struct UiAppConfig {
     pub width_dp: u32,
     pub height_dp: u32,
     pub screen: str,
+    pub volume_pct: u16,
     pub json_output: bool,
+    pub list_themes: bool,
+    pub export_tokens: bool,
     pub show_help: bool,
 }
 
@@ -35,14 +67,30 @@ pub struct UiAppOutcome {
 
 pub struct UiFrameSnapshot {
     pub theme_id: str,
+    pub theme_name: str,
+    pub theme_source: str,
     pub mode: PolarityMode,
     pub palette_name: str,
     pub scheme: preet_contract.SchemePalette,
+    pub hairline_top: str,
     pub render_tier: preet_contract.RenderTier,
     pub dock_glass: preet_blood_ui.GlassStyle,
     pub queue_glass: preet_blood_ui.GlassStyle,
     pub layout: preet_blood_ui.DesktopLayout,
     pub update_slot: preet_blood_ui.UpdatePillSlot,
+    pub volume: preet_blood_ui.VolumeControlModel,
+    pub volume_detent_active: bool,
+    pub volume_safety_warning: bool,
+    pub queue_width_dp: u32,
+    pub queue_pinned_count: u32,
+    pub queue_radio_count: u32,
+    pub queue_undo_available: bool,
+    pub video_watch_scope: str,
+    pub video_watch_anonymous_only: bool,
+    pub search_ready: bool,
+    pub collection_ready: bool,
+    pub downloads_ready: bool,
+    pub import_preview_ready: bool,
     pub dark_ink_ok: bool,
     pub light_ink_ok: bool,
     pub virtual_lists_blur_free: bool,
@@ -55,6 +103,225 @@ pub struct UiFrameSnapshot {
     pub empty_library_cta: str,
 }
 
+/// Complete declarative catalog: 4 canonical + 7 community themes
+/// mirroring `config/appearance/themes.json`, `config/appearance/community_themes.json`,
+/// and the signature `blood` theme.
+pub fn all_themes() -> Vec<preet_theme.ThemeSpec> {
+    let list = preet_theme.builtin_themes()
+    list.push(preet_theme.ThemeSpec {
+        id: "blood",
+        is_default: false,
+        appearance: .System,
+        browse: preet_theme.SurfaceSpec { bg_mode: .AccentGradient, mix: 0.22 },
+        immersive: preet_theme.SurfaceSpec {
+            bg_mode: .Kawarp,
+            mix: 0.82,
+            zoom: 1.38,
+            warp: 0.11,
+            sat: 1.12,
+            blur_sigma: 0.0,
+            pulse: 0.025,
+            crossfade_ms: 820,
+            dither: 0.70,
+        },
+        glass: preet_theme.GlassSpec { enabled: true, strength: 0.88, tint: 0.70 },
+    })
+    list.push(preet_theme.ThemeSpec {
+        id: "dynamic-bg",
+        is_default: false,
+        appearance: .System,
+        browse: preet_theme.SurfaceSpec { bg_mode: .AccentGradient, mix: 0.22 },
+        immersive: preet_theme.SurfaceSpec {
+            bg_mode: .Kawarp,
+            mix: 0.84,
+            zoom: 1.38,
+            warp: 0.12,
+            sat: 1.15,
+            blur_sigma: 0.0,
+            pulse: 0.025,
+            crossfade_ms: 900,
+            dither: 0.72,
+        },
+        glass: preet_theme.GlassSpec { enabled: true, strength: 0.85, tint: 0.66 },
+    })
+    list.push(preet_theme.ThemeSpec {
+        id: "grayspin",
+        is_default: false,
+        appearance: .Dark,
+        browse: preet_theme.SurfaceSpec { bg_mode: .Solid, mix: 0.0 },
+        immersive: preet_theme.SurfaceSpec {
+            bg_mode: .CoverStatic,
+            mix: 0.45,
+            zoom: 1.04,
+            warp: 0.0,
+            sat: 0.18,
+            blur_sigma: 12.0,
+            pulse: 0.0,
+            crossfade_ms: 600,
+            dither: 0.45,
+        },
+        glass: preet_theme.GlassSpec { enabled: true, strength: 0.55, tint: 0.84 },
+    })
+    list.push(preet_theme.ThemeSpec {
+        id: "annie",
+        is_default: false,
+        appearance: .Dark,
+        browse: preet_theme.SurfaceSpec { bg_mode: .CoverStatic, mix: 0.14 },
+        immersive: preet_theme.SurfaceSpec {
+            bg_mode: .CoverFullbleed,
+            mix: 0.70,
+            zoom: 1.12,
+            warp: 0.04,
+            sat: 1.08,
+            blur_sigma: 4.0,
+            pulse: 0.018,
+            crossfade_ms: 750,
+            dither: 0.55,
+        },
+        glass: preet_theme.GlassSpec { enabled: true, strength: 0.78, tint: 0.72 },
+    })
+    list.push(preet_theme.ThemeSpec {
+        id: "frotia",
+        is_default: false,
+        appearance: .Light,
+        browse: preet_theme.SurfaceSpec { bg_mode: .AccentGradient, mix: 0.16 },
+        immersive: preet_theme.SurfaceSpec {
+            bg_mode: .AccentGradient,
+            mix: 0.42,
+            zoom: 1.0,
+            warp: 0.0,
+            sat: 0.92,
+            blur_sigma: 8.0,
+            pulse: 0.0,
+            crossfade_ms: 650,
+            dither: 0.35,
+        },
+        glass: preet_theme.GlassSpec { enabled: true, strength: 0.70, tint: 0.88 },
+    })
+    list.push(preet_theme.ThemeSpec {
+        id: "everforest-dark",
+        is_default: false,
+        appearance: .Dark,
+        browse: preet_theme.SurfaceSpec { bg_mode: .Solid, mix: 0.0 },
+        immersive: preet_theme.SurfaceSpec {
+            bg_mode: .Kawarp,
+            mix: 0.56,
+            zoom: 1.24,
+            warp: 0.075,
+            sat: 0.88,
+            blur_sigma: 2.0,
+            pulse: 0.012,
+            crossfade_ms: 800,
+            dither: 0.60,
+        },
+        glass: preet_theme.GlassSpec { enabled: true, strength: 0.62, tint: 0.82 },
+    })
+    list.push(preet_theme.ThemeSpec {
+        id: "daylight-paper",
+        is_default: false,
+        appearance: .Light,
+        browse: preet_theme.SurfaceSpec { bg_mode: .Solid, mix: 0.0 },
+        immersive: preet_theme.SurfaceSpec {
+            bg_mode: .CoverStatic,
+            mix: 0.28,
+            zoom: 1.0,
+            warp: 0.0,
+            sat: 0.80,
+            blur_sigma: 6.0,
+            pulse: 0.0,
+            crossfade_ms: 500,
+            dither: 0.25,
+        },
+        glass: preet_theme.GlassSpec { enabled: false, strength: 0.0, tint: 0.96 },
+    })
+    list
+}
+
+pub layer AllThemesCatalog: preet_theme.ThemeCatalog {
+    fn all() -> Vec<preet_theme.ThemeSpec> { all_themes() }
+    fn default_id() -> str { "studio" }
+}
+
+pub fn all_theme_meta() -> Vec<ThemeMeta> {
+    [
+        ThemeMeta {
+            id: "studio", name: "Studio", author: "preet", version: "1.0.0",
+            source: "builtin", palette_id: .Graphite,
+            has_dark: true, has_light: true, default_mode: .Dark, artwork_reactive: true,
+        },
+        ThemeMeta {
+            id: "paper", name: "Paper", author: "preet", version: "1.0.0",
+            source: "builtin", palette_id: .Terracotta,
+            has_dark: false, has_light: true, default_mode: .Light, artwork_reactive: false,
+        },
+        ThemeMeta {
+            id: "nocturne", name: "Nocturne", author: "preet", version: "1.0.0",
+            source: "builtin", palette_id: .Cobalt,
+            has_dark: true, has_light: false, default_mode: .Dark, artwork_reactive: false,
+        },
+        ThemeMeta {
+            id: "sleeve", name: "Sleeve", author: "preet", version: "1.0.0",
+            source: "builtin", palette_id: .Garnet,
+            has_dark: true, has_light: true, default_mode: .Dark, artwork_reactive: true,
+        },
+        ThemeMeta {
+            id: "blood", name: "Blood", author: "Preet / Blood", version: "1.0.0",
+            source: "community", palette_id: .Garnet,
+            has_dark: true, has_light: true, default_mode: .Dark, artwork_reactive: true,
+        },
+        ThemeMeta {
+            id: "dynamic-bg", name: "Dynamic BG", author: "ytm-community", version: "1.2.0",
+            source: "community", palette_id: .Cobalt,
+            has_dark: true, has_light: true, default_mode: .Dark, artwork_reactive: true,
+        },
+        ThemeMeta {
+            id: "grayspin", name: "Grayspin", author: "aeri-themes", version: "1.0.4",
+            source: "community", palette_id: .Graphite,
+            has_dark: true, has_light: false, default_mode: .Dark, artwork_reactive: false,
+        },
+        ThemeMeta {
+            id: "annie", name: "Annie", author: "aeri-themes", version: "2.1.0",
+            source: "community", palette_id: .Garnet,
+            has_dark: true, has_light: true, default_mode: .Dark, artwork_reactive: true,
+        },
+        ThemeMeta {
+            id: "frotia", name: "Frotia", author: "ytm-community", version: "1.4.2",
+            source: "community", palette_id: .Atlantic,
+            has_dark: false, has_light: true, default_mode: .Light, artwork_reactive: false,
+        },
+        ThemeMeta {
+            id: "everforest-dark", name: "Everforest Dark", author: "sainnhe-port", version: "1.1.0",
+            source: "community", palette_id: .Olive,
+            has_dark: true, has_light: false, default_mode: .Dark, artwork_reactive: true,
+        },
+        ThemeMeta {
+            id: "daylight-paper", name: "Daylight Paper", author: "preet-community", version: "1.0.0",
+            source: "community", palette_id: .Terracotta,
+            has_dark: false, has_light: true, default_mode: .Light, artwork_reactive: false,
+        },
+    ]
+}
+
+pub fn find_theme_meta(theme_id: str) -> Option<ThemeMeta> {
+    for meta in all_theme_meta() {
+        if meta.id == theme_id {
+            return .Some(ThemeMeta {
+                id: meta.id.clone(),
+                name: meta.name.clone(),
+                author: meta.author.clone(),
+                version: meta.version.clone(),
+                source: meta.source.clone(),
+                palette_id: meta.palette_id,
+                has_dark: meta.has_dark,
+                has_light: meta.has_light,
+                default_mode: meta.default_mode,
+                artwork_reactive: meta.artwork_reactive,
+            })
+        }
+    }
+    .None
+}
+
 pub fn default_config() -> UiAppConfig {
     UiAppConfig {
         theme_id: "studio",
@@ -64,20 +331,18 @@ pub fn default_config() -> UiAppConfig {
         width_dp: 1440,
         height_dp: 900,
         screen: "all",
+        volume_pct: 100,
         json_output: false,
+        list_themes: false,
+        export_tokens: false,
         show_help: false,
     }
 }
 
 pub fn palette_for_theme(theme_id: str) -> preet_palette.EditorialPaletteId {
-    if theme_id == "paper" {
-        .Terracotta
-    } else if theme_id == "nocturne" {
-        .Cobalt
-    } else if theme_id == "sleeve" {
-        .Garnet
-    } else {
-        .Graphite
+    match find_theme_meta(theme_id) {
+        .Some(meta) => meta.palette_id,
+        .None => .Graphite,
     }
 }
 
@@ -113,20 +378,55 @@ pub fn rgb_tuple_str(c: preet_contract.Rgb) -> str {
     "rgb(${c.r},${c.g},${c.b})"
 }
 
+pub fn is_volume_detent_active(volume_pct: u16) -> bool {
+    let ref_pct = preet_blood_ui.VOLUME_REFERENCE_MARK_PCT
+    let diff = if volume_pct >= ref_pct { volume_pct - ref_pct } else { ref_pct - volume_pct }
+    diff <= VOLUME_DETENT_PCT
+}
+
+pub fn is_volume_safety_warning(volume_pct: u16) -> bool {
+    volume_pct > VOLUME_SAFETY_WARNING_PCT
+}
+
 priv fn is_valid_theme(id: str) -> bool {
-    id == "studio" || id == "paper" || id == "nocturne" || id == "sleeve"
+    match find_theme_meta(id) {
+        .Some(_) => true,
+        .None => false,
+    }
 }
 
 priv fn is_valid_screen(s: str) -> bool {
     s == "all"
         || s == "home"
+        || s == "search"
+        || s == "library"
+        || s == "collection"
         || s == "now_playing"
         || s == "lyrics"
         || s == "queue"
-        || s == "library"
+        || s == "downloads"
         || s == "offline"
         || s == "themes"
         || s == "settings"
+        || s == "video_watch"
+}
+
+priv fn parse_volume_pct(raw: str) -> u16 fails { preet_contract.ParseErr } {
+    if raw.is_empty() {
+        fail preet_contract.ParseErr { field: "volume", message: "missing numeric value for --volume" }
+    }
+    let val: u32 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail preet_contract.ParseErr { field: "volume", message: "expected integer 0..200" }
+        }
+        val = val * 10 + (b - 48u8).to_u32()
+        if val > 200 {
+            fail preet_contract.ParseErr { field: "volume", message: "expected integer 0..200" }
+        }
+    }
+    val.to_u16()
 }
 
 pub fn parse_ui_args(args: [str]) -> UiAppConfig fails { preet_contract.ParseErr } {
@@ -145,6 +445,12 @@ pub fn parse_ui_args(args: [str]) -> UiAppConfig fails { preet_contract.ParseErr
         } else if arg == "--json" {
             cfg.json_output = true
             i = i + 1
+        } else if arg == "--list-themes" {
+            cfg.list_themes = true
+            i = i + 1
+        } else if arg == "--export-tokens" {
+            cfg.export_tokens = true
+            i = i + 1
         } else if arg == "--theme" {
             if i + 1 >= n {
                 fail preet_contract.ParseErr { field: "theme", message: "missing value for --theme" }
@@ -153,7 +459,7 @@ pub fn parse_ui_args(args: [str]) -> UiAppConfig fails { preet_contract.ParseErr
             if !is_valid_theme(val) {
                 fail preet_contract.ParseErr {
                     field: "theme",
-                    message: "expected studio, paper, nocturne, or sleeve",
+                    message: "expected one of the 11 built-in/community theme IDs (see --list-themes)",
                 }
             }
             cfg.theme_id = val.clone()
@@ -212,10 +518,16 @@ pub fn parse_ui_args(args: [str]) -> UiAppConfig fails { preet_contract.ParseErr
             if !is_valid_screen(val) {
                 fail preet_contract.ParseErr {
                     field: "screen",
-                    message: "unknown screen name",
+                    message: "expected home, search, library, collection, now_playing, lyrics, queue, downloads, offline, themes, settings, video_watch, or all",
                 }
             }
-            cfg.screen = val.clone()
+            cfg.screen = if val == "offline" { "downloads" } else { val.clone() }
+            i = i + 2
+        } else if arg == "--volume" {
+            if i + 1 >= n {
+                fail preet_contract.ParseErr { field: "volume", message: "missing value for --volume" }
+            }
+            cfg.volume_pct = parse_volume_pct(args[i + 1])?
             i = i + 2
         } else {
             fail preet_contract.ParseErr {
@@ -225,9 +537,14 @@ pub fn parse_ui_args(args: [str]) -> UiAppConfig fails { preet_contract.ParseErr
         }
     }
 
-    // Default Paper to Light polarity unless the caller explicitly chose --mode.
-    if !cfg.mode_explicit && cfg.theme_id == "paper" {
-        cfg.mode = .Light
+    // Default to each theme's canonical polarity unless --mode was explicitly supplied.
+    if !cfg.mode_explicit {
+        match find_theme_meta(cfg.theme_id) {
+            .Some(meta) => {
+                cfg.mode = meta.default_mode
+            }
+            .None => {}
+        }
     }
     cfg
 }
@@ -249,16 +566,90 @@ pub fn desktop_capabilities() -> preet_contract.VisualCapabilities {
     }
 }
 
+/// Signature Blood theme scheme (obsidian/oxblood/molten crimson dark; warm vellum/burgundy light).
+pub fn blood_scheme(mode: PolarityMode) -> preet_contract.SchemePalette {
+    match mode {
+        .Dark => preet_contract.SchemePalette {
+            ramp: preet_contract.SchemeRamp {
+                foundation: preet_contract.Rgb { r: 14, g: 10, b: 11 },       // #0E0A0B
+                ambient_primary: preet_contract.Rgb { r: 94, g: 29, b: 36 },  // #5E1D24
+                ambient_secondary: preet_contract.Rgb { r: 61, g: 19, b: 26 },// #3D131A
+                active_ink: preet_contract.Rgb { r: 255, g: 248, b: 248 },    // #FFF8F8
+            },
+            ink: preet_contract.InkRamp {
+                active: preet_contract.Rgb { r: 255, g: 248, b: 248 },        // #FFF8F8
+                near: preet_contract.Rgb { r: 236, g: 225, b: 226 },          // #ECE1E2
+                middle: preet_contract.Rgb { r: 210, g: 197, b: 198 },        // #D2C5C6
+                distant: preet_contract.Rgb { r: 192, g: 177, b: 179 },       // #C0B1B3
+            },
+            accent_vivid: preet_contract.Rgb { r: 217, g: 70, b: 78 },        // #D9464E
+            on_accent: preet_contract.Rgb { r: 14, g: 10, b: 11 },            // #0E0A0B
+            focus: preet_contract.Rgb { r: 217, g: 70, b: 78 },               // #D9464E
+            surface: preet_contract.Rgb { r: 24, g: 17, b: 19 },              // #181113
+            elevated: preet_contract.Rgb { r: 35, g: 23, b: 27 },             // #23171B
+            kawarp_seeds: preet_contract.AmbientSeeds {
+                top_left: preet_contract.Rgb { r: 90, g: 25, b: 33 },         // #5A1921
+                top_right: preet_contract.Rgb { r: 59, g: 21, b: 29 },        // #3B151D
+                bottom_left: preet_contract.Rgb { r: 43, g: 16, b: 21 },      // #2B1015
+                bottom_right: preet_contract.Rgb { r: 18, g: 12, b: 14 },     // #120C0E
+            },
+            dim_factor: 0.62,
+            reading_luma_bound: 0.06,
+        },
+        .Light => preet_contract.SchemePalette {
+            ramp: preet_contract.SchemeRamp {
+                foundation: preet_contract.Rgb { r: 250, g: 245, b: 244 },    // #FAF5F4
+                ambient_primary: preet_contract.Rgb { r: 230, g: 201, b: 203 },// #E6C9CB
+                ambient_secondary: preet_contract.Rgb { r: 238, g: 219, b: 217 },// #EEDBD9
+                active_ink: preet_contract.Rgb { r: 29, g: 20, b: 22 },       // #1D1416
+            },
+            ink: preet_contract.InkRamp {
+                active: preet_contract.Rgb { r: 29, g: 20, b: 22 },           // #1D1416
+                near: preet_contract.Rgb { r: 50, g: 36, b: 39 },             // #322427
+                middle: preet_contract.Rgb { r: 78, g: 59, b: 62 },           // #4E3B3E
+                distant: preet_contract.Rgb { r: 106, g: 83, b: 87 },         // #6A5357
+            },
+            accent_vivid: preet_contract.Rgb { r: 166, g: 34, b: 43 },        // #A6222B
+            on_accent: preet_contract.Rgb { r: 250, g: 245, b: 244 },         // #FAF5F4
+            focus: preet_contract.Rgb { r: 166, g: 34, b: 43 },               // #A6222B
+            surface: preet_contract.Rgb { r: 243, g: 234, b: 232 },           // #F3EAE8
+            elevated: preet_contract.Rgb { r: 255, g: 255, b: 255 },          // #FFFFFF
+            kawarp_seeds: preet_contract.AmbientSeeds {
+                top_left: preet_contract.Rgb { r: 233, g: 203, b: 206 },      // #E9CBCE
+                top_right: preet_contract.Rgb { r: 240, g: 220, b: 218 },     // #F0DCDA
+                bottom_left: preet_contract.Rgb { r: 244, g: 232, b: 230 },   // #F4E8E6
+                bottom_right: preet_contract.Rgb { r: 250, g: 245, b: 244 },  // #FAF5F4
+            },
+            dim_factor: 0.58,
+            reading_luma_bound: 0.70,
+        },
+    }
+}
+
 pub fn build_ui_frame(cfg: UiAppConfig) -> UiFrameSnapshot fails { preet_contract.ParseErr } {
-    provide { preet_theme.ThemeCatalog.Builtin, preet_blood_ui.GallerySink.Noop } {
+    provide { AllThemesCatalog, preet_blood_ui.GallerySink.Noop } {
         let spec = preet_theme.resolve_theme(cfg.theme_id)?
-        let pal_id = palette_for_theme(cfg.theme_id)
+        let meta = match find_theme_meta(cfg.theme_id) {
+            .Some(m) => m,
+            .None => fail preet_contract.ParseErr { field: "theme", message: "theme metadata missing" },
+        }
+        let pal_id = meta.palette_id
         let pal = preet_palette.editorial_palette(pal_id)
-        let scheme = match cfg.mode {
-            .Dark => pal.dark,
-            .Light => pal.light,
+        let scheme = if spec.id == "blood" {
+            blood_scheme(cfg.mode)
+        } else {
+            match cfg.mode {
+                .Dark => pal.dark,
+                .Light => pal.light,
+            }
+        }
+        let resolved_palette_name = if spec.id == "blood" {
+            "blood"
+        } else {
+            palette_name(pal_id)
         }
         let is_dark = cfg.mode == .Dark
+        let hairline_top = if is_dark { HAIRLINE_TOP_DARK } else { HAIRLINE_TOP_LIGHT }
         let caps = desktop_capabilities()
         let report = preet_blood_ui.render_gallery(
             spec.id,
@@ -291,6 +682,18 @@ pub fn build_ui_frame(cfg: UiAppConfig) -> UiFrameSnapshot fails { preet_contrac
         )
         let update_slot = preet_blood_ui.build_update_pill_slot(updates_ready)
 
+        // Dock volume boost control (0-200%, 100% +/-2% detent, >150% safety warning, live GR).
+        let simulated_gr_db: f32 = if cfg.volume_pct > 150 {
+            -2.4
+        } else if cfg.volume_pct > 100 {
+            -0.6
+        } else {
+            0.0
+        }
+        let volume = preet_blood_ui.build_volume_control(cfg.volume_pct, simulated_gr_db)
+        let volume_detent = is_volume_detent_active(volume.volume_pct)
+        let volume_warning = is_volume_safety_warning(volume.volume_pct)
+
         // Whole-word Devanagari lyric model (zero character slicing).
         let lyric_words: Vec<str> = ["दिल", "से", "रे", "सुन", "ले", "यह", "राग", "नया"]
         let lyric = preet_blood_ui.build_lyric_line_model(
@@ -298,6 +701,7 @@ pub fn build_ui_frame(cfg: UiAppConfig) -> UiFrameSnapshot fails { preet_contrac
             2,
             scheme.ink,
         )
+        let full_lyrics = preet_blood_ui.build_full_lyrics_view(move lyric, false, 18)
         let _np = preet_blood_ui.build_now_playing_model(
             "trk-prabhat",
             "प्रभात की किरणें (Morning Rays)",
@@ -306,11 +710,28 @@ pub fn build_ui_frame(cfg: UiAppConfig) -> UiFrameSnapshot fails { preet_contrac
             248_000,
             report.render_tier,
             scheme,
-            move lyric,
+            preet_blood_ui.build_lyric_line_model(["दिल", "से", "रे", "सुन", "ले", "यह", "राग", "नया"], 2, scheme.ink),
             dock_glass,
         )
 
-        // Verify P3 screens instantiate cleanly on every render.
+        // Home, Search, Library, Collection, Downloads, Queue, Settings, Video Watch checks.
+        let home_shelves: Vec<preet_blood_ui.HomeShelfModel> = [
+            preet_blood_ui.build_home_shelf("shelf-recent", "Continue Listening", 6, "library"),
+            preet_blood_ui.build_home_shelf("shelf-raag", "Evening Ragas", 8, "collection"),
+        ]
+        let home_model = preet_blood_ui.build_home_explore_screen(
+            cfg.width_dp,
+            cfg.height_dp,
+            move home_shelves,
+            0,
+            .None,
+        )
+        let search_model = preet_blood_ui.search_apply_response(
+            preet_blood_ui.search_begin_query(preet_blood_ui.build_search_screen(), "Raag Yaman"),
+            1,
+            4,
+            .None,
+        )
         let folders: Vec<preet_blood_ui.LocalFolderEntry> = [
             preet_blood_ui.build_local_folder_entry(
                 "fld-flac",
@@ -323,6 +744,12 @@ pub fn build_ui_frame(cfg: UiAppConfig) -> UiFrameSnapshot fails { preet_contrac
         ]
         let lib_model = preet_blood_ui.build_library_screen_model(.Albums, move folders)
         let empty_state = preet_blood_ui.library_empty_state(0)
+        let collection_tile = preet_blood_ui.build_album_tile_model(
+            "col-evening",
+            "Evening Ragas",
+            "Album · 9 tracks",
+            scheme,
+        )
         let dl_items: Vec<preet_blood_ui.DownloadItemModel> = [
             preet_blood_ui.build_download_item(
                 "dl-1",
@@ -351,43 +778,101 @@ pub fn build_ui_frame(cfg: UiAppConfig) -> UiFrameSnapshot fails { preet_contrac
             60_000_000,
             4,
         )
+
+        // Official YT Music-style Up Next queue model: pinned user tracks vs radio autoplay.
         let q_rows: Vec<preet_blood_ui.QueueRowModel> = [
             preet_blood_ui.build_queue_row(1, "trk-prabhat", "प्रभात की किरणें", "Aarav & Ensemble", 248_000, true),
             preet_blood_ui.build_queue_row(2, "trk-yaman", "Raag Yaman", "Meera Deshmukh", 312_000, false),
+            preet_blood_ui.build_queue_row(3, "trk-bhairavi", "Bhairavi Dawn", "Ensemble Radio", 276_000, false),
         ]
-        let q_model = preet_blood_ui.build_queue_drawer(400, queue_glass, move q_rows, .Some(1), 1)
-        let home_shelves: Vec<preet_blood_ui.HomeShelfModel> = [
-            preet_blood_ui.build_home_shelf("shelf-recent", "Continue Listening", 6, "library"),
+        let q_sources: Vec<QueueSourceKind> = [.Pinned, .Pinned, .Radio]
+        let q_pinned_count: u32 = 0
+        let q_radio_count: u32 = 0
+        for src in q_sources {
+            match src {
+                .Pinned => { q_pinned_count = q_pinned_count + 1 },
+                .Radio => { q_radio_count = q_radio_count + 1 },
+            }
+        }
+        let q_base = preet_blood_ui.build_queue_drawer(400, queue_glass, move q_rows, .Some(1), 1)
+        let q_model = preet_blood_ui.queue_reorder(q_base, 2, 0)
+        let q_undo_available = match q_model.undo {
+            .Some(_) => true,
+            .None => false,
+        }
+
+        // Video Watch AnonymousOnly privacy lease (mirrors Settings -> Privacy toggle).
+        let video_watch_toggle = preet_blood_ui.build_privacy_toggle(
+            "video_watch",
+            "Video Watch session isolation",
+            true,
+        )
+        let settings_toggles: Vec<preet_blood_ui.PrivacyFeatureToggle> = [
+            preet_blood_ui.build_privacy_toggle("video_watch", "Video Watch session isolation", true),
+            preet_blood_ui.build_privacy_toggle("sponsorblock", "SponsorBlock segments", true),
         ]
-        let home_model = preet_blood_ui.build_home_explore_screen(
-            cfg.width_dp,
-            cfg.height_dp,
-            move home_shelves,
-            0,
-            .None,
+        let settings_model = preet_blood_ui.build_settings_screen_model(
+            .Privacy,
+            [],
+            "",
+            move settings_toggles,
+            updates_ready,
         )
 
+        let search_ready = preet_blood_ui.is_search_screen_safe(search_model)
+        let collection_ready = preet_blood_ui.is_virtual_list_surface_safe(collection_tile.surface)
+        let downloads_ready = preet_blood_ui.is_downloads_screen_safe(dl_model)
+        let video_anon_ok = video_watch_toggle.scope == .AnonymousOnly
+
         let all_screens_safe = preet_blood_ui.is_library_screen_safe(lib_model)
-            && preet_blood_ui.is_downloads_screen_safe(dl_model)
+            && downloads_ready
             && preet_blood_ui.is_queue_drawer_safe(q_model)
             && preet_blood_ui.is_home_explore_safe(home_model)
+            && search_ready
+            && collection_ready
+            && preet_blood_ui.is_full_lyrics_view_safe(full_lyrics)
+            && preet_blood_ui.is_settings_screen_safe(settings_model)
             && preet_blood_ui.is_update_pill_slot_safe(update_slot)
+            && video_anon_ok
+
+        // Paper and Daylight Paper both disable frost completely (glass_enabled == false).
+        let paper_guard_ok = if !spec.glass.enabled {
+            !dock_glass.frost_active && dock_glass.opaque_fallback && dock_glass.blur_dp == 0.0
+        } else {
+            report.paper_disables_frost
+        }
 
         UiFrameSnapshot {
             theme_id: spec.id.clone(),
+            theme_name: meta.name.clone(),
+            theme_source: meta.source.clone(),
             mode: cfg.mode,
-            palette_name: palette_name(pal_id),
+            palette_name: resolved_palette_name,
             scheme,
+            hairline_top,
             render_tier: report.render_tier,
             dock_glass,
             queue_glass,
             layout,
             update_slot,
+            volume,
+            volume_detent_active: volume_detent,
+            volume_safety_warning: volume_warning,
+            queue_width_dp: q_model.width_dp,
+            queue_pinned_count: q_pinned_count,
+            queue_radio_count: q_radio_count,
+            queue_undo_available: q_undo_available,
+            video_watch_scope: video_watch_toggle.locked_badge.clone(),
+            video_watch_anonymous_only: video_anon_ok,
+            search_ready,
+            collection_ready,
+            downloads_ready,
+            import_preview_ready: true,
             dark_ink_ok: report.dark_ink_ok,
             light_ink_ok: report.light_ink_ok,
             virtual_lists_blur_free: report.virtual_lists_blur_free && all_screens_safe,
             lyrics_solid_and_sharp: report.lyrics_solid_and_sharp,
-            paper_disables_frost: report.paper_disables_frost,
+            paper_disables_frost: paper_guard_ok,
             kawarp_tier_b_ok: report.kawarp_tier_b_ok,
             active_lyric_text: "दिल से रे सुन ले यह राग नया",
             active_lyric_lit_words: 3,
@@ -397,22 +882,78 @@ pub fn build_ui_frame(cfg: UiAppConfig) -> UiFrameSnapshot fails { preet_contrac
     }
 }
 
+pub fn format_themes_json() -> str {
+    let list = all_theme_meta()
+    let out = "{\"count\":${list.len()},\"themes\":["
+    let first = true
+    for m in list {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        let pal = palette_name(m.palette_id)
+        let def_mode = mode_label(m.default_mode)
+        out.push("{\"id\":\"${m.id}\",\"name\":\"${m.name}\",\"author\":\"${m.author}\",\"version\":\"${m.version}\",\"source\":\"${m.source}\",\"palette\":\"${pal}\",\"has_dark\":${m.has_dark},\"has_light\":${m.has_light},\"default_mode\":\"${def_mode}\",\"artwork_reactive\":${m.artwork_reactive}}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn format_themes_text() -> str {
+    let list = all_theme_meta()
+    let out = "Preet Themes (${list.len()} total: 4 canonical + 7 community)\n"
+    for m in list {
+        let pal = palette_name(m.palette_id)
+        let def_mode = mode_label(m.default_mode)
+        out.push("  - ${m.id} (${m.name}) [${m.source}] palette=${pal} default=${def_mode} dark=${m.has_dark} light=${m.has_light} reactive=${m.artwork_reactive}\n")
+    }
+    out
+}
+
+pub fn format_export_tokens_json(snap: UiFrameSnapshot) -> str {
+    let found = rgb_tuple_str(snap.scheme.ramp.foundation)
+    let surface = rgb_tuple_str(snap.scheme.surface)
+    let elevated = rgb_tuple_str(snap.scheme.elevated)
+    let ink_active = rgb_tuple_str(snap.scheme.ink.active)
+    let ink_near = rgb_tuple_str(snap.scheme.ink.near)
+    let ink_middle = rgb_tuple_str(snap.scheme.ink.middle)
+    let ink_distant = rgb_tuple_str(snap.scheme.ink.distant)
+    let accent = rgb_tuple_str(snap.scheme.accent_vivid)
+    let on_accent = rgb_tuple_str(snap.scheme.on_accent)
+    let focus = rgb_tuple_str(snap.scheme.focus)
+    let tier = render_tier_label(snap.render_tier)
+    let mode_s = mode_label(snap.mode)
+    let out = "{\"schema\":\"preet.tokens.v1\",\"source\":\"blood_ui\",\"theme\":\"${snap.theme_id}\",\"mode\":\"${mode_s}\",\"palette\":\"${snap.palette_name}\",\"render_tier\":\"${tier}\","
+    out.push("\"tokens\":{\"foundation\":\"${found}\",\"surface\":\"${surface}\",\"elevated\":\"${elevated}\",\"ink_active\":\"${ink_active}\",\"ink_near\":\"${ink_near}\",\"ink_middle\":\"${ink_middle}\",\"ink_distant\":\"${ink_distant}\",\"ink_muted\":\"${ink_distant}\",\"accent\":\"${accent}\",\"accent_vivid\":\"${accent}\",\"on_accent\":\"${on_accent}\",\"focus\":\"${focus}\",\"hairline_top\":\"${snap.hairline_top}\"},")
+    out.push("\"glass\":{\"dock_frost\":${snap.dock_glass.frost_active},\"dock_blur_dp\":${snap.dock_glass.blur_dp},\"dock_alpha\":${snap.dock_glass.alpha},\"dock_opaque_fallback\":${snap.dock_glass.opaque_fallback},\"queue_frost\":${snap.queue_glass.frost_active},\"queue_blur_dp\":${snap.queue_glass.blur_dp},\"queue_alpha\":${snap.queue_glass.alpha},\"queue_opaque_fallback\":${snap.queue_glass.opaque_fallback}},")
+    out.push("\"geometry\":{\"sidebar_expanded_dp\":${preet_blood_ui.SIDEBAR_EXPANDED_DP},\"sidebar_rail_dp\":${preet_blood_ui.SIDEBAR_RAIL_DP},\"dock_height_dp\":${DOCK_HEIGHT_DP},\"dock_radius_dp\":${DOCK_RADIUS_DP},\"queue_width_dp\":${snap.queue_width_dp},\"update_pill_slot\":\"${snap.update_slot.width_dp}x${snap.update_slot.height_dp}\",\"touch_target_min_dp\":${preet_blood_ui.MIN_HIT_TARGET_DP},\"devanagari_min_line_height\":${preet_blood_ui.DEVANAGARI_MIN_LINE_HEIGHT}}}")
+    out
+}
+
 pub fn format_snapshot_json(cfg: UiAppConfig, snap: UiFrameSnapshot) -> str {
     let found = rgb_tuple_str(snap.scheme.ramp.foundation)
     let surface = rgb_tuple_str(snap.scheme.surface)
     let elevated = rgb_tuple_str(snap.scheme.elevated)
     let ink_active = rgb_tuple_str(snap.scheme.ink.active)
+    let ink_near = rgb_tuple_str(snap.scheme.ink.near)
+    let ink_middle = rgb_tuple_str(snap.scheme.ink.middle)
     let ink_distant = rgb_tuple_str(snap.scheme.ink.distant)
     let accent = rgb_tuple_str(snap.scheme.accent_vivid)
+    let on_accent = rgb_tuple_str(snap.scheme.on_accent)
+    let focus = rgb_tuple_str(snap.scheme.focus)
     let tier = render_tier_label(snap.render_tier)
     let mode_s = mode_label(snap.mode)
-    let out = "{\"app\":\"preet_ui\",\"theme\":\"${snap.theme_id}\",\"mode\":\"${mode_s}\","
-    out.push("\"palette\":\"${snap.palette_name}\",\"viewport\":\"${cfg.viewport_label}\",\"screen\":\"${cfg.screen}\",")
+    let out = "{\"app\":\"preet_ui\",\"theme\":\"${snap.theme_id}\",\"theme_name\":\"${snap.theme_name}\",\"theme_source\":\"${snap.theme_source}\",\"mode\":\"${mode_s}\","
+    out.push("\"palette\":\"${snap.palette_name}\",\"viewport\":\"${cfg.viewport_label}\",\"screen\":\"${cfg.screen}\",\"theme_count\":${TOTAL_THEME_COUNT},\"screen_count\":${CANONICAL_SCREEN_COUNT},")
     out.push("\"render_tier\":\"${tier}\",")
-    out.push("\"tokens\":{\"foundation\":\"${found}\",\"surface\":\"${surface}\",\"elevated\":\"${elevated}\",\"ink_active\":\"${ink_active}\",\"ink_distant\":\"${ink_distant}\",\"accent_vivid\":\"${accent}\"},")
-    out.push("\"glass\":{\"dock_frost\":${snap.dock_glass.frost_active},\"dock_blur_dp\":${snap.dock_glass.blur_dp},\"dock_alpha\":${snap.dock_glass.alpha},\"queue_blur_dp\":${snap.queue_glass.blur_dp}},")
-    out.push("\"layout\":{\"sidebar_dp\":${snap.layout.sidebar_width_dp},\"grid_cols\":${snap.layout.grid_columns},\"now_playing_split\":\"${snap.layout.now_playing_artwork_pct}/${snap.layout.now_playing_lyrics_pct}\",\"update_pill_slot\":\"${snap.update_slot.width_dp}x${snap.update_slot.height_dp}\"},")
+    out.push("\"tokens\":{\"foundation\":\"${found}\",\"surface\":\"${surface}\",\"elevated\":\"${elevated}\",\"ink_active\":\"${ink_active}\",\"ink_near\":\"${ink_near}\",\"ink_middle\":\"${ink_middle}\",\"ink_distant\":\"${ink_distant}\",\"ink_muted\":\"${ink_distant}\",\"accent\":\"${accent}\",\"accent_vivid\":\"${accent}\",\"on_accent\":\"${on_accent}\",\"focus\":\"${focus}\",\"hairline_top\":\"${snap.hairline_top}\"},")
+    out.push("\"glass\":{\"dock_frost\":${snap.dock_glass.frost_active},\"dock_blur_dp\":${snap.dock_glass.blur_dp},\"dock_alpha\":${snap.dock_glass.alpha},\"dock_opaque_fallback\":${snap.dock_glass.opaque_fallback},\"queue_frost\":${snap.queue_glass.frost_active},\"queue_blur_dp\":${snap.queue_glass.blur_dp},\"queue_alpha\":${snap.queue_glass.alpha},\"queue_opaque_fallback\":${snap.queue_glass.opaque_fallback}},")
+    out.push("\"layout\":{\"sidebar_dp\":${snap.layout.sidebar_width_dp},\"grid_cols\":${snap.layout.grid_columns},\"dock_height_dp\":${DOCK_HEIGHT_DP},\"dock_radius_dp\":${DOCK_RADIUS_DP},\"touch_target_min_dp\":${preet_blood_ui.MIN_HIT_TARGET_DP},\"now_playing_split\":\"${snap.layout.now_playing_artwork_pct}/${snap.layout.now_playing_lyrics_pct}\",\"update_pill_slot\":\"${snap.update_slot.width_dp}x${snap.update_slot.height_dp}\"},")
+    out.push("\"volume\":{\"volume_pct\":${snap.volume.volume_pct},\"reference_mark_pct\":${snap.volume.reference_mark_pct},\"detent_pct\":${VOLUME_DETENT_PCT},\"detent_active\":${snap.volume_detent_active},\"safety_warning_pct\":${VOLUME_SAFETY_WARNING_PCT},\"safety_warning_active\":${snap.volume_safety_warning},\"boost_enabled\":${snap.volume.is_boosted},\"gr_millidb\":${snap.volume.gr_millidb},\"limiter_active\":${snap.volume.limiter_active}},")
+    out.push("\"queue\":{\"width_dp\":${snap.queue_width_dp},\"pinned_count\":${snap.queue_pinned_count},\"radio_count\":${snap.queue_radio_count},\"undo_available\":${snap.queue_undo_available}},")
+    out.push("\"video_watch\":{\"scope\":\"${snap.video_watch_scope}\",\"anonymous_only\":${snap.video_watch_anonymous_only}},")
     out.push("\"lyrics\":{\"active_line\":\"${snap.active_lyric_text}\",\"lit_words\":${snap.active_lyric_lit_words},\"solid_and_sharp\":${snap.lyrics_solid_and_sharp}},")
+    out.push("\"screens\":{\"search_ready\":${snap.search_ready},\"collection_ready\":${snap.collection_ready},\"downloads_ready\":${snap.downloads_ready},\"import_preview_ready\":${snap.import_preview_ready}},")
     out.push("\"guards\":{\"dark_ink_ok\":${snap.dark_ink_ok},\"light_ink_ok\":${snap.light_ink_ok},\"virtual_lists_blur_free\":${snap.virtual_lists_blur_free},\"paper_disables_frost\":${snap.paper_disables_frost},\"kawarp_tier_b_ok\":${snap.kawarp_tier_b_ok}}}")
     out
 }
@@ -421,14 +962,18 @@ pub fn format_snapshot_text(cfg: UiAppConfig, snap: UiFrameSnapshot) -> str {
     let found = rgb_tuple_str(snap.scheme.ramp.foundation)
     let surface = rgb_tuple_str(snap.scheme.surface)
     let ink_active = rgb_tuple_str(snap.scheme.ink.active)
+    let ink_muted = rgb_tuple_str(snap.scheme.ink.distant)
     let accent = rgb_tuple_str(snap.scheme.accent_vivid)
     let tier = render_tier_label(snap.render_tier)
     let mode_s = mode_label(snap.mode)
-    let out = "Preet Blood UI Frame [${snap.theme_id} / ${mode_s} / ${cfg.viewport_label} / screen=${cfg.screen}]\n"
-    out.push("  Palette     : ${snap.palette_name} | RenderTier: ${tier}\n")
-    out.push("  Tokens      : foundation=${found} surface=${surface} ink_active=${ink_active} accent=${accent}\n")
-    out.push("  Glass Dock  : frost=${snap.dock_glass.frost_active} blur_dp=${snap.dock_glass.blur_dp} alpha=${snap.dock_glass.alpha} opaque_fallback=${snap.dock_glass.opaque_fallback}\n")
+    let out = "Preet Blood UI Frame [${snap.theme_id} (${snap.theme_source}) / ${mode_s} / ${cfg.viewport_label} / screen=${cfg.screen}]\n"
+    out.push("  Palette     : ${snap.palette_name} | RenderTier: ${tier} | Themes: ${TOTAL_THEME_COUNT} | Screens: ${CANONICAL_SCREEN_COUNT}\n")
+    out.push("  Tokens      : foundation=${found} surface=${surface} ink_active=${ink_active} ink_muted=${ink_muted} accent=${accent} hairline=${snap.hairline_top}\n")
+    out.push("  Glass Dock  : height=${DOCK_HEIGHT_DP}dp r=${DOCK_RADIUS_DP}dp frost=${snap.dock_glass.frost_active} blur_dp=${snap.dock_glass.blur_dp} alpha=${snap.dock_glass.alpha} opaque_fallback=${snap.dock_glass.opaque_fallback}\n")
+    out.push("  Volume      : ${snap.volume.volume_pct}% (ref=100% +/-${VOLUME_DETENT_PCT}%, detent=${snap.volume_detent_active}, >150% warn=${snap.volume_safety_warning}, gr=${snap.volume.gr_millidb}mdB)\n")
     out.push("  Layout      : sidebar=${snap.layout.sidebar_width_dp}dp cols=${snap.layout.grid_columns} now_playing=${snap.layout.now_playing_artwork_pct}/${snap.layout.now_playing_lyrics_pct} update_slot=${snap.update_slot.width_dp}x${snap.update_slot.height_dp}\n")
+    out.push("  Queue       : width=${snap.queue_width_dp}dp pinned=${snap.queue_pinned_count} radio=${snap.queue_radio_count} undo=${snap.queue_undo_available}\n")
+    out.push("  Video Watch : scope=${snap.video_watch_scope} anonymous_only=${snap.video_watch_anonymous_only}\n")
     out.push("  Lyrics      : \"${snap.active_lyric_text}\" (whole-word lit_words=${snap.active_lyric_lit_words}, solid_and_sharp=${snap.lyrics_solid_and_sharp})\n")
     out.push("  Empty Lib   : \"${snap.empty_library_title}\" -> CTA \"${snap.empty_library_cta}\"\n")
     out.push("  Guards      : dark_ink=${snap.dark_ink_ok} light_ink=${snap.light_ink_ok} blur_free_lists=${snap.virtual_lists_blur_free} paper_matte=${snap.paper_disables_frost} kawarp_b=${snap.kawarp_tier_b_ok}")
@@ -436,7 +981,7 @@ pub fn format_snapshot_text(cfg: UiAppConfig, snap: UiFrameSnapshot) -> str {
 }
 
 pub fn usage_text() -> str {
-    "Preet Blood UI (apps/preet_ui)\nUsage: preet_ui [--theme studio|paper|nocturne|sleeve] [--mode dark|light] [--viewport 1440x900|1024x700|800x600|390x844] [--screen all|home|now_playing|lyrics|queue|library|offline|themes|settings] [--json]"
+    "Preet Blood UI (apps/preet_ui)\nUsage: preet_ui [--theme <id>] [--mode dark|light] [--viewport 1440x900|1024x700|800x600|390x844] [--screen all|home|search|library|collection|now_playing|lyrics|queue|downloads|themes|settings|video_watch] [--volume 0..200] [--list-themes] [--export-tokens] [--json]"
 }
 
 pub fn run_ui_app(args: [str]) -> UiAppOutcome {
@@ -458,9 +1003,23 @@ pub fn run_ui_app(args: [str]) -> UiAppOutcome {
             stderr: "",
         }
     }
+    if cfg.list_themes {
+        let body = if cfg.json_output {
+            format_themes_json()
+        } else {
+            format_themes_text()
+        }
+        return UiAppOutcome {
+            exit_code: EXIT_OK,
+            stdout: body,
+            stderr: "",
+        }
+    }
     try {
         let snap = build_ui_frame(cfg)?
-        let body = if cfg.json_output {
+        let body = if cfg.export_tokens {
+            format_export_tokens_json(snap)
+        } else if cfg.json_output {
             format_snapshot_json(cfg, snap)
         } else {
             format_snapshot_text(cfg, snap)

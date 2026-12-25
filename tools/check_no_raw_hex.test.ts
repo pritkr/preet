@@ -4,7 +4,9 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
+  NATIVE_UI_DIR,
   RAW_HEX_FILES,
+  listNativeUiFiles,
   scanNoRawHex,
   scanRepo,
   stripComments,
@@ -129,6 +131,31 @@ describe("raw hex color guard", () => {
     expect(await scanRepo(root)).toEqual([
       { file: join(root, RAW_HEX_FILES[0]), line: 2, literal: "#fff" },
       { file: join(root, RAW_HEX_FILES[3]), line: 1, literal: "#112233aa" },
+    ]);
+  });
+
+  test("native dir discovery scans .ts/.tsx files and skips .nsh/ and *.test.*", async () => {
+    const root = await tempRepo({
+      [RAW_HEX_FILES[0]]: "// clean\n",
+      [RAW_HEX_FILES[1]]: "// clean\n",
+      [RAW_HEX_FILES[2]]: "// clean\n",
+      [RAW_HEX_FILES[3]]: "// clean\n",
+      [`${NATIVE_UI_DIR}/library/LibraryView.tsx`]: 'export const c = "#112233";\n',
+      [`${NATIVE_UI_DIR}/icons/PreetIcons.tsx`]: 'export const ok = "token.ink";\n',
+      [`${NATIVE_UI_DIR}/shell/helpers.ts`]: 'export const h = "#abc";\n',
+      [`${NATIVE_UI_DIR}/shell/.nsh/types/os.d.ts`]: 'export const ignored = "#fff";\n',
+      [`${NATIVE_UI_DIR}/shell/helpers.test.ts`]: 'export const ignored = "#deadbe";\n',
+      [`${NATIVE_UI_DIR}/library/LibraryView.test.tsx`]: 'export const ignored = "#000000ff";\n',
+      [`${NATIVE_UI_DIR}/notes.md`]: "#fff\n",
+    });
+    expect(await listNativeUiFiles(root)).toEqual([
+      join(NATIVE_UI_DIR, "icons/PreetIcons.tsx"),
+      join(NATIVE_UI_DIR, "library/LibraryView.tsx"),
+      join(NATIVE_UI_DIR, "shell/helpers.ts"),
+    ]);
+    expect(await scanRepo(root)).toEqual([
+      { file: join(root, NATIVE_UI_DIR, "library/LibraryView.tsx"), line: 1, literal: "#112233" },
+      { file: join(root, NATIVE_UI_DIR, "shell/helpers.ts"), line: 1, literal: "#abc" },
     ]);
   });
 });

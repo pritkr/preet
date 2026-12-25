@@ -144,7 +144,7 @@ pub fn main() -> u8 {
                         preet_storage_sqlite_ffi.SqliteKv.Live,
                     } {
                         let loaded = load_settings_sqlite(db_path)?
-                        save_settings_sqlite(db_path, loaded.clone())?
+                        save_settings_sqlite(db_path, loaded)?
                         loaded
                     }
                     let themed = match db_res.active_theme {

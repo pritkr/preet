@@ -695,3 +695,76 @@ test "StreamSessionState handles >1 MiB multi-chunk DirectRange & SabrUmp, seek 
     assert expired_403
 }
 
+test "classify_http_stream_failure and is_anonymous_one_mib_gate cover 1 MiB boundary and HTTP statuses" {
+    // Exact boundary: 1_048_575 (below 1 MiB) vs 1_048_576 (at 1 MiB).
+    assert !is_anonymous_one_mib_gate(403, 1_048_575, false)
+    assert is_anonymous_one_mib_gate(403, 1_048_576, false)
+    assert is_anonymous_one_mib_gate(403, 2_097_152, false)
+    assert !is_anonymous_one_mib_gate(403, 1_048_576, true)
+    assert !is_anonymous_one_mib_gate(401, 1_048_576, false)
+    assert !is_anonymous_one_mib_gate(404, 1_048_576, false)
+
+    // Anonymous 403 at/past 1 MiB gate.
+    let gate_err = classify_http_stream_failure(403, 1_048_576, false)
+    assert gate_err.kind == .Forbidden
+    assert gate_err.http_status == 403
+    assert gate_err.message == "stream auth required past anonymous 1 MiB gate"
+
+    // Anonymous 403 below 1 MiB gate is still Forbidden, not the 1 MiB gate message.
+    let pre_gate_403 = classify_http_stream_failure(403, 1_048_575, false)
+    assert pre_gate_403.kind == .Forbidden
+    assert pre_gate_403.http_status == 403
+    assert pre_gate_403.message != "stream auth required past anonymous 1 MiB gate"
+
+    // Anonymous 401 below and at 1 MiB.
+    let anon_401 = classify_http_stream_failure(401, 1_048_576, false)
+    assert anon_401.kind == .Forbidden
+    assert anon_401.http_status == 401
+
+    // Authenticated 401 and 403 map to session expired or forbidden.
+    let auth_403 = classify_http_stream_failure(403, 1_048_576, true)
+    assert auth_403.kind == .Forbidden
+    assert auth_403.http_status == 403
+    assert auth_403.message == "stream auth session expired or forbidden"
+
+    let auth_401 = classify_http_stream_failure(401, 0, true)
+    assert auth_401.kind == .Forbidden
+    assert auth_401.http_status == 401
+    assert auth_401.message == "stream auth session expired or forbidden"
+
+    // 416 -> RangeRejected.
+    let err_416 = classify_http_stream_failure(416, 512, false)
+    assert err_416.kind == .RangeRejected
+    assert err_416.http_status == 416
+
+    // 404 / 410 -> NotFound.
+    let err_404 = classify_http_stream_failure(404, 0, true)
+    assert err_404.kind == .NotFound
+    assert err_404.http_status == 404
+
+    let err_410 = classify_http_stream_failure(410, 0, false)
+    assert err_410.kind == .NotFound
+    assert err_410.http_status == 410
+
+    // 429 and 5xx -> IoFailed preserving status.
+    let err_429 = classify_http_stream_failure(429, 0, false)
+    assert err_429.kind == .IoFailed
+    assert err_429.http_status == 429
+
+    let err_500 = classify_http_stream_failure(500, 1024, true)
+    assert err_500.kind == .IoFailed
+    assert err_500.http_status == 500
+
+    let err_503 = classify_http_stream_failure(503, 1_048_576, false)
+    assert err_503.kind == .IoFailed
+    assert err_503.http_status == 503
+
+    // Zero secret echo across classified contract errors.
+    let c_err = to_contract_err(gate_err)
+    assert !c_err.message.contains("http")
+    assert !c_err.message.contains("SAPISID")
+    assert !c_err.message.contains("pot=")
+    assert !c_err.message.contains("sig=")
+    assert !c_err.message.contains("cookie")
+}
+

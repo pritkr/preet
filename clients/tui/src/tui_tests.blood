@@ -700,7 +700,7 @@ test "TUI half-block and semantic ANSI frame renderer stay Devanagari-safe with 
         paused: false,
         lyric_line: render_lyric_line_words(["दिल", "से", "रे"], 1),
     }
-    assert format_ansi_frame(frame.clone(), palette, 0) == ""
+    assert format_ansi_frame(frame, palette, 0) == ""
     let rendered = format_ansi_frame(frame, palette, 80)
     assert rendered.contains("[38;2;245;246;250;48;2;30;34;42m")
     assert rendered.contains("Preet | Now Playing | Playing | 2/9")

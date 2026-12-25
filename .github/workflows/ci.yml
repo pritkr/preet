@@ -57,9 +57,10 @@ jobs:
       - name: NSH Rust bridge tests
         run: cargo test --manifest-path clients/nsh_bridge/Cargo.toml
 
-      - name: Bun test suite and 7 standalone guards
+      - name: Bun test suite and 8 standalone guards
         run: |
           bun test tools/
+          bun test clients/nsh_desktop/
           bun run tools/check_no_excluded.ts
           bun run tools/proto_check.ts
           bun run tools/cli_contract_check.ts
@@ -67,6 +68,7 @@ jobs:
           bun run tools/check_audio_rt.ts
           bun run tools/check_no_raw_hex.ts
           bun run tools/check_secrets_guard.ts
+          bun run tools/check_nsh_desktop.ts
 
       - name: C11 shim test suite (-O2 -Wall -Wextra -Werror -std=c11)
         run: |

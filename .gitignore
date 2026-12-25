@@ -5,6 +5,9 @@
 # Rust / NSH build artifacts
 target/
 **/target/
+.nsh/
+**/.nsh/
+preetd_app
 
 # JS / Bun
 node_modules/

@@ -332,12 +332,12 @@ pub fn execute_cli(
         preet_cli.CliCommand.UpdateChannel { channel } => {
             let next_cursor = bump_cursor(host.cursor, host.player.queue.snapshot.queue_rev)
             let msg = "ok: update channel ${channel} (policy=${host.update_policy})"
-            (with_host(next_cursor, move host.player, host.db_version, channel.clone(), host.update_policy, move host.imported_keys), msg)
+            (with_host(next_cursor, move host.player, host.db_version, channel, host.update_policy, move host.imported_keys), msg)
         },
         preet_cli.CliCommand.UpdatePolicy { policy } => {
             let next_cursor = bump_cursor(host.cursor, host.player.queue.snapshot.queue_rev)
             let msg = "ok: update policy ${policy} (channel=${host.update_channel})"
-            (with_host(next_cursor, move host.player, host.db_version, host.update_channel, policy.clone(), move host.imported_keys), msg)
+            (with_host(next_cursor, move host.player, host.db_version, host.update_channel, policy, move host.imported_keys), msg)
         },
         preet_cli.CliCommand.Version => {
             let msg = "preet ${preet_cli.CLI_VERSION} (proto ${PROTOCOL_VERSION})"

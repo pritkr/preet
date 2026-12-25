@@ -178,6 +178,54 @@ pub fn stream_session_seek(
     }
 }
 
+/// Returns true when an unauthenticated stream hits the live HTTP 403 gate
+/// at or past the 1 MiB (`MAX_CHUNK_BYTES`) anonymous byte boundary.
+pub fn is_anonymous_one_mib_gate(
+    http_status: u16,
+    byte_offset: u64,
+    is_authenticated: bool,
+) -> bool {
+    http_status == 403 && !is_authenticated && byte_offset >= MAX_CHUNK_BYTES
+}
+
+/// Pure, trap-free classifier for HTTP stream failures. Never echoes URLs, tokens, or headers.
+pub fn classify_http_stream_failure(
+    http_status: u16,
+    byte_offset: u64,
+    is_authenticated: bool,
+) -> TransportErr {
+    if is_anonymous_one_mib_gate(http_status, byte_offset, is_authenticated) {
+        return transport_err(
+            .Forbidden,
+            http_status,
+            "stream auth required past anonymous 1 MiB gate",
+        )
+    }
+    if http_status == 401 || http_status == 403 {
+        if is_authenticated {
+            return transport_err(
+                .Forbidden,
+                http_status,
+                "stream auth session expired or forbidden",
+            )
+        }
+        return transport_err(.Forbidden, http_status, "stream auth required or forbidden")
+    }
+    if http_status == 416 {
+        return transport_err(.RangeRejected, 416, "stream range not satisfiable")
+    }
+    if http_status == 404 || http_status == 410 {
+        return transport_err(.NotFound, http_status, "stream url expired or not found")
+    }
+    if http_status == 429 {
+        return transport_err(.IoFailed, 429, "stream rate limited")
+    }
+    if http_status >= 500 && http_status <= 599 {
+        return transport_err(.IoFailed, http_status, "stream server error")
+    }
+    transport_err(.IoFailed, http_status, "stream http request failed")
+}
+
 /// Maps HTTP status codes during streaming: 401/403 mark `session_expired` and fail with typed `Forbidden`.
 pub fn stream_session_check_status(
     s: StreamSessionState,

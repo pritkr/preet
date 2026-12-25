@@ -782,7 +782,7 @@ test "N33 immutable import plan verifies hash and dedupes on (source_kind, exter
     // Existing key for UC_raga under opml skips UC_raga while keeping UC_geet.
     let existing: [str] = [canonical_import_key(.Opml, "https://www.youtube.com/channel/UC_raga")]
     let committed = commit_import_plan(
-        plan1.clone(),
+        plan1,
         plan1.import_plan_id,
         plan1.plan_hash,
         existing,
@@ -806,7 +806,7 @@ test "N33 immutable import plan verifies hash and dedupes on (source_kind, exter
         },
     }
     let np_commit = commit_import_plan(
-        np_plan.clone(),
+        np_plan,
         np_plan.import_plan_id,
         np_plan.plan_hash,
         existing,
@@ -821,7 +821,7 @@ test "N33 immutable import plan verifies hash and dedupes on (source_kind, exter
 
     // Mismatched plan_id or plan_hash fails closed.
     let bad_id = try {
-        let _ = commit_import_plan(plan1.clone(), "plan-wrong", plan1.plan_hash, [])?
+        let _ = commit_import_plan(plan1, "plan-wrong", plan1.plan_hash, [])?
         false
     } catch {
         preet_contract.ParseErr { field, .. } => field == "import_plan_id",
@@ -829,7 +829,7 @@ test "N33 immutable import plan verifies hash and dedupes on (source_kind, exter
     assert(bad_id)
 
     let bad_hash = try {
-        let _ = commit_import_plan(plan1.clone(), plan1.import_plan_id, "0000", [])?
+        let _ = commit_import_plan(plan1, plan1.import_plan_id, "0000", [])?
         false
     } catch {
         preet_contract.ParseErr { field, .. } => field == "plan_hash",

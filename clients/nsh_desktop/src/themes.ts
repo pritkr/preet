@@ -9,8 +9,11 @@
  * Screens, components, and controls MUST consume SemanticTokens only.
  */
 
+import { PREET_LAYOUT_METRICS } from "./shared_tokens";
+
 export type CanonicalThemeId = "studio" | "paper" | "nocturne" | "sleeve";
 export type CommunityThemeId =
+  | "blood"
   | "dynamic-bg"
   | "grayspin"
   | "annie"
@@ -153,6 +156,7 @@ export interface ThemeDefinition {
   defaultPaletteId: EditorialPaletteId;
   artworkReactive: boolean;
   preset: ThemeCustomizer;
+  schemeOverride?: { dark: EditorialScheme; light: EditorialScheme };
 }
 
 export interface ResolvedGlassMaterial {
@@ -205,12 +209,12 @@ export const TYPOGRAPHY = {
 } as const;
 
 export const LAYOUT = {
-  sidebarWidthDp: 232,
-  sidebarRailWidthDp: 72,
+  sidebarWidthDp: PREET_LAYOUT_METRICS.sidebarExpandedDp,
+  sidebarRailWidthDp: PREET_LAYOUT_METRICS.sidebarRailDp,
   topBarHeightDp: 64,
   desktopInsetDp: 32,
-  dockHeightDp: 84,
-  dockRadiusDp: 22,
+  dockHeightDp: PREET_LAYOUT_METRICS.dockHeightDp,
+  dockRadiusDp: PREET_LAYOUT_METRICS.dockRadiusDp,
   artworkRadiusDp: 18,
   popoverRadiusDp: 14,
   queueDrawerRadiusDp: 20,
@@ -221,10 +225,10 @@ export const LAYOUT = {
   miniPlayerArtDp: 44,
   bottomTabsHeightDp: 64,
   touchTargetMinDp: 48,
-  updatePillWidthDp: 160,
-  updatePillHeightDp: 32,
-  nowPlayingArtworkPct: 44,
-  nowPlayingLyricsPct: 56,
+  updatePillWidthDp: PREET_LAYOUT_METRICS.updateSlotWidthDp,
+  updatePillHeightDp: PREET_LAYOUT_METRICS.updateSlotHeightDp,
+  nowPlayingArtworkPct: PREET_LAYOUT_METRICS.nowPlayingSplitLeft,
+  nowPlayingLyricsPct: PREET_LAYOUT_METRICS.nowPlayingSplitRight,
   lyricsAnchorRatio: 0.38,
   lyricsManualHysteresisMs: 5000,
   lyricsResumeOffsetRatio: 0.12,
@@ -547,10 +551,10 @@ export const EDITORIAL_PALETTES: Record<
       surface: "#141517",
       elevated: "#161719",
       kawarp_seeds: {
-        top_left: "#33363A",
-        top_right: "#292A2D",
-        bottom_left: "#222326",
-        bottom_right: "#121315",
+        top_left: "#2E3A63",
+        top_right: "#4A2B52",
+        bottom_left: "#21374A",
+        bottom_right: "#161822",
       },
       dim_factor: 0.62,
       reading_luma_bound: 0.06,
@@ -721,6 +725,87 @@ export const CANONICAL_THEMES: readonly ThemeDefinition[] = [
 ];
 
 export const COMMUNITY_THEMES: readonly ThemeDefinition[] = [
+  {
+    id: "blood",
+    name: "Blood",
+    author: "Preet / Blood",
+    version: "1.0.0",
+    description:
+      "Signature theme inspired by the Blood programming language — obsidian, oxblood, and molten crimson in Dark; warm vellum and editorial burgundy in Light.",
+    downloads: 0,
+    source: "community",
+    isDefault: false,
+    appearance: "system",
+    hasDark: true,
+    hasLight: true,
+    defaultPaletteId: "garnet",
+    artworkReactive: true,
+    preset: {
+      appearance: "system",
+      browse: { bg_mode: "AccentGradient", mix: 0.22 },
+      immersive: {
+        bg_mode: "Kawarp",
+        mix: 0.82,
+        zoom: 1.38,
+        warp: 0.11,
+        sat: 1.12,
+        blur_sigma: 0.0,
+        pulse: 0.025,
+        crossfade_ms: 820,
+        dither: 0.70,
+      },
+      glass: { enabled: true, strength: 0.88, tint: 0.70 },
+      palette_id: null,
+    },
+    schemeOverride: {
+      dark: {
+        foundation: "#0E0A0B",
+        ambient_primary: "#5E1D24",
+        ambient_secondary: "#3D131A",
+        active_ink: "#FFF8F8",
+        ink_active: "#FFF8F8",
+        ink_near: "#ECE1E2",
+        ink_middle: "#D2C5C6",
+        ink_distant: "#C0B1B3",
+        accent_vivid: "#D9464E",
+        on_accent: "#0E0A0B",
+        focus: "#D9464E",
+        surface: "#181113",
+        elevated: "#23171B",
+        kawarp_seeds: {
+          top_left: "#5A1921",
+          top_right: "#3B151D",
+          bottom_left: "#2B1015",
+          bottom_right: "#120C0E",
+        },
+        dim_factor: 0.62,
+        reading_luma_bound: 0.06,
+      },
+      light: {
+        foundation: "#FAF5F4",
+        ambient_primary: "#E6C9CB",
+        ambient_secondary: "#EEDBD9",
+        active_ink: "#1D1416",
+        ink_active: "#1D1416",
+        ink_near: "#322427",
+        ink_middle: "#4E3B3E",
+        ink_distant: "#6A5357",
+        accent_vivid: "#A6222B",
+        on_accent: "#FAF5F4",
+        focus: "#A6222B",
+        surface: "#F3EAE8",
+        elevated: "#FFFFFF",
+        kawarp_seeds: {
+          top_left: "#E9CBCE",
+          top_right: "#F0DCDA",
+          bottom_left: "#F4E8E6",
+          bottom_right: "#FAF5F4",
+        },
+        dim_factor: 0.58,
+        reading_luma_bound: 0.7,
+      },
+    },
+  },
   {
     id: "dynamic-bg",
     name: "Dynamic BG",
@@ -988,13 +1073,11 @@ export function resolveGlassMaterial(
 
   const frostActive = glassEnabled && !opaqueFallback && glassStrength > 0;
   const rawBase = polarity === "dark" ? spec.darkAlpha : spec.lightAlpha;
-  const tintedBase =
-    typeof glassTintOverride === "number"
-      ? Math.max(0, Math.min(1, (rawBase + glassTintOverride) / 2))
-      : rawBase;
+  void glassTintOverride;
+  const tintedBase = rawBase;
 
   if (frostActive) {
-    const blurDp = Math.round(spec.blurDp * Math.max(0.25, Math.min(1, glassStrength)));
+    const blurDp = spec.blurDp;
     return {
       layer,
       backgroundColor: withAlpha(tokens.glass_tint, tintedBase),
@@ -1132,13 +1215,19 @@ export function resolveTheme(input: ResolveThemeInput): ResolvedTheme {
   // ambient stops & accents on artwork-reactive themes while Paper stays matte.
   const basePaletteId: EditorialPaletteId =
     input.customizer.palette_id ?? theme.defaultPaletteId;
-  const baseScheme = EDITORIAL_PALETTES[basePaletteId][polarity];
+  const baseScheme =
+    input.customizer.palette_id === null && theme.schemeOverride
+      ? theme.schemeOverride[polarity]
+      : EDITORIAL_PALETTES[basePaletteId][polarity];
 
   const reactivePaletteId: EditorialPaletteId =
     theme.artworkReactive && input.artworkPaletteId
       ? input.artworkPaletteId
       : basePaletteId;
-  const reactiveScheme = EDITORIAL_PALETTES[reactivePaletteId][polarity];
+  const reactiveScheme =
+    theme.artworkReactive && input.artworkPaletteId
+      ? EDITORIAL_PALETTES[input.artworkPaletteId][polarity]
+      : baseScheme;
 
   const extras = SEMANTIC_EXTRAS[polarity];
   const cardColor = polarity === "dark" ? baseScheme.elevated : baseScheme.ambient_secondary;
