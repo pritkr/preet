@@ -93,7 +93,7 @@ pub fn ieee_bits_to_f32(bits: u32) -> f32 {
     if sign { (-mag).to_f32() } else { mag.to_f32() }
 }
 
-pub fn push_f32_field(mut w: std.bytes.Writer, field_number: u32, value: f32) {
+pub fn push_f32_field(mut w: Vec<u8>, field_number: u32, value: f32) {
     push_fixed32_field(mut w, field_number, f32_to_ieee_bits(value))
 }
 
@@ -177,7 +177,7 @@ pub struct ProtoHelloRequest {
 }
 
 pub fn encode_hello_request(req: ProtoHelloRequest) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
+    let w: Vec<u8> = Vec.new()
     for i in 0..req.supported_versions.len() {
         push_u64_field(mut w, 1, req.supported_versions[i].to_u64())
     }
@@ -191,7 +191,7 @@ pub fn encode_hello_request(req: ProtoHelloRequest) -> Vec<u8> {
     if req.subscribe_audio_levels {
         push_bool_field(mut w, 5, true)
     }
-    std.bytes.Writer.into_vec(move w)
+    w
 }
 
 pub fn decode_hello_request(data: [u8]) -> ProtoHelloRequest fails { preet_contract.IpcErr } {
@@ -276,14 +276,14 @@ pub struct ProtoReadyResponse {
 }
 
 pub fn encode_audio_caps(c: ProtoAudioCaps) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
+    let w: Vec<u8> = Vec.new()
     push_f32_field(mut w, 1, c.max_volume)
     if c.has_limiter {
         push_bool_field(mut w, 2, true)
     }
     push_f32_field(mut w, 3, c.limiter_ceiling_dbtp)
     push_u64_field(mut w, 4, c.sample_rate_hz.to_u64())
-    std.bytes.Writer.into_vec(move w)
+    w
 }
 
 pub fn decode_audio_caps(data: [u8]) -> ProtoAudioCaps fails { preet_contract.IpcErr } {
@@ -314,14 +314,14 @@ pub fn decode_audio_caps(data: [u8]) -> ProtoAudioCaps fails { preet_contract.Ip
 }
 
 pub fn encode_domain_revisions(rev: ProtoDomainRevisions) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
+    let w: Vec<u8> = Vec.new()
     push_u64_field(mut w, 1, rev.queue_rev)
     push_u64_field(mut w, 2, rev.lyrics_rev)
     push_u64_field(mut w, 3, rev.artwork_rev)
     push_u64_field(mut w, 4, rev.settings_rev)
     push_u64_field(mut w, 5, rev.downloads_rev)
     push_u64_field(mut w, 6, rev.local_library_rev)
-    std.bytes.Writer.into_vec(move w)
+    w
 }
 
 pub fn decode_domain_revisions(data: [u8]) -> ProtoDomainRevisions fails { preet_contract.IpcErr } {
@@ -367,7 +367,7 @@ pub fn decode_domain_revisions(data: [u8]) -> ProtoDomainRevisions fails { preet
 }
 
 pub fn encode_ready_response(resp: ProtoReadyResponse) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
+    let w: Vec<u8> = Vec.new()
     push_u64_field(mut w, 1, resp.protocol_version.to_u64())
     push_u64_field(mut w, 2, resp.epoch)
     push_u64_field(mut w, 3, resp.seq)
@@ -382,7 +382,7 @@ pub fn encode_ready_response(resp: ProtoReadyResponse) -> Vec<u8> {
     if resp.resync_required {
         push_bool_field(mut w, 8, true)
     }
-    std.bytes.Writer.into_vec(move w)
+    w
 }
 
 pub fn decode_ready_response(data: [u8]) -> ProtoReadyResponse fails { preet_contract.IpcErr } {
@@ -469,7 +469,7 @@ pub fn decode_ready_response(data: [u8]) -> ProtoReadyResponse fails { preet_con
 // ---------- PlayerState (proto/preet_ipc.proto lines 56-69) ----------
 
 pub fn encode_player_state(ps: preet_contract.PlayerState) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
+    let w: Vec<u8> = Vec.new()
     push_u64_field(mut w, 1, player_status_to_u64(ps.status))
     match ps.current_item_id {
         .Some(id) => push_u64_field(mut w, 2, id),
@@ -495,7 +495,7 @@ pub fn encode_player_state(ps: preet_contract.PlayerState) -> Vec<u8> {
         .Some(msg) => push_str_field(mut w, 12, msg),
         .None => (),
     }
-    std.bytes.Writer.into_vec(move w)
+    w
 }
 
 pub fn decode_player_state(data: [u8]) -> preet_contract.PlayerState fails { preet_contract.IpcErr } {
@@ -577,7 +577,7 @@ pub fn decode_player_state(data: [u8]) -> preet_contract.PlayerState fails { pre
 // ---------- PlaybackAnchor (proto/preet_ipc.proto lines 71-81) ----------
 
 pub fn encode_playback_anchor(a: preet_contract.PlaybackAnchor) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
+    let w: Vec<u8> = Vec.new()
     push_u64_field(mut w, 1, a.epoch)
     push_u64_field(mut w, 2, a.sequence)
     push_u64_field(mut w, 3, a.media_generation)
@@ -589,7 +589,7 @@ pub fn encode_playback_anchor(a: preet_contract.PlaybackAnchor) -> Vec<u8> {
     if a.playing {
         push_bool_field(mut w, 9, true)
     }
-    std.bytes.Writer.into_vec(move w)
+    w
 }
 
 pub fn decode_playback_anchor(data: [u8]) -> preet_contract.PlaybackAnchor fails { preet_contract.IpcErr } {
@@ -653,7 +653,7 @@ pub fn decode_playback_anchor(data: [u8]) -> preet_contract.PlaybackAnchor fails
 // ---------- Track, QueueEntry, QueueSnapshot (lines 96-118) ----------
 
 pub fn encode_track(t: preet_contract.Track) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
+    let w: Vec<u8> = Vec.new()
     push_str_field(mut w, 1, t.id)
     push_str_field(mut w, 2, t.title)
     for i in 0..t.artists.len() {
@@ -671,7 +671,7 @@ pub fn encode_track(t: preet_contract.Track) -> Vec<u8> {
     if t.is_local {
         push_bool_field(mut w, 8, true)
     }
-    std.bytes.Writer.into_vec(move w)
+    w
 }
 
 pub fn decode_track(data: [u8]) -> preet_contract.Track fails { preet_contract.IpcErr } {
@@ -732,7 +732,7 @@ pub fn decode_track(data: [u8]) -> preet_contract.Track fails { preet_contract.I
 }
 
 pub fn encode_queue_snapshot(q: preet_contract.QueueSnapshot) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
+    let w: Vec<u8> = Vec.new()
     push_u64_field(mut w, 1, q.queue_rev)
     match q.current_index {
         .Some(idx) => {
@@ -743,17 +743,17 @@ pub fn encode_queue_snapshot(q: preet_contract.QueueSnapshot) -> Vec<u8> {
     }
     for i in 0..q.entries.len() {
         let e = q.entries[i]
-        let ew = std.bytes.Writer.new()
+        let ew: Vec<u8> = Vec.new()
         push_u64_field(mut ew, 1, e.item_id)
         let tb = encode_track(e.track)
         push_bytes_field(mut ew, 2, tb.view_of())
         if e.added_by_user {
             push_bool_field(mut ew, 3, true)
         }
-        let eb = std.bytes.Writer.into_vec(move ew)
+        let eb = ew
         push_bytes_field(mut w, 4, eb.view_of())
     }
-    std.bytes.Writer.into_vec(move w)
+    w
 }
 
 pub fn decode_queue_snapshot(data: [u8]) -> preet_contract.QueueSnapshot fails { preet_contract.IpcErr } {
@@ -844,7 +844,7 @@ pub struct ProtoCommandEnvelope {
 }
 
 pub fn encode_command_envelope(env: ProtoCommandEnvelope) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
+    let w: Vec<u8> = Vec.new()
     push_u64_field(mut w, 1, env.request_id)
     match env.command {
         .Play => push_bool_field(mut w, 10, true),
@@ -862,7 +862,7 @@ pub fn encode_command_envelope(env: ProtoCommandEnvelope) -> Vec<u8> {
         .AcquireVideoLease { client_id } => push_str_field(mut w, 22, client_id),
         .ReleaseVideoLease { lease_id } => push_u64_field(mut w, 23, lease_id),
     }
-    std.bytes.Writer.into_vec(move w)
+    w
 }
 
 pub fn decode_command_envelope(data: [u8]) -> ProtoCommandEnvelope fails { preet_contract.IpcErr } {
@@ -950,7 +950,7 @@ pub struct ProtoEventEnvelope {
 }
 
 pub fn encode_event_envelope(env: ProtoEventEnvelope) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
+    let w: Vec<u8> = Vec.new()
     push_u64_field(mut w, 1, env.epoch)
     push_u64_field(mut w, 2, env.seq)
     match env.event {
@@ -969,7 +969,7 @@ pub fn encode_event_envelope(env: ProtoEventEnvelope) -> Vec<u8> {
         .LyricsChanged { lyrics_rev } => push_u64_field(mut w, 14, lyrics_rev),
         .CommandFailed { message } => push_str_field(mut w, 15, message),
     }
-    std.bytes.Writer.into_vec(move w)
+    w
 }
 
 pub fn decode_event_envelope(data: [u8]) -> ProtoEventEnvelope fails { preet_contract.IpcErr } {

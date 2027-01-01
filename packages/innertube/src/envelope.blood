@@ -8,10 +8,335 @@ pub struct HttpHeader {
 pub struct ClientIdentity {
     pub id: preet_contract.InnerTubeClientId,
     pub client_name: str,
+    pub client_name_id: u32,
     pub client_version: str,
     pub user_agent: str,
+    pub os_name: str,
+    pub os_version: str,
+    pub device_model: str,
+    pub client_screen: str,
     pub hl: str,
     pub gl: str,
+}
+
+pub struct ClientContext {
+    pub hl: str,
+    pub gl: str,
+    pub visitor_data: Option<str>,
+    pub signature_timestamp: Option<u32>,
+    pub po_token: Option<str>,
+    pub third_party_embed_url: Option<str>,
+    pub utc_offset_minutes: i32,
+}
+
+pub fn default_client_context() -> ClientContext {
+    ClientContext {
+        hl: "en",
+        gl: "US",
+        visitor_data: .None,
+        signature_timestamp: .None,
+        po_token: .None,
+        third_party_embed_url: .None,
+        utc_offset_minutes: 0,
+    }
+}
+
+pub fn is_valid_video_id(raw: str) -> bool {
+    if raw.len() != 11 {
+        return false
+    }
+    for i in 0..11 {
+        let b = raw.byte(i)
+        let ok = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 45
+            || b == 95
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_byte(92)
+            out.push_byte(34)
+        } else if b == 92 {
+            out.push_byte(92)
+            out.push_byte(92)
+        } else if b == 8 {
+            out.push_byte(92)
+            out.push_byte(98)
+        } else if b == 12 {
+            out.push_byte(92)
+            out.push_byte(102)
+        } else if b == 10 {
+            out.push_byte(92)
+            out.push_byte(110)
+        } else if b == 13 {
+            out.push_byte(92)
+            out.push_byte(114)
+        } else if b == 9 {
+            out.push_byte(92)
+            out.push_byte(116)
+        } else if b < 32 {
+            let hex = "0123456789abcdef"
+            out.push_str("\\u00")
+            out.push_byte(hex.byte(((b >> 4) & 15).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
+}
+
+priv fn push_kv_str(mut out: std.bytes.Bytes, first: bool, key: str, value: str) {
+    if !first {
+        out.push_byte(44)
+    }
+    push_json_escaped(mut out, key)
+    out.push_byte(58)
+    push_json_escaped(mut out, value)
+}
+
+priv fn push_client_context_json(
+    mut out: std.bytes.Bytes,
+    ident: ClientIdentity,
+    ctx: ClientContext,
+) {
+    out.push_str(r#""context":{"client":{"#)
+    push_kv_str(mut out, true, "clientName", ident.client_name)
+    push_kv_str(mut out, false, "clientVersion", ident.client_version)
+    let hl = if ctx.hl.trim().is_empty() { ident.hl } else { ctx.hl }
+    let gl = if ctx.gl.trim().is_empty() { ident.gl } else { ctx.gl }
+    push_kv_str(mut out, false, "hl", hl)
+    push_kv_str(mut out, false, "gl", gl)
+    push_kv_str(mut out, false, "osName", ident.os_name)
+    push_kv_str(mut out, false, "osVersion", ident.os_version)
+    if !ident.device_model.is_empty() {
+        push_kv_str(mut out, false, "deviceModel", ident.device_model)
+    }
+    if !ident.client_screen.is_empty() {
+        push_kv_str(mut out, false, "clientScreen", ident.client_screen)
+    }
+    if ctx.visitor_data is .Some(vd) && !vd.is_empty() {
+        push_kv_str(mut out, false, "visitorData", vd)
+    }
+    if ctx.utc_offset_minutes != 0 {
+        out.push_str(r#","utcOffsetMinutes":"#)
+        out.push_i64(ctx.utc_offset_minutes.to_i64())
+    }
+    out.push_byte(125)
+    if ctx.third_party_embed_url is .Some(embed) && !embed.is_empty() {
+        out.push_str(r#","thirdParty":{"embedUrl":"#)
+        push_json_escaped(mut out, embed)
+        out.push_byte(125)
+    }
+    out.push_byte(125)
+}
+
+pub fn build_player_body(
+    id: preet_contract.InnerTubeClientId,
+    video_id: str,
+    ctx: ClientContext,
+) -> str fails { preet_contract.ParseErr } {
+    if !is_valid_video_id(video_id) {
+        fail preet_contract.ParseErr {
+            field: "videoId",
+            message: "videoId must be 11 base64url chars",
+        }
+    }
+    let ident = client_identity(id)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    push_client_context_json(mut out, ident, ctx)
+    out.push_str(r#","videoId":"#)
+    push_json_escaped(mut out, video_id)
+    out.push_str(r#","contentCheckOk":true,"racyCheckOk":true"#)
+    if ctx.signature_timestamp is .Some(sts) {
+        out.push_str(r#","playbackContext":{"contentPlaybackContext":{"html5Preference":"HTML5_PREF_WANTS","signatureTimestamp":"#)
+        out.push_u64(sts.to_u64())
+        out.push_str("}}")
+    }
+    if ctx.po_token is .Some(pot) && !pot.is_empty() {
+        out.push_str(r#","serviceIntegrityDimensions":{"poToken":"#)
+        push_json_escaped(mut out, pot)
+        out.push_byte(125)
+    }
+    out.push_byte(125)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn build_search_body(
+    id: preet_contract.InnerTubeClientId,
+    query: str,
+    params: Option<str>,
+    continuation: Option<str>,
+    ctx: ClientContext,
+) -> str {
+    let ident = client_identity(id)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    push_client_context_json(mut out, ident, ctx)
+    if continuation is .Some(tok) && !tok.is_empty() {
+        push_kv_str(mut out, false, "continuation", tok)
+    } else {
+        push_kv_str(mut out, false, "query", query)
+        if params is .Some(p) && !p.is_empty() {
+            push_kv_str(mut out, false, "params", p)
+        }
+    }
+    out.push_byte(125)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn build_browse_body(
+    id: preet_contract.InnerTubeClientId,
+    browse_id: str,
+    params: Option<str>,
+    continuation: Option<str>,
+    ctx: ClientContext,
+) -> str {
+    let ident = client_identity(id)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    push_client_context_json(mut out, ident, ctx)
+    if continuation is .Some(tok) && !tok.is_empty() {
+        push_kv_str(mut out, false, "continuation", tok)
+    } else {
+        push_kv_str(mut out, false, "browseId", browse_id)
+        if params is .Some(p) && !p.is_empty() {
+            push_kv_str(mut out, false, "params", p)
+        }
+    }
+    out.push_byte(125)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn build_next_body(
+    id: preet_contract.InnerTubeClientId,
+    video_id: Option<str>,
+    playlist_id: Option<str>,
+    params: Option<str>,
+    continuation: Option<str>,
+    ctx: ClientContext,
+) -> str {
+    let ident = client_identity(id)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    push_client_context_json(mut out, ident, ctx)
+    if continuation is .Some(tok) && !tok.is_empty() {
+        push_kv_str(mut out, false, "continuation", tok)
+    } else {
+        if video_id is .Some(vid) && !vid.is_empty() {
+            push_kv_str(mut out, false, "videoId", vid)
+        }
+        if playlist_id is .Some(pid) && !pid.is_empty() {
+            push_kv_str(mut out, false, "playlistId", pid)
+        }
+        if params is .Some(p) && !p.is_empty() {
+            push_kv_str(mut out, false, "params", p)
+        }
+        out.push_str(r#","enablePersistentPlaylistPanel":true,"isAudioOnly":true"#)
+    }
+    out.push_byte(125)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn build_suggestions_body(
+    id: preet_contract.InnerTubeClientId,
+    input: str,
+    ctx: ClientContext,
+) -> str {
+    let ident = client_identity(id)
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_byte(123)
+    push_client_context_json(mut out, ident, ctx)
+    push_kv_str(mut out, false, "input", input)
+    out.push_byte(125)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn build_target_video_body(
+    id: preet_contract.InnerTubeClientId,
+    video_id: str,
+    ctx: ClientContext,
+) -> str fails { preet_contract.ParseErr } {
+    if !is_valid_video_id(video_id) {
+        fail preet_contract.ParseErr {
+            field: "videoId",
+            message: "videoId must be 11 base64url chars",
+        }
+    }
+    let ident = client_identity(id)
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_byte(123)
+    push_client_context_json(mut out, ident, ctx)
+    out.push_str(r#","target":{"videoId":"#)
+    push_json_escaped(mut out, video_id)
+    out.push_str("}}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn build_subscribe_body(
+    id: preet_contract.InnerTubeClientId,
+    channel_id: str,
+    ctx: ClientContext,
+) -> str fails { preet_contract.ParseErr } {
+    if channel_id.trim().is_empty() {
+        fail preet_contract.ParseErr {
+            field: "channelId",
+            message: "channelId must be non-empty",
+        }
+    }
+    let ident = client_identity(id)
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_byte(123)
+    push_client_context_json(mut out, ident, ctx)
+    out.push_str(r#","channelIds":["#)
+    push_json_escaped(mut out, channel_id)
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn build_playlist_create_body(
+    id: preet_contract.InnerTubeClientId,
+    title: str,
+    description: str,
+    privacy_status: str,
+    video_ids: [str],
+    ctx: ClientContext,
+) -> str {
+    let ident = client_identity(id)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(123)
+    push_client_context_json(mut out, ident, ctx)
+    push_kv_str(mut out, false, "title", title)
+    push_kv_str(mut out, false, "description", description)
+    let privacy = if privacy_status == "PUBLIC" || privacy_status == "UNLISTED" {
+        privacy_status
+    } else {
+        "PRIVATE"
+    }
+    push_kv_str(mut out, false, "privacyStatus", privacy)
+    if video_ids.len() > 0 {
+        out.push_str(r#","videoIds":["#)
+        for i in 0..video_ids.len() {
+            if i > 0 {
+                out.push_byte(44)
+            }
+            push_json_escaped(mut out, video_ids[i])
+        }
+        out.push_byte(93)
+    }
+    out.push_byte(125)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
 }
 
 const REDACTED: str = "[REDACTED]"
@@ -43,56 +368,91 @@ pub fn client_identity(id: preet_contract.InnerTubeClientId) -> ClientIdentity {
         preet_contract.InnerTubeClientId.WebRemix => ClientIdentity {
             id,
             client_name: "WEB_REMIX",
+            client_name_id: 67,
             client_version: "1.20260101.01.00",
-            user_agent: "Mozilla/5.0 Preet/0.1",
+            user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            os_name: "Macintosh",
+            os_version: "10_15_7",
+            device_model: "",
+            client_screen: "WATCH",
             hl: "en",
             gl: "US",
         },
         preet_contract.InnerTubeClientId.Web => ClientIdentity {
             id,
             client_name: "WEB",
+            client_name_id: 1,
             client_version: "2.20260101.00.00",
-            user_agent: "Mozilla/5.0 Preet/0.1",
+            user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            os_name: "Macintosh",
+            os_version: "10_15_7",
+            device_model: "",
+            client_screen: "WATCH",
             hl: "en",
             gl: "US",
         },
         preet_contract.InnerTubeClientId.MWeb => ClientIdentity {
             id,
             client_name: "MWEB",
+            client_name_id: 2,
             client_version: "2.20260101.00.00",
-            user_agent: "Mozilla/5.0 Mobile Preet/0.1",
+            user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1",
+            os_name: "iPhone OS",
+            os_version: "18.3",
+            device_model: "iPhone",
+            client_screen: "WATCH",
             hl: "en",
             gl: "US",
         },
         preet_contract.InnerTubeClientId.VisionOs => ClientIdentity {
             id,
             client_name: "VISIONOS",
+            client_name_id: 101,
             client_version: "0.1",
-            user_agent: "com.google.ios.youtube/0.1",
+            user_agent: "com.google.ios.youtube/0.1 (AppleVisionPro; U; CPU visionOS 2_0 like Mac OS X)",
+            os_name: "visionOS",
+            os_version: "2.0",
+            device_model: "RealityDevice14,1",
+            client_screen: "WATCH",
             hl: "en",
             gl: "US",
         },
         preet_contract.InnerTubeClientId.AndroidVr => ClientIdentity {
             id,
             client_name: "ANDROID_VR",
+            client_name_id: 28,
             client_version: "1.60.19",
-            user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19",
+            user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            os_name: "Android",
+            os_version: "12L",
+            device_model: "Quest 3",
+            client_screen: "WATCH",
             hl: "en",
             gl: "US",
         },
         preet_contract.InnerTubeClientId.Ios => ClientIdentity {
             id,
             client_name: "IOS",
+            client_name_id: 5,
             client_version: "20.10.4",
-            user_agent: "com.google.ios.youtube/20.10.4",
+            user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+            os_name: "iPhone",
+            os_version: "18.3.2.22D82",
+            device_model: "iPhone16,2",
+            client_screen: "WATCH",
             hl: "en",
             gl: "US",
         },
         preet_contract.InnerTubeClientId.TvSimply => ClientIdentity {
             id,
             client_name: "TVHTML5_SIMPLY",
+            client_name_id: 85,
             client_version: "1.0",
-            user_agent: "Mozilla/5.0 Preet-TV/0.1",
+            user_agent: "Mozilla/5.0 (SMART-TV; LINUX; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 TV Safari/537.36",
+            os_name: "Tizen",
+            os_version: "7.0",
+            device_model: "SmartTV",
+            client_screen: "WATCH",
             hl: "en",
             gl: "US",
         },

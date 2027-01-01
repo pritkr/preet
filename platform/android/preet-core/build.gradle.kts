@@ -1,3 +1,5 @@
+import org.gradle.api.tasks.bundling.AbstractArchiveTask
+
 plugins {
     id("com.android.library")
     id("org.jetbrains.kotlin.android")
@@ -14,12 +16,14 @@ android {
 
         ndk {
             // Locked consensus waiver: Blood v0.0.22 emits arm64-v8a cdylib only.
+            abiFilters.clear()
             abiFilters += "arm64-v8a"
         }
 
         externalNativeBuild {
             cmake {
                 cFlags += listOf("-std=c11", "-Wall", "-Wextra", "-Werror")
+                abiFilters += "arm64-v8a"
             }
         }
     }
@@ -33,6 +37,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            isJniDebuggable = false
         }
     }
 
@@ -49,7 +54,20 @@ android {
         jniLibs {
             useLegacyPackaging = false
         }
+        resources {
+            excludes += listOf(
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/*.kotlin_module",
+            )
+        }
     }
+}
+
+// Deterministic archive output for reproducible release AAR builds.
+tasks.withType<AbstractArchiveTask>().configureEach {
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
 }
 
 dependencies {

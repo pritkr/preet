@@ -352,3 +352,200 @@ test "redact_token edge inputs never leak raw token bytes" {
     assert redact_token(marker_secret) == marker_secret
 }
 
+priv layer TokenMinter.ExpiresAt(token: str, expires_ms: u64): TokenMinter {
+    fn mint(key: PoKey, _now_ms: u64) -> PoTokenEntry fails { preet_contract.AuthErr } {
+        PoTokenEntry {
+            key: PoKey {
+                scope: key.scope,
+                client: key.client,
+                identity_hash: key.identity_hash,
+                video_id: match key.video_id {
+                    .Some(v) => .Some(v.clone()),
+                    .None => .None,
+                },
+            },
+            token: token.clone(),
+            expires_ms: expires_ms,
+        }
+    }
+}
+
+test "get_or_mint never caches zero-ttl, past, or exact-deadline tokens" {
+    let cache: PoTokenCache = new_cache()
+    let key: PoKey = mk_key(.Player, .WebRemix, 901, .Some("zero-ttl"))
+
+    provide { TokenMinter.Fixed("zero-ttl-token", 0) } {
+        let got: str = get_or_mint(mut cache, key, 1_000) catch {
+            preet_contract.AuthErr { .. } => "UNEXPECTED_ERR",
+        }
+        assert got == "zero-ttl-token"
+    }
+    assert cache_len(cache) == 0
+    assert get_valid(cache, key, 1_000) == .None
+
+    // A second call must re-mint rather than serve a stale zero-ttl entry.
+    provide { TokenMinter.Fixed("second-zero-token", 0) } {
+        let again: str = get_or_mint(mut cache, key, 1_000) catch {
+            preet_contract.AuthErr { .. } => "UNEXPECTED_ERR",
+        }
+        assert again == "second-zero-token"
+    }
+    assert cache_len(cache) == 0
+
+    // Deadline strictly in the past is returned but never cached.
+    provide { TokenMinter.ExpiresAt("past-token", 999) } {
+        let got_past: str = get_or_mint(mut cache, key, 1_000) catch {
+            preet_contract.AuthErr { .. } => "UNEXPECTED_ERR",
+        }
+        assert got_past == "past-token"
+    }
+    assert cache_len(cache) == 0
+
+    // Exact deadline (expires_ms == now_ms) is not cached either.
+    provide { TokenMinter.ExpiresAt("edge-token", 1_000) } {
+        let got_edge: str = get_or_mint(mut cache, key, 1_000) catch {
+            preet_contract.AuthErr { .. } => "UNEXPECTED_ERR",
+        }
+        assert got_edge == "edge-token"
+    }
+    assert cache_len(cache) == 0
+    assert get_valid(cache, key, 0) == .None
+    assert prune_expired(mut cache, 0) == 0
+}
+
+test "get_or_mint refreshes at exact expiry boundary and replaces stale entry" {
+    let cache: PoTokenCache = new_cache()
+    let key: PoKey = mk_key(.Gvs, .WebRemix, 902, .Some("refresh-vid"))
+
+    provide { TokenMinter.Fixed("first-token", 4_000) } {
+        let first: str = get_or_mint(mut cache, key, 1_000) catch {
+            preet_contract.AuthErr { .. } => "UNEXPECTED_ERR",
+        }
+        assert first == "first-token"
+    }
+    assert cache_len(cache) == 1
+
+    provide { TokenMinter.Unavailable } {
+        // Cached for one millisecond before the deadline.
+        let cached_before: str = get_or_mint(mut cache, key, 4_999) catch {
+            preet_contract.AuthErr { .. } => "UNEXPECTED_ERR",
+        }
+        assert cached_before == "first-token"
+
+        // Exactly at the deadline the cache miss surfaces minter failure.
+        let expired: bool = try {
+            let _ = get_or_mint(mut cache, key, 5_000)?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, .. } => kind == .VaultUnavailable,
+        }
+        assert expired
+    }
+
+    // At the deadline a working minter refreshes and overwrites in place.
+    provide { TokenMinter.Fixed("refreshed-token", 4_000) } {
+        let refreshed: str = get_or_mint(mut cache, key, 5_000) catch {
+            preet_contract.AuthErr { .. } => "UNEXPECTED_ERR",
+        }
+        assert refreshed == "refreshed-token"
+    }
+    assert cache_len(cache) == 1
+    assert get_valid(cache, key, 5_000) == .Some("refreshed-token")
+    assert get_valid(cache, key, 8_999) == .Some("refreshed-token")
+    assert get_valid(cache, key, 9_000) == .None
+
+    // The refreshed token expires at 9_000; the old 5_000 deadline cannot resurrect.
+    provide { TokenMinter.Unavailable } {
+        let old_gone: bool = try {
+            let _ = get_or_mint(mut cache, key, 9_000)?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, .. } => kind == .VaultUnavailable,
+        }
+        assert old_gone
+    }
+    assert cache_len(cache) == 1
+    assert prune_expired(mut cache, 8_999) == 0
+    assert prune_expired(mut cache, 9_000) == 1
+    assert cache_len(cache) == 0
+}
+
+test "cache handles u64 MAX deadlines and clock without overflow traps" {
+    let key: PoKey = mk_key(.Subs, .MWeb, 903, .Some("max-ttl"))
+    let cache: PoTokenCache = new_cache()
+    insert(mut cache, move mk_key(.Subs, .MWeb, 903, .Some("max-ttl")), "max-token", std.u64.MAX)
+    assert get_valid(cache, key, 0) == .Some("max-token")
+    assert get_valid(cache, key, std.u64.MAX - 1) == .Some("max-token")
+    assert get_valid(cache, key, std.u64.MAX) == .None
+    assert prune_expired(mut cache, std.u64.MAX - 1) == 0
+    assert cache_len(cache) == 1
+    assert prune_expired(mut cache, std.u64.MAX) == 1
+    assert cache_len(cache) == 0
+
+    let zero_cache: PoTokenCache = new_cache()
+    insert(mut zero_cache, move mk_key(.Subs, .MWeb, 903, .Some("zero-exp")), "zero-expiration-token", 0)
+    assert cache_len(zero_cache) == 1
+    assert get_valid(zero_cache, key, 0) == .None
+    assert get_valid(zero_cache, key, 1) == .None
+    assert prune_expired(mut zero_cache, 0) == 1
+    assert cache_len(zero_cache) == 0
+
+    // Mint path with the maximum deadline caches and serves until MAX - 1.
+    let mint_cache: PoTokenCache = new_cache()
+    let mint_key: PoKey = mk_key(.Gvs, .Ios, 904, .Some("max-mint"))
+    provide { TokenMinter.ExpiresAt("max-mint-token", std.u64.MAX) } {
+        let got: str = get_or_mint(mut mint_cache, mint_key, 0) catch {
+            preet_contract.AuthErr { .. } => "UNEXPECTED_ERR",
+        }
+        assert got == "max-mint-token"
+    }
+    assert cache_len(mint_cache) == 1
+    assert get_valid(mint_cache, mint_key, 0) == .Some("max-mint-token")
+    assert get_valid(mint_cache, mint_key, std.u64.MAX - 1) == .Some("max-mint-token")
+    assert get_valid(mint_cache, mint_key, std.u64.MAX) == .None
+
+    provide { TokenMinter.Unavailable } {
+        let rejected_at_max: bool = try {
+            let _ = get_or_mint(mut mint_cache, mint_key, std.u64.MAX)?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, .. } => kind == .VaultUnavailable,
+        }
+        assert rejected_at_max
+    }
+}
+
+test "whitespace-only tokens are ignored on insert and expired mint evicts stale entry" {
+    let cache: PoTokenCache = new_cache()
+    let key: PoKey = mk_key(.Gvs, .WebRemix, 905, .Some("ws-vid"))
+    insert(mut cache, move mk_key(.Gvs, .WebRemix, 905, .Some("ws-vid")), "valid-tok", 5_000)
+
+    // Whitespace-only insert must not overwrite a live entry or grow the cache.
+    insert(mut cache, move mk_key(.Gvs, .WebRemix, 905, .Some("ws-vid")), "   \t\n  ", 9_000)
+    assert cache_len(cache) == 1
+    assert get_valid(cache, key, 1_000) == .Some("valid-tok")
+
+    // Whitespace-only minted token is rejected with AuthErr.
+    provide { TokenMinter.Fixed("  \t ", 4_000) } {
+        let rejected: bool = try {
+            let _ = get_or_mint(mut cache, mk_key(.Gvs, .WebRemix, 905, .Some("ws-miss")), 1_000)?
+            false
+        } catch {
+            preet_contract.AuthErr { .. } => true,
+        }
+        assert rejected
+    }
+    assert cache_len(cache) == 1
+
+    // At expiry, if the minter returns an already-expired token, the stale entry is evicted
+    // so a subsequent backwards clock step cannot resurrect it.
+    provide { TokenMinter.ExpiresAt("expired-refresh", 5_000) } {
+        let got: str = get_or_mint(mut cache, key, 5_000) catch {
+            preet_contract.AuthErr { .. } => "UNEXPECTED_ERR",
+        }
+        assert got == "expired-refresh"
+    }
+    assert cache_len(cache) == 0
+    assert get_valid(cache, key, 1_000) == .None
+}
+

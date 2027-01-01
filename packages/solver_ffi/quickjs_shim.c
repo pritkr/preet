@@ -76,6 +76,9 @@ static int preet_qjs_monotonic_ms(uint64_t *out_ms) {
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return -1;
     }
+    if (ts.tv_sec < 0) {
+        return -1;
+    }
     *out_ms = (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
     return 0;
 }
@@ -165,6 +168,9 @@ preet_qjs_status preet_qjs_set_phase(preet_qjs_vm *vm, int is_preprocess) {
     if (vm == NULL) {
         return PREET_QJS_ERR_INVALID_ARG;
     }
+    if (is_preprocess != 0 && is_preprocess != 1) {
+        return PREET_QJS_ERR_INVALID_ARG;
+    }
     if (is_preprocess) {
         vm->heap_limit_bytes = vm->cfg.heap_preprocess_bytes;
         vm->stack_limit_bytes = vm->cfg.stack_preprocess_bytes;
@@ -240,13 +246,13 @@ preet_qjs_status preet_qjs_eval_jsc(
         return PREET_QJS_ERR_INVALID_ARG;
     }
 
-    vm->last_used_ms = now_ms;
-
-#ifdef PREET_HAS_QUICKJS
-    if (bundle_len == SIZE_MAX) {
+    if (bundle_len > PREET_QJS_MAX_BUNDLE_BYTES || request_len > PREET_QJS_MAX_REQUEST_BYTES) {
         return PREET_QJS_ERR_INVALID_ARG;
     }
 
+    vm->last_used_ms = now_ms;
+
+#ifdef PREET_HAS_QUICKJS
     preet_qjs_status init_status = preet_qjs_ensure_runtime(vm);
     if (init_status != PREET_QJS_OK) {
         return init_status;
@@ -265,7 +271,10 @@ preet_qjs_status preet_qjs_eval_jsc(
         free(bundle_buf);
         return PREET_QJS_ERR_VM_FAILED;
     }
-    vm->deadline_ms = start_ms + (uint64_t)vm->active_watchdog_ms;
+    {
+        uint64_t watchdog_ms = (uint64_t)vm->active_watchdog_ms;
+        vm->deadline_ms = (start_ms > UINT64_MAX - watchdog_ms) ? UINT64_MAX : (start_ms + watchdog_ms);
+    }
 
     JSValue val = JS_Eval(vm->ctx, bundle_buf, bundle_len, "yt.solver.lib.min.js", JS_EVAL_TYPE_GLOBAL);
     free(bundle_buf);
@@ -300,6 +309,20 @@ preet_qjs_status preet_qjs_eval_jsc(
     }
 
     JSValue arg = JS_NewStringLen(vm->ctx, request_json, request_len);
+    if (JS_IsException(arg)) {
+        JSValue exc = JS_GetException(vm->ctx);
+        int is_oom = preet_qjs_is_oom_exception(vm->ctx, exc);
+        JS_FreeValue(vm->ctx, exc);
+        JS_FreeValue(vm->ctx, arg);
+        JS_FreeValue(vm->ctx, jsc_fn);
+        JS_FreeValue(vm->ctx, global);
+        vm->deadline_ms = 0;
+        if (is_oom) {
+            preet_qjs_teardown_runtime(vm);
+            return PREET_QJS_ERR_HEAP_EXCEEDED;
+        }
+        return PREET_QJS_ERR_VM_FAILED;
+    }
     JSValue res = JS_Call(vm->ctx, jsc_fn, global, 1, &arg);
     JS_FreeValue(vm->ctx, arg);
     JS_FreeValue(vm->ctx, jsc_fn);
@@ -330,6 +353,13 @@ preet_qjs_status preet_qjs_eval_jsc(
     vm->deadline_ms = 0;
 
     if (str == NULL) {
+        JSValue exc = JS_GetException(vm->ctx);
+        int is_oom = !JS_IsNull(exc) && preet_qjs_is_oom_exception(vm->ctx, exc);
+        JS_FreeValue(vm->ctx, exc);
+        if (is_oom) {
+            preet_qjs_teardown_runtime(vm);
+            return PREET_QJS_ERR_HEAP_EXCEEDED;
+        }
         return PREET_QJS_ERR_VM_FAILED;
     }
     if (str_len >= out_cap) {

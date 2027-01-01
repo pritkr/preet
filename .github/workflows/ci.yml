@@ -31,6 +31,15 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
+      - name: Install NSH 0.10.0 (official installer, pinned + checksum-verified)
+        run: |
+          set -euo pipefail
+          curl -fsSL https://nsh.dev/install.sh -o /tmp/nsh-install.sh
+          NSH_VERSION=v0.10.0 sh /tmp/nsh-install.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/nsh" --version | tee /tmp/nsh-version.txt
+          grep -F "nsh 0.10.0" /tmp/nsh-version.txt
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -56,6 +65,13 @@ jobs:
 
       - name: NSH Rust bridge tests
         run: cargo test --manifest-path clients/nsh_bridge/Cargo.toml
+
+      - name: NSH desktop guard and build (nsh 0.10.0)
+        run: |
+          set -euo pipefail
+          nsh --version
+          bun run tools/check_nsh_desktop.ts
+          nsh build clients/nsh_desktop/NativeApp.tsx
 
       - name: Bun test suite and 8 standalone guards
         run: |

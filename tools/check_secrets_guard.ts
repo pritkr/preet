@@ -5,7 +5,7 @@ import { extname, join } from "node:path";
 export const SECRET_KINDS = ["private_key", "google_api_key", "github_token"] as const;
 export type SecretKind = (typeof SECRET_KINDS)[number];
 
-export const SOURCE_EXTENSIONS = new Set([".blood", ".rs", ".kt", ".c", ".h", ".ts", ".json"]);
+export const SOURCE_EXTENSIONS = new Set([".blood", ".rs", ".kt", ".c", ".h", ".ts", ".tsx", ".json"]);
 export const IGNORED_DIRS = new Set(["target", ".git", "node_modules", ".blood"]);
 export const SOURCE_ROOTS = ["apps", "clients", "packages", "platform", "config"];
 

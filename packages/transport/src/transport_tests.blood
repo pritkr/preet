@@ -768,3 +768,390 @@ test "classify_http_stream_failure and is_anonymous_one_mib_gate cover 1 MiB bou
     assert !c_err.message.contains("cookie")
 }
 
+
+test "validate_content_range_for_request and plan_retry_range handle chunks and inverted ranges" {
+    let req: ByteRange = ByteRange { start: 100, end_inclusive: 199 }
+    let valid = try {
+        validate_content_range_for_request(req, ContentRange { start: 100, end_inclusive: 199, total: .Some(1000) })?
+        validate_content_range_for_request(req, ContentRange { start: 100, end_inclusive: 150, total: .Some(1000) })?
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert valid
+
+    let wrong_start = try {
+        validate_content_range_for_request(req, ContentRange { start: 101, end_inclusive: 199, total: .Some(1000) })?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .RangeRejected,
+    }
+    assert wrong_start
+
+    let too_long = try {
+        validate_content_range_for_request(req, ContentRange { start: 100, end_inclusive: 200, total: .Some(1000) })?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .RangeRejected,
+    }
+    assert too_long
+
+    let zero_len = try {
+        let next: Option<ByteRange> = plan_retry_range(req, 0)?
+        match next {
+            .Some(r) => {
+                assert r.start == 100 && r.end_inclusive == 199
+                true
+            },
+            .None => false,
+        }
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert zero_len
+
+    let partial = try {
+        let next: Option<ByteRange> = plan_retry_range(req, 50)?
+        match next {
+            .Some(r) => {
+                assert r.start == 150 && r.end_inclusive == 199
+                true
+            },
+            .None => false,
+        }
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert partial
+
+    let complete = try {
+        let next: Option<ByteRange> = plan_retry_range(req, 100)?
+        next.is_none()
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert complete
+
+    let over = try {
+        let next: Option<ByteRange> = plan_retry_range(req, 250)?
+        next.is_none()
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert over
+
+    let inverted = try {
+        let _ = plan_retry_range(ByteRange { start: 10, end_inclusive: 5 }, 1)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .RangeRejected,
+    }
+    assert inverted
+
+    let overflow_len = try {
+        let _ = plan_retry_range(ByteRange { start: 0, end_inclusive: std.u64.MAX }, 1)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .RangeRejected,
+    }
+    assert overflow_len
+}
+
+test "sabr_reset_for_seek and sabr_validate_part_payload guard boundaries and overflow" {
+    let seek_ok = try {
+        let s0: SabrState = sabr_init(.Some(1000))
+        let s1: SabrState = sabr_advance(s0, 200, false)?
+        let s2: SabrState = sabr_reset_for_seek(s1, 500)?
+        assert s2.seq == 2 && s2.byte_offset == 500 && !s2.eof
+        match s2.total_bytes {
+            .Some(t) => assert t == 1000,
+            .None => assert false,
+        }
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert seek_ok
+
+    let seek_past = try {
+        let s0: SabrState = sabr_init(.Some(1000))
+        let _ = sabr_reset_for_seek(s0, 1000)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .RangeRejected,
+    }
+    assert seek_past
+
+    let seek_unknown_total = try {
+        let s0: SabrState = sabr_init(.None)
+        let s1: SabrState = sabr_reset_for_seek(s0, std.u64.MAX - 1)?
+        assert s1.byte_offset == std.u64.MAX - 1 && !s1.eof
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert seek_unknown_total
+
+    let seq_overflow = try {
+        let s0: SabrState = SabrState {
+            seq: std.u64.MAX,
+            byte_offset: 0,
+            total_bytes: .Some(1000),
+            eof: false,
+        }
+        let _ = sabr_reset_for_seek(s0, 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert seq_overflow
+
+    let advance_seq_overflow = try {
+        let s0: SabrState = SabrState {
+            seq: std.u64.MAX,
+            byte_offset: 0,
+            total_bytes: .Some(1000),
+            eof: false,
+        }
+        let _ = sabr_advance(s0, 1, false)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert advance_seq_overflow
+
+    let payload_exact = try {
+        let hdr: UmpPartHeader = parse_ump_part_header([0x14, 0x03, 65, 66, 67], 0)?
+        sabr_validate_part_payload(hdr, [0x14, 0x03, 65, 66, 67], 0)?
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert payload_exact
+
+    let payload_truncated = try {
+        let hdr: UmpPartHeader = parse_ump_part_header([0x14, 0x03, 65, 66, 67], 0)?
+        sabr_validate_part_payload(hdr, [0x14, 0x03, 65, 66], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert payload_truncated
+
+    let payload_trunc_header = try {
+        let hdr: UmpPartHeader = UmpPartHeader {
+            part_type: 20,
+            size: 3,
+            header_len: 5,
+        }
+        sabr_validate_part_payload(hdr, [0x14, 0x03], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert payload_trunc_header
+
+    let payload_offset_overflow = try {
+        let hdr: UmpPartHeader = UmpPartHeader {
+            part_type: 20,
+            size: 0,
+            header_len: 2,
+        }
+        sabr_validate_part_payload(hdr, [0x14, 0x00], std.u64.MAX)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert payload_offset_overflow
+}
+
+test "stream session mark_expired, refresh_url, and record_chunk transitions" {
+    let s0 = stream_session_init(.DirectRange, 1000)
+    let recorded = try {
+        let s1 = stream_session_record_chunk(s0, 400)?
+        assert s1.byte_offset == 400 && s1.chunks_fetched == 1 && !s1.eof
+        let s2 = stream_session_mark_expired(s1)
+        assert s2.session_expired && s2.byte_offset == 400
+        let s3 = stream_session_refresh_url(s2, 2000)?
+        assert !s3.session_expired && !s3.eof && s3.byte_offset == 400
+        assert s3.discontinuity_id == 1 && s3.total_bytes == 2000
+        let s4 = stream_session_refresh_url(s3, 200)?
+        assert s4.byte_offset == 0 && s4.discontinuity_id == 2 && s4.total_bytes == 200
+        let s5 = stream_session_record_chunk(s4, 150)?
+        assert s5.byte_offset == 150 && !s5.eof
+        let s6 = stream_session_record_chunk(s5, 500)?
+        assert s6.byte_offset == 200 && s6.eof
+        let s7 = stream_session_record_chunk(s6, 0)?
+        assert s7.byte_offset == 200 && s7.eof
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert recorded
+
+    let cancelled = stream_session_cancel(s0)
+    let refresh_cancelled = try {
+        let _ = stream_session_refresh_url(cancelled, 500)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .Forbidden,
+    }
+    assert refresh_cancelled
+
+    let zero_total = try {
+        let _ = stream_session_refresh_url(s0, 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .RangeRejected,
+    }
+    assert zero_total
+
+    let zero_chunk = try {
+        let _ = stream_session_record_chunk(s0, 0)?
+        false
+    } catch {
+        TransportErr { kind, message, .. } => kind == .IoFailed && message == "zero-length stream chunk",
+    }
+    assert zero_chunk
+
+    let expired_chunk = try {
+        let s1 = stream_session_mark_expired(s0)
+        let _ = stream_session_record_chunk(s1, 10)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .Forbidden,
+    }
+    assert expired_chunk
+
+    let cancelled_chunk = try {
+        let _ = stream_session_record_chunk(cancelled, 10)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .Forbidden,
+    }
+    assert cancelled_chunk
+
+    let seek_discontinuity_overflow = try {
+        let s_max = StreamSessionState {
+            kind: .DirectRange,
+            total_bytes: 1000,
+            byte_offset: 0,
+            discontinuity_id: std.u64.MAX,
+            chunks_fetched: 0,
+            cancelled: false,
+            session_expired: false,
+            eof: false,
+        }
+        let _ = stream_session_seek(s_max, 10)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .IoFailed,
+    }
+    assert seek_discontinuity_overflow
+
+    let next_chunk_counter_overflow = try {
+        let s_max = StreamSessionState {
+            kind: .DirectRange,
+            total_bytes: 1000,
+            byte_offset: 0,
+            discontinuity_id: 0,
+            chunks_fetched: std.u64.MAX,
+            cancelled: false,
+            session_expired: false,
+            eof: false,
+        }
+        let _ = stream_session_next_chunk(s_max, 64)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .IoFailed,
+    }
+    assert next_chunk_counter_overflow
+}
+
+test "validate_content_range_for_request rejects inverted and out-of-total ranges" {
+    let req: ByteRange = ByteRange { start: 100, end_inclusive: 199 }
+    let inverted_resp = try {
+        validate_content_range_for_request(req, ContentRange { start: 100, end_inclusive: 50, total: .Some(1000) })?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .RangeRejected,
+    }
+    assert inverted_resp
+
+    let inverted_req = try {
+        validate_content_range_for_request(
+            ByteRange { start: 200, end_inclusive: 100 },
+            ContentRange { start: 200, end_inclusive: 200, total: .Some(1000) },
+        )?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .RangeRejected,
+    }
+    assert inverted_req
+
+    let past_total = try {
+        validate_content_range_for_request(req, ContentRange { start: 100, end_inclusive: 199, total: .Some(150) })?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .RangeRejected,
+    }
+    assert past_total
+
+    let zero_total = try {
+        validate_content_range_for_request(req, ContentRange { start: 100, end_inclusive: 100, total: .Some(0) })?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .RangeRejected,
+    }
+    assert zero_total
+}
+
+test "decode_varint exact u64/u32 maxima and 10-byte continuation truncation" {
+    let u64_max_ok = try {
+        let v: VarintDecoded = decode_varint_u64(
+            [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01],
+            0,
+        )?
+        assert v.value == std.u64.MAX && v.bytes_read == 10
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert u64_max_ok
+
+    let u32_max_ok = try {
+        let v: VarintDecoded = decode_varint_u32([0xFF, 0xFF, 0xFF, 0xFF, 0x0F], 0)?
+        assert v.value == std.u32.MAX.to_u64() && v.bytes_read == 5
+        true
+    } catch {
+        TransportErr { .. } => false,
+    }
+    assert u32_max_ok
+
+    let ten_byte_continuation = try {
+        let _ = decode_varint_u64(
+            [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x80],
+            0,
+        )?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert ten_byte_continuation
+
+    let six_byte_u32_zero_pad = try {
+        let _ = decode_varint_u32([0x80, 0x80, 0x80, 0x80, 0x80, 0x00], 0)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert six_byte_u32_zero_pad
+
+    let max_offset = try {
+        let _ = parse_ump_part_header([0x01, 0x01], std.u64.MAX)?
+        false
+    } catch {
+        TransportErr { kind, .. } => kind == .SabrRequired,
+    }
+    assert max_offset
+}

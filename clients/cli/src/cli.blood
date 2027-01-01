@@ -164,6 +164,86 @@ priv fn parse_u64_strict(raw: str, field: str) -> u64 fails { preet_contract.Par
     }
 }
 
+/// Clamps a requested volume percentage to the 0..=200% limiter range.
+pub fn clamp_volume_pct(pct: u16) -> u16 {
+    if pct > MAX_VOLUME_PCT {
+        MAX_VOLUME_PCT
+    } else {
+        pct
+    }
+}
+
+/// True when the clamped volume sits in the boosted >100% range (limiter path).
+pub fn is_volume_boosted(pct: u16) -> bool {
+    clamp_volume_pct(pct) > 100
+}
+
+/// Formats a 0..=200% volume readout; >100% carries an explicit boost marker.
+pub fn format_volume_readout(pct: u16, muted: bool) -> str {
+    if muted {
+        return "Muted"
+    }
+    let clamped = clamp_volume_pct(pct)
+    if clamped > 100 {
+        "${clamped}% boost"
+    } else {
+        "${clamped}%"
+    }
+}
+
+/// Converts a linear requested volume (0.0..=2.0) to a clamped 0..=200% readout.
+pub fn volume_pct_from_requested(requested: f32) -> u16 {
+    if requested != requested {
+        return 100
+    }
+    let raw = requested * 100.0
+    if raw < 0.0 {
+        return MIN_VOLUME_PCT
+    }
+    if raw > MAX_VOLUME_PCT.to_f32() {
+        return MAX_VOLUME_PCT
+    }
+    let rounded = (raw + 0.5).to_u64()
+    if rounded > MAX_VOLUME_PCT.to_u64() {
+        MAX_VOLUME_PCT
+    } else {
+        rounded.to_u16()
+    }
+}
+
+/// Formats remaining sleep-timer time as m:ss (h:mm:ss past an hour).
+/// Empty for inactive (0 ms); "End of track" when end_of_track is set.
+pub fn format_sleep_timer_remaining(remaining_ms: u64, end_of_track: bool) -> str {
+    if end_of_track {
+        return "End of track"
+    }
+    if remaining_ms == 0 {
+        return ""
+    }
+    let extra = if remaining_ms % 1000 > 0 { 1 } else { 0 }
+    let total_seconds = remaining_ms / 1000 + extra
+    let hours = total_seconds / 3600
+    let minutes = (total_seconds % 3600) / 60
+    let seconds = total_seconds % 60
+    let seconds_label = if seconds < 10 { "0${seconds}" } else { "${seconds}" }
+    if hours > 0 {
+        let minutes_label = if minutes < 10 { "0${minutes}" } else { "${minutes}" }
+        "${hours}:${minutes_label}:${seconds_label}"
+    } else {
+        "${minutes}:${seconds_label}"
+    }
+}
+
+/// Status-bar sleep timer indicator; empty when no timer is active.
+pub fn format_sleep_timer_indicator(remaining_ms: u64, end_of_track: bool) -> str {
+    let formatted = format_sleep_timer_remaining(remaining_ms, end_of_track)
+    if formatted.is_empty() {
+        ""
+    } else {
+        "sleep timer: ${formatted}"
+    }
+}
+
 priv fn parse_volume_pct(raw: str) -> u16 fails { preet_contract.ParseErr } {
     let val = parse_u64_strict(raw, "volume")?
     if val < MIN_VOLUME_PCT.to_u64() || val > MAX_VOLUME_PCT.to_u64() {
@@ -609,6 +689,11 @@ pub fn format_json_response(ok: bool, code: u8, message: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "{\"schema_version\": 1, \"ok\": false, \"exit_code\": 1, \"message\": \"[redacted]\"}" }
 }
 
+/// Formats a parse/runtime error into the stable schema_version 1 JSON envelope.
+pub fn format_json_error(err: preet_contract.ParseErr) -> str {
+    format_json_response(false, exit_code_for_error(err), format_parse_error(err))
+}
+
 pub fn format_parse_error(err: preet_contract.ParseErr) -> str {
     if contains_secret_marker(err.message) || contains_secret_marker(err.field) {
         return "error: invalid argument [redacted]"
@@ -819,7 +904,7 @@ pub fn dispatch(cmd: CliCommand) -> str needs { DaemonClient } fails { preet_con
 }
 
 pub fn format_help() -> str {
-    "preet ${CLI_VERSION} — thin CLI for preetd\n\nCommands:\n  play                                Resume playback\n  pause                               Pause playback\n  toggle                              Toggle play/pause\n  next                                Next track\n  prev                                Previous track\n  seek <ms>                           Seek to position in milliseconds\n  volume <0..200>                     Set volume percent (0-200% limiter range)\n  status                              Show current player status\n  --show-source                       Show resolved playback source metadata\n  -i <json>                           Replay captured JSON offline\n  probe                               Probe daemon transport and capabilities\n  import --preview <payload>          Preview OPML/NewPipe import plan (N33)\n  import apply <id> <hash> <payload>  Commit immutable OPML/NewPipe import plan\n  update [status]                     Show updater channel, policy, and phase\n  update channel <stable|nightly>     Set update release channel\n  update policy <auto|manual-only>    Set update check policy (preserves channel)\n  queue [list]                        List queued tracks\n  queue clear                         Clear playback queue\n  theme [list]                        List built-in and community themes\n  theme get                           Show active theme\n  theme set <id>                      Set active theme\n  theme palette <p>                   Override editorial palette\n  version                             Show CLI version\n  help                                Show this help"
+    "preet ${CLI_VERSION} — thin CLI for preetd\n\nCommands:\n  play                                Resume playback\n  pause                               Pause playback\n  toggle                              Toggle play/pause\n  next                                Next track\n  prev                                Previous track\n  seek <ms>                           Seek to position in milliseconds\n  volume <0..200>                     Set volume percent (0-200% limiter range)\n  status                              Show current player status\n  --json                              Emit schema_version 1 JSON envelope on stdout\n  --show-source                       Show resolved playback source metadata\n  -i <json>                           Replay captured JSON offline\n  probe                               Probe daemon transport and capabilities\n  import --preview <payload>          Preview OPML/NewPipe import plan (N33)\n  import apply <id> <hash> <payload>  Commit immutable OPML/NewPipe import plan\n  update [status]                     Show updater channel, policy, and phase\n  update channel <stable|nightly>     Set update release channel\n  update policy <auto|manual-only>    Set update check policy (preserves channel)\n  queue [list]                        List queued tracks\n  queue clear                         Clear playback queue\n  theme [list]                        List built-in and community themes\n  theme get                           Show active theme\n  theme set <id>                      Set active theme\n  theme palette <p>                   Override editorial palette\n  version                             Show CLI version\n  help                                Show this help"
 }
 
 priv fn status_label(status: preet_contract.PlayerStatus) -> str {
@@ -842,15 +927,8 @@ priv fn repeat_label(mode: preet_contract.RepeatMode) -> str {
 
 pub fn format_status_summary(state: preet_contract.PlayerState, queue_len: u64) -> str {
     let status = status_label(state.status)
-    let raw_pct = state.requested_volume * 100.0
-    let clamped_pct = if raw_pct < 0.0 {
-        0.0
-    } else if raw_pct > MAX_VOLUME_PCT.to_f32() {
-        MAX_VOLUME_PCT.to_f32()
-    } else {
-        raw_pct
-    }
-    let vol_pct = (clamped_pct + 0.5).to_u64()
+    let vol_pct = volume_pct_from_requested(state.requested_volume)
+    let boost_suffix = if is_volume_boosted(vol_pct) { " boost" } else { "" }
     let mute_suffix = if state.muted { " (muted)" } else { "" }
     let track_part = match state.current_track_id {
         .Some(id) => " | track ${id}",
@@ -858,5 +936,5 @@ pub fn format_status_summary(state: preet_contract.PlayerState, queue_len: u64) 
     }
     let repeat = repeat_label(state.repeat)
     let shuffle = if state.shuffle { "on" } else { "off" }
-    "status: ${status}${track_part} | volume ${vol_pct}%${mute_suffix} | repeat ${repeat} | shuffle ${shuffle} | queue ${queue_len}"
+    "status: ${status}${track_part} | volume ${vol_pct}%${boost_suffix}${mute_suffix} | repeat ${repeat} | shuffle ${shuffle} | queue ${queue_len}"
 }

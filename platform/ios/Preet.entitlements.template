@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Preet iOS entitlements template (bundle ID: dev.preet.music).
+
+  Notes:
+  - Background audio is declared via UIBackgroundModes ("audio") in Info.plist.template
+    and activated at runtime via AVAudioSession.setCategory(.playback, mode: .default).
+  - Keep this template least-privilege. Replace $(AppIdentifierPrefix) only during
+    Xcode archive signing; never commit provisioning profiles or private keys.
+-->
+<plist version="1.0">
+<dict>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)dev.preet.music</string>
+	</array>
+	<key>com.apple.developer.associated-domains</key>
+	<array/>
+	<key>get-task-allow</key>
+	<false/>
+</dict>
+</plist>

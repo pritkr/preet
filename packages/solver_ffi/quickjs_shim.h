@@ -23,6 +23,10 @@ extern "C" {
 /* Idle teardown window: */
 #define PREET_QJS_IDLE_TEARDOWN_MS              (20000u)      /* 20 s    */
 
+/* Hard input safety caps (rejected before any allocation/copy). */
+#define PREET_QJS_MAX_BUNDLE_BYTES              (16777216u)   /* 16 MiB  */
+#define PREET_QJS_MAX_REQUEST_BYTES             (1048576u)    /* 1 MiB   */
+
 /* Platform-selected defaults and compatibility aliases. */
 #ifdef __ANDROID__
 #define PREET_QJS_HEAP_PREPROCESS_BYTES PREET_QJS_PREPROCESS_HEAP_ANDROID_BYTES

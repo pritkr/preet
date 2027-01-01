@@ -1,327 +1,489 @@
 import { describe, expect, it } from "bun:test";
+import type { ProgressSnapshot } from "../model/v1_contracts";
 import {
-  AMBIENT_INTERVAL_MS,
-  PLAYHEAD_INTERVAL_MS,
+  createProgressBus,
+  displayPositionMs,
   ProgressBus,
-  SEEK_SUPPRESS_TIMEOUT_MS,
-  type ProgressBusScheduler,
-  type ProgressSnapshot,
+  SEEK_SETTLE_MS,
+  UI_PROGRESS_THROTTLE_MS,
 } from "./progress_bus";
 
-interface FakeRafScheduler {
-  scheduler: ProgressBusScheduler;
-  advance(ms: number): void;
-  stepFrames(count: number, stepMs: number): void;
-  activeCount(): number;
-  cancelCount(): number;
-  now(): number;
-}
+describe("progress_bus", () => {
+  it("publishes clamped, non-negative polls and ignores non-finite values", () => {
+    const bus = createProgressBus();
+    bus.publishPoll(1200.4, 180000);
+    expect(bus.getSnapshot()).toMatchObject({ positionMs: 1200, durationMs: 180000 });
 
-function createFakeRafScheduler(initialNow = 1000): FakeRafScheduler {
-  let currentNow = initialNow;
-  let nextHandle = 1;
-  const callbacks = new Map<number, (ts: number) => void>();
-  let cancels = 0;
+    bus.publishPoll(-500, 180000, 0);
+    expect(bus.getSnapshot().positionMs).toBe(0);
 
-  const scheduler: ProgressBusScheduler = {
-    hasRaf: true,
-    requestFrame(cb) {
-      const id = nextHandle++;
-      callbacks.set(id, cb);
-      return id;
-    },
-    cancelFrame(handle) {
-      if (callbacks.delete(handle as number)) {
-        cancels += 1;
-      }
-    },
-  };
+    bus.publishPoll(5000, undefined, 0);
+    expect(bus.getSnapshot().durationMs).toBe(180000);
 
-  return {
-    scheduler,
-    now: () => currentNow,
-    activeCount: () => callbacks.size,
-    cancelCount: () => cancels,
-    advance(ms: number) {
-      currentNow += ms;
-    },
-    stepFrames(count: number, stepMs: number) {
-      for (let i = 0; i < count; i++) {
-        currentNow += stepMs;
-        const pending = Array.from(callbacks.entries());
-        callbacks.clear();
-        for (const [, cb] of pending) {
-          cb(currentNow);
-        }
-      }
-    },
-  };
-}
+    bus.publishPoll(Number.NaN, Number.NaN, 0);
+    expect(bus.getSnapshot().positionMs).toBe(0);
+    expect(bus.getSnapshot().durationMs).toBe(180000);
 
-interface FakeIntervalScheduler {
-  scheduler: ProgressBusScheduler;
-  tick(stepMs: number): void;
-  activeCount(): number;
-  clearedCount(): number;
-  lastIntervalMs(): number | null;
-  now(): number;
-}
-
-function createFakeIntervalScheduler(initialNow = 500): FakeIntervalScheduler {
-  let currentNow = initialNow;
-  let nextHandle = 1;
-  let cleared = 0;
-  let lastMs: number | null = null;
-  const timers = new Map<number, () => void>();
-
-  const scheduler: ProgressBusScheduler = {
-    hasRaf: false,
-    setInterval(cb, ms) {
-      const id = nextHandle++;
-      lastMs = ms;
-      timers.set(id, cb);
-      return id;
-    },
-    clearInterval(handle) {
-      if (timers.delete(handle as number)) {
-        cleared += 1;
-      }
-    },
-  };
-
-  return {
-    scheduler,
-    now: () => currentNow,
-    activeCount: () => timers.size,
-    clearedCount: () => cleared,
-    lastIntervalMs: () => lastMs,
-    tick(stepMs: number) {
-      currentNow += stepMs;
-      for (const cb of Array.from(timers.values())) {
-        cb();
-      }
-    },
-  };
-}
-
-describe("ProgressBus", () => {
-  it("ticks playhead at ~60 Hz only while playing && visible and stops immediately when paused or hidden", () => {
-    const fake = createFakeRafScheduler(0);
-    const bus = new ProgressBus({
-      now: fake.now,
-      scheduler: fake.scheduler,
-      visible: true,
-    });
-    const ticks: ProgressSnapshot[] = [];
-    const unsub = bus.subscribePlayhead((snap) => ticks.push(snap));
-
-    // Idle: 0 Hz and no loop scheduled.
-    expect(bus.isLoopActive()).toBe(false);
-    expect(fake.activeCount()).toBe(0);
-    expect(ticks.length).toBe(0);
-
-    bus.setDuration(120_000);
-    bus.setPlaying(true);
-    expect(bus.isLoopActive()).toBe(true);
-    expect(fake.activeCount()).toBe(1);
-    const afterStart = ticks.length; // immediate forced emit on setPlaying(true)
-
-    // 60 frames at 16ms (~960ms) -> 60 playhead emits
-    fake.stepFrames(60, PLAYHEAD_INTERVAL_MS);
-    expect(ticks.length - afterStart).toBe(60);
-    expect(ticks[ticks.length - 1]?.positionMs).toBe(60 * PLAYHEAD_INTERVAL_MS);
-
-    // Pause stops loop immediately.
-    bus.setPlaying(false);
-    expect(bus.isLoopActive()).toBe(false);
-    expect(fake.activeCount()).toBe(0);
-    expect(fake.cancelCount()).toBeGreaterThanOrEqual(1);
-    const afterPause = ticks.length;
-    fake.stepFrames(10, PLAYHEAD_INTERVAL_MS);
-    expect(ticks.length).toBe(afterPause);
-
-    // Resume then hide stops loop immediately.
-    bus.setPlaying(true);
-    expect(bus.isLoopActive()).toBe(true);
-    bus.setVisible(false);
-    expect(bus.isLoopActive()).toBe(false);
-    expect(fake.activeCount()).toBe(0);
-    const afterHide = ticks.length;
-    fake.stepFrames(10, PLAYHEAD_INTERVAL_MS);
-    expect(ticks.length).toBe(afterHide);
-
-    unsub();
-    bus.dispose();
+    bus.publishPoll(999999, 180000, 0);
+    expect(bus.getSnapshot().positionMs).toBe(180000);
   });
 
-  it("caps ambient (Kawarp) ticks at 30 Hz and emits 0 Hz for Paper theme or reducedMotion", () => {
-    const fake = createFakeRafScheduler(0);
-    const bus = new ProgressBus({
-      now: fake.now,
-      scheduler: fake.scheduler,
-      visible: true,
+  it("freezes polls while scrubbing and keeps the preview at the scrub target", () => {
+    const bus = new ProgressBus(200000);
+    const seen: ProgressSnapshot[] = [];
+    const stop = bus.subscribe((snap) => seen.push(snap));
+
+    bus.publishPoll(4000, 200000, 0);
+    bus.beginScrub(10000);
+    expect(bus.getSnapshot()).toMatchObject({
+      scrubbing: true,
+      previewMs: 10000,
+      positionMs: 4000,
     });
-    const ambientTicks: ProgressSnapshot[] = [];
-    bus.subscribeAmbient((snap) => ambientTicks.push(snap));
 
-    bus.setDuration(120_000);
-    bus.setPlaying(true);
-    expect(bus.isLoopActive()).toBe(true);
+    bus.publishPoll(9000, 200000, 10);
+    expect(bus.getSnapshot().positionMs).toBe(4000);
+    expect(bus.getSnapshot().previewMs).toBe(10000);
 
-    // Run 60 frames of 16.67ms (~1000ms) -> <= 30 ambient ticks
-    fake.stepFrames(60, 1000 / 60);
-    expect(ambientTicks.length).toBeGreaterThanOrEqual(28);
-    expect(ambientTicks.length).toBeLessThanOrEqual(30);
-    expect(AMBIENT_INTERVAL_MS).toBeCloseTo(1000 / 30, 5);
+    bus.updateScrub(250000);
+    expect(bus.getSnapshot().previewMs).toBe(200000);
 
-    // Paper theme shuts off ambient loop immediately (0 Hz).
-    bus.setPaperTheme(true);
-    expect(bus.isLoopActive()).toBe(false);
-    const afterPaper = ambientTicks.length;
-    fake.stepFrames(20, PLAYHEAD_INTERVAL_MS);
-    expect(ambientTicks.length).toBe(afterPaper);
-
-    // Switching off Paper re-enables; reducedMotion shuts off again.
-    bus.setPaperTheme(false);
-    expect(bus.isLoopActive()).toBe(true);
-    bus.setReducedMotion(true);
-    expect(bus.isLoopActive()).toBe(false);
-    const afterReduced = ambientTicks.length;
-    fake.stepFrames(20, PLAYHEAD_INTERVAL_MS);
-    expect(ambientTicks.length).toBe(afterReduced);
-
-    bus.dispose();
+    const committed = bus.commitScrub(250000, 1000);
+    expect(committed).toBe(200000);
+    expect(bus.getSnapshot()).toMatchObject({
+      scrubbing: false,
+      previewMs: null,
+      positionMs: 200000,
+      settleUntilMs: 1000 + SEEK_SETTLE_MS,
+    });
+    expect(seen.length).toBeGreaterThan(2);
+    stop();
   });
 
-  it("falls back to 16ms setInterval when requestAnimationFrame is unavailable and cleans up on dispose", () => {
-    const fake = createFakeIntervalScheduler(0);
-    const bus = new ProgressBus({
-      now: fake.now,
-      scheduler: fake.scheduler,
-      visible: true,
-    });
-    const ticks: ProgressSnapshot[] = [];
-    bus.subscribePlayhead((snap) => ticks.push(snap));
+  it("ignores polls during the settle window after a seek, then resumes", () => {
+    const bus = new ProgressBus(100000);
+    const target = bus.commitScrub(30000, 5000);
+    expect(target).toBe(30000);
 
-    bus.setDuration(60_000);
-    bus.setPlaying(true);
-    expect(fake.activeCount()).toBe(1);
-    expect(fake.lastIntervalMs()).toBe(16);
+    bus.publishPoll(12000, 100000, 5000 + SEEK_SETTLE_MS - 1);
+    expect(bus.getSnapshot().positionMs).toBe(30000);
 
-    const startCount = ticks.length;
-    fake.tick(16);
-    fake.tick(16);
-    fake.tick(16);
-    expect(ticks.length - startCount).toBe(3);
-
-    bus.dispose();
-    expect(fake.activeCount()).toBe(0);
-    expect(fake.clearedCount()).toBe(1);
+    bus.publishPoll(12000, 100000, 5000 + SEEK_SETTLE_MS);
+    expect(bus.getSnapshot().positionMs).toBe(12000);
   });
 
-  it("falls back cleanly when globalThis.performance and globalThis.requestAnimationFrame are missing", () => {
-    const origPerf = globalThis.performance;
-    const origRaf = globalThis.requestAnimationFrame;
-    const origCancelRaf = globalThis.cancelAnimationFrame;
+  it("resets all scrub/settle state and can carry a fresh duration", () => {
+    const bus = new ProgressBus(100000);
+    bus.beginScrub(40000);
+    bus.commitScrub(50000, 1000);
+    bus.reset(90000);
+    expect(bus.getSnapshot()).toEqual({
+      positionMs: 0,
+      durationMs: 90000,
+      scrubbing: false,
+      previewMs: null,
+      settleUntilMs: 0,
+    });
+    bus.reset();
+    expect(bus.getSnapshot().durationMs).toBe(0);
+  });
+});
 
-    Object.defineProperty(globalThis, "performance", {
-      value: undefined,
-      configurable: true,
-      writable: true,
+describe("displayPositionMs", () => {
+  const snap = (over: Partial<ProgressSnapshot> = {}): ProgressSnapshot => ({
+    positionMs: 10000,
+    durationMs: 100000,
+    scrubbing: false,
+    previewMs: null,
+    settleUntilMs: 0,
+    ...over,
+  });
+
+  it("uses positionMs while idle and previewMs while scrubbing", () => {
+    expect(displayPositionMs(snap())).toBe(10000);
+    expect(displayPositionMs(snap({ scrubbing: false, previewMs: 42000 }))).toBe(10000);
+    expect(displayPositionMs(snap({ scrubbing: true, previewMs: 42000 }))).toBe(42000);
+    expect(displayPositionMs(snap({ scrubbing: true, previewMs: 0 }))).toBe(0);
+  });
+
+  it("falls back to positionMs when scrubbing has no preview and clamps negatives", () => {
+    expect(displayPositionMs(snap({ scrubbing: true, previewMs: null }))).toBe(10000);
+    expect(displayPositionMs(snap({ positionMs: -5 }))).toBe(0);
+    expect(displayPositionMs(snap({ scrubbing: true, previewMs: -50 }))).toBe(0);
+  });
+
+  it("treats non-finite display inputs defensively", () => {
+    expect(displayPositionMs(snap({ scrubbing: true, previewMs: Number.NaN }))).toBe(0);
+    expect(displayPositionMs(snap({ positionMs: Number.POSITIVE_INFINITY }))).toBe(0);
+    expect(displayPositionMs(snap({ scrubbing: true, previewMs: Number.NEGATIVE_INFINITY }))).toBe(0);
+  });
+});
+
+describe("ProgressBus.isSettling", () => {
+  it("is true during SEEK_SETTLE_MS and false at/after the boundary", () => {
+    const bus = new ProgressBus(100000);
+    expect(bus.isSettling(0)).toBe(false);
+    bus.commitScrub(20000, 1000);
+    expect(bus.getSnapshot().settleUntilMs).toBe(1000 + SEEK_SETTLE_MS);
+    expect(bus.isSettling(1000)).toBe(true);
+    expect(bus.isSettling(1000 + SEEK_SETTLE_MS - 1)).toBe(true);
+    expect(bus.isSettling(1000 + SEEK_SETTLE_MS)).toBe(false);
+    bus.reset();
+    expect(bus.isSettling(1000)).toBe(false);
+  });
+
+  it("protects a click-to-seek target from stale poll ticks while settling", () => {
+    const bus = new ProgressBus(180000);
+    bus.publishPoll(45000, 180000, 0);
+    const now = 1000;
+    bus.commitScrub(120000, now);
+    expect(displayPositionMs(bus.getSnapshot())).toBe(120000);
+    expect(bus.isSettling(now + 50)).toBe(true);
+
+    bus.publishPoll(45500, 180000, now + 50);
+    expect(bus.getSnapshot().positionMs).toBe(120000);
+    expect(displayPositionMs(bus.getSnapshot())).toBe(120000);
+
+    bus.publishPoll(45999, 180000, now + SEEK_SETTLE_MS - 1);
+    expect(bus.getSnapshot().positionMs).toBe(120000);
+
+    bus.publishPoll(46000, 180000, now + SEEK_SETTLE_MS);
+    expect(bus.isSettling(now + SEEK_SETTLE_MS)).toBe(false);
+    expect(bus.getSnapshot().positionMs).toBe(46000);
+    expect(displayPositionMs(bus.getSnapshot())).toBe(46000);
+  });
+});
+
+describe("ProgressBus throttling & notification discipline", () => {
+  it("does not notify on identical polls and keeps the cached snapshot stable", () => {
+    const bus = new ProgressBus(100000);
+    let calls = 0;
+    bus.subscribe(() => {
+      calls += 1;
     });
-    Object.defineProperty(globalThis, "requestAnimationFrame", {
-      value: undefined,
-      configurable: true,
-      writable: true,
+    bus.publishPoll(1000, 100000, 0);
+    expect(calls).toBe(1);
+    const snap = bus.getSnapshot();
+    bus.publishPoll(1000, 100000, 1);
+    expect(calls).toBe(1);
+    expect(bus.getSnapshot()).toBe(snap);
+
+    bus.publishPoll(undefined, 100000, 2);
+    expect(calls).toBe(1);
+    expect(bus.getSnapshot().positionMs).toBe(1000);
+
+    bus.publishPoll(1001, 100000, 3);
+    expect(calls).toBe(2);
+    expect(bus.getSnapshot()).not.toBe(snap);
+  });
+
+  it("notifies only when the duration actually changes for undefined polls", () => {
+    const bus = new ProgressBus(100000);
+    let calls = 0;
+    bus.subscribe(() => {
+      calls += 1;
     });
-    Object.defineProperty(globalThis, "cancelAnimationFrame", {
-      value: undefined,
-      configurable: true,
-      writable: true,
+    bus.publishPoll(undefined, 90000, 0);
+    expect(calls).toBe(1);
+    expect(bus.getSnapshot().durationMs).toBe(90000);
+    bus.publishPoll(undefined, 90000, 10);
+    expect(calls).toBe(1);
+  });
+
+  it("dedupes scrub updates and starts scrubbing from idle on updateScrub", () => {
+    const bus = new ProgressBus(100000);
+    let calls = 0;
+    bus.subscribe(() => {
+      calls += 1;
     });
 
-    try {
-      const bus = new ProgressBus();
-      bus.setDuration(30_000);
-      bus.syncFromBridge({ positionMs: 5000, playing: false });
-      expect(bus.getSnapshot().positionMs).toBe(5000);
-      expect(bus.isLoopActive()).toBe(false);
-      bus.dispose();
-    } finally {
-      Object.defineProperty(globalThis, "performance", {
-        value: origPerf,
-        configurable: true,
-        writable: true,
-      });
-      Object.defineProperty(globalThis, "requestAnimationFrame", {
-        value: origRaf,
-        configurable: true,
-        writable: true,
-      });
-      Object.defineProperty(globalThis, "cancelAnimationFrame", {
-        value: origCancelRaf,
-        configurable: true,
-        writable: true,
-      });
+    bus.beginScrub(5000);
+    expect(calls).toBe(1);
+    bus.beginScrub(5000);
+    expect(calls).toBe(1);
+    bus.updateScrub(5000);
+    expect(calls).toBe(1);
+    bus.updateScrub(6000);
+    expect(calls).toBe(2);
+    expect(bus.getSnapshot()).toMatchObject({ scrubbing: true, previewMs: 6000 });
+
+    const idle = new ProgressBus(100000);
+    idle.updateScrub(7000);
+    expect(idle.getSnapshot()).toMatchObject({ scrubbing: true, previewMs: 7000, positionMs: 0 });
+  });
+
+  it("clamps position and preview when duration shrinks during scrubbing or settling", () => {
+    const scrubbing = new ProgressBus(200000);
+    scrubbing.publishPoll(150000, 200000, 0);
+    scrubbing.beginScrub(180000);
+    let calls = 0;
+    scrubbing.subscribe(() => {
+      calls += 1;
+    });
+    scrubbing.publishPoll(12000, 100000, 10);
+    expect(calls).toBe(1);
+    expect(scrubbing.getSnapshot()).toEqual({
+      positionMs: 100000,
+      durationMs: 100000,
+      scrubbing: true,
+      previewMs: 100000,
+      settleUntilMs: 0,
+    });
+    scrubbing.publishPoll(12000, 100000, 20);
+    expect(calls).toBe(1);
+
+    const settling = new ProgressBus(100000);
+    settling.commitScrub(90000, 1000);
+    let settleCalls = 0;
+    settling.subscribe(() => {
+      settleCalls += 1;
+    });
+    settling.publishPoll(12000, 50000, 1100);
+    expect(settleCalls).toBe(1);
+    expect(settling.getSnapshot()).toMatchObject({
+      positionMs: 50000,
+      durationMs: 50000,
+      settleUntilMs: 1000 + SEEK_SETTLE_MS,
+    });
+    settling.publishPoll(12000, 50000, 1200);
+    expect(settleCalls).toBe(1);
+  });
+
+  it("clamps invalid scrub commits to zero and restarts the settle window", () => {
+    const bus = new ProgressBus(100000);
+    expect(bus.commitScrub(Number.NaN, 100)).toBe(0);
+    expect(bus.getSnapshot()).toMatchObject({ positionMs: 0, settleUntilMs: 100 + SEEK_SETTLE_MS });
+    expect(bus.commitScrub(-50, 200)).toBe(0);
+    expect(bus.getSnapshot().settleUntilMs).toBe(200 + SEEK_SETTLE_MS);
+    expect(bus.commitScrub(999999, 300)).toBe(100000);
+    expect(bus.getSnapshot().positionMs).toBe(100000);
+  });
+
+  it("isolates listener failures, honors unsubscribe, and clears on dispose", () => {
+    const bus = new ProgressBus(100000);
+    const seen: number[] = [];
+    const off = bus.subscribe(() => {
+      throw new Error("listener boom");
+    });
+    bus.subscribe((snap) => {
+      seen.push(snap.positionMs);
+    });
+
+    expect(() => bus.publishPoll(2000, 100000, 0)).not.toThrow();
+    expect(seen).toEqual([2000]);
+    off();
+    bus.publishPoll(3000, 100000, 1);
+    expect(seen).toEqual([2000, 3000]);
+
+    bus.dispose();
+    bus.publishPoll(4000, 100000, 2);
+    expect(seen).toEqual([2000, 3000]);
+    expect(bus.getSnapshot().positionMs).toBe(4000);
+  });
+});
+
+describe("ProgressBus performance, throttling & GC discipline", () => {
+  it("does zero notification work and keeps snapshot identity across 10k steady ticks", () => {
+    const bus = new ProgressBus(240000);
+    bus.publishPoll(90000, 240000, 0);
+    let calls = 0;
+    bus.subscribe(() => {
+      calls += 1;
+    });
+    const snap = bus.getSnapshot();
+
+    for (let i = 0; i < 10000; i++) bus.publishPoll(90000, 240000, i);
+
+    expect(calls).toBe(0);
+    expect(bus.getSnapshot()).toBe(snap);
+  });
+
+  it("reuses the listener snapshot across 10k notifying ticks", () => {
+    const bus = new ProgressBus(240000);
+    let calls = 0;
+    let last: ProgressSnapshot | null = null;
+    bus.subscribe((snap) => {
+      calls += 1;
+      last = snap;
+    });
+    bus.publishPoll(1, 240000, 0);
+
+    const internal = bus as unknown as {
+      listenerSnapshot: Array<(snap: ProgressSnapshot) => void> | null;
+    };
+    const list = internal.listenerSnapshot;
+    expect(list).not.toBeNull();
+
+    for (let i = 1; i <= 10000; i++) bus.publishPoll(i + 1, 240000, i);
+
+    expect(calls).toBe(10001);
+    expect(internal.listenerSnapshot).toBe(list);
+    expect(last).toBe(bus.getSnapshot());
+    expect(bus.getSnapshot().positionMs).toBe(10001);
+  });
+
+  it("keeps heap growth bounded while streaming 10k progress snapshots", () => {
+    const bus = new ProgressBus(240000);
+    bus.subscribe(() => {});
+    for (let i = 0; i < 1000; i++) bus.publishPoll(1000 + (i % 100) * 10, 240000, i);
+    Bun.gc(true);
+    const before = process.memoryUsage().heapUsed;
+
+    for (let i = 0; i < 10000; i++) bus.publishPoll(1000 + ((i + 1) % 100) * 10, 240000, i);
+    Bun.gc(true);
+
+    const growth = process.memoryUsage().heapUsed - before;
+    expect(growth).toBeLessThan(1024 * 1024);
+    expect(bus.getSnapshot().positionMs).toBe(1000);
+  });
+
+  it("drops 10k settle and scrub ticks without notifying", () => {
+    const bus = new ProgressBus(180000);
+    let calls = 0;
+    bus.subscribe(() => {
+      calls += 1;
+    });
+    bus.publishPoll(50000, 180000, 0);
+    bus.commitScrub(120000, 1000);
+    expect(calls).toBe(2);
+
+    for (let i = 0; i < 10000; i++) bus.publishPoll(i, 180000, 1001 + (i % (SEEK_SETTLE_MS - 1)));
+    expect(calls).toBe(2);
+    expect(bus.getSnapshot().positionMs).toBe(120000);
+
+    bus.beginScrub(120000);
+    expect(calls).toBe(3);
+    for (let i = 0; i < 10000; i++) {
+      bus.beginScrub(120000);
+      bus.updateScrub(120000);
     }
+    expect(calls).toBe(3);
+    expect(bus.getSnapshot().previewMs).toBe(120000);
   });
 
-  it("enforces seekSeq stale-tick suppression, ack release, 1500ms timeout, and paused seek preservation", () => {
-    const fake = createFakeRafScheduler(10_000);
-    const bus = new ProgressBus({
-      now: fake.now,
-      scheduler: fake.scheduler,
+  it("takes a listener snapshot per notify so mid-notify subscribe/unsubscribe is safe", () => {
+    const bus = new ProgressBus(100000);
+    const seen: number[] = [];
+    const added: number[] = [];
+    let offFirst: (() => void) | undefined;
+    offFirst = bus.subscribe((snap) => {
+      seen.push(snap.positionMs);
+      offFirst?.();
+      bus.subscribe((next) => added.push(next.positionMs));
     });
-    bus.setDuration(180_000);
-    bus.syncFromBridge({ positionMs: 10_000, playing: false });
 
-    // During scrub drag, pointer owns previewMs locally.
-    bus.beginScrub(42_000);
-    expect(bus.getSnapshot().scrubbing).toBe(true);
-    expect(bus.getSnapshot().positionMs).toBe(42_000);
-    bus.updateScrub(55_000);
-    expect(bus.getSnapshot().positionMs).toBe(55_000);
+    bus.publishPoll(1000, 100000, 0);
+    expect(seen).toEqual([1000]);
+    expect(added).toEqual([]);
 
-    // Commit seek while paused -> increments seekSeq, preserves paused state.
-    const seq1 = bus.commitSeek(60_000);
-    expect(seq1).toBe(1);
-    expect(bus.getSnapshot().positionMs).toBe(60_000);
-    expect(bus.getSnapshot().playing).toBe(false);
-    expect(bus.getSnapshot().pendingSeekSeq).toBe(1);
+    bus.publishPoll(2000, 100000, 1);
+    expect(seen).toEqual([1000]);
+    expect(added).toEqual([2000]);
+  });
 
-    // Stale bridge tick before ack or timeout is suppressed.
-    fake.advance(400);
-    const appliedStale = bus.syncFromBridge({
-      positionMs: 11_000,
-      playing: true,
-      ackSeekSeq: 0,
+  it("subscribeThrottled caps 60Hz position ticks at <=4-5 Hz while keeping snapshot fresh", () => {
+    expect(UI_PROGRESS_THROTTLE_MS).toBe(250);
+    const bus = new ProgressBus(240000);
+    const delivered4Hz: number[] = [];
+    const delivered5Hz: number[] = [];
+    let unthrottled = 0;
+
+    bus.subscribe(() => {
+      unthrottled += 1;
     });
-    expect(appliedStale).toBe(false);
-    expect(bus.getSnapshot().positionMs).toBe(60_000);
-    expect(bus.getSnapshot().playing).toBe(false);
+    const off4 = bus.subscribeThrottled((snap) => delivered4Hz.push(snap.positionMs));
+    const off5 = bus.subscribeThrottled((snap) => delivered5Hz.push(snap.positionMs), 200);
 
-    // Matching ackSeekSeq releases suppression immediately.
-    const appliedAck = bus.syncFromBridge({
-      positionMs: 60_500,
-      playing: false,
-      ackSeekSeq: 1,
-    });
-    expect(appliedAck).toBe(true);
-    expect(bus.getSnapshot().positionMs).toBe(60_500);
-    expect(bus.getSnapshot().pendingSeekSeq).toBe(null);
+    // Simulate 1 full second of 60Hz position ticks (60 ticks, ~16.67ms apart).
+    for (let i = 0; i < 60; i++) {
+      const t = Math.round(i * (1000 / 60));
+      bus.publishPoll(1000 + t, 240000, t);
+    }
 
-    // Second seek: verify 1500ms timeout expires suppression even without ack.
-    const seq2 = bus.commitSeek(120_000);
-    expect(seq2).toBe(2);
-    fake.advance(SEEK_SUPPRESS_TIMEOUT_MS - 1);
-    expect(bus.syncFromBridge({ positionMs: 61_000 })).toBe(false);
-    expect(bus.getSnapshot().positionMs).toBe(120_000);
+    expect(unthrottled).toBe(60);
+    expect(delivered4Hz.length).toBeLessThanOrEqual(4);
+    expect(delivered4Hz.length).toBe(4);
+    expect(delivered5Hz.length).toBeLessThanOrEqual(5);
+    expect(delivered5Hz.length).toBe(5);
+    // getSnapshot always reflects the latest unthrottled tick.
+    expect(bus.getSnapshot().positionMs).toBe(1000 + Math.round(59 * (1000 / 60)));
 
-    fake.advance(1);
-    expect(bus.syncFromBridge({ positionMs: 119_000, playing: false })).toBe(true);
-    expect(bus.getSnapshot().positionMs).toBe(119_000);
-    expect(bus.getSnapshot().pendingSeekSeq).toBe(null);
+    off4();
+    off5();
+    bus.publishPoll(5000, 240000, 2000);
+    expect(delivered4Hz).toHaveLength(4);
+    expect(delivered5Hz).toHaveLength(5);
+  });
+
+  it("subscribeThrottled bypasses throttle instantaneously for seek preview, commit, duration change, and reset", () => {
+    const bus = new ProgressBus(180000);
+    const seen: Array<{ pos: number; dur: number; scrubbing: boolean; preview: number | null }> = [];
+    bus.subscribeThrottled((snap) => {
+      seen.push({
+        pos: snap.positionMs,
+        dur: snap.durationMs,
+        scrubbing: snap.scrubbing,
+        preview: snap.previewMs,
+      });
+    }, 250);
+
+    // Initial tick at t=1000 delivers immediately.
+    bus.publishPoll(10_000, 180_000, 1000);
+    expect(seen).toHaveLength(1);
+
+    // Poll inside the 250ms throttle window is suppressed.
+    bus.publishPoll(10_050, 180_000, 1050);
+    expect(seen).toHaveLength(1);
+
+    // Seek preview (beginScrub / updateScrub) delivers immediately despite throttle window.
+    bus.beginScrub(45_000);
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toEqual({ pos: 10_050, dur: 180_000, scrubbing: true, preview: 45_000 });
+
+    bus.updateScrub(62_000);
+    expect(seen).toHaveLength(3);
+    expect(seen[2]).toEqual({ pos: 10_050, dur: 180_000, scrubbing: true, preview: 62_000 });
+
+    // Seek commit delivers immediately even right after the previous notification.
+    bus.commitScrub(62_000, 1060);
+    expect(seen).toHaveLength(4);
+    expect(seen[3]).toEqual({ pos: 62_000, dur: 180_000, scrubbing: false, preview: null });
+
+    // Duration change bypasses throttle immediately.
+    bus.publishPoll(62_000, 200_000, 1070);
+    expect(seen).toHaveLength(5);
+    expect(seen[4]?.dur).toBe(200_000);
+
+    // Reset delivers immediately and clears throttle state for the next track.
+    bus.reset(120_000);
+    expect(seen).toHaveLength(6);
+    expect(seen[5]).toEqual({ pos: 0, dur: 120_000, scrubbing: false, preview: null });
+
+    // First poll on the new track delivers immediately even with an earlier timestamp.
+    bus.publishPoll(500, 120_000, 100);
+    expect(seen).toHaveLength(7);
+    expect(seen[6]?.pos).toBe(500);
+  });
+
+  it("subscribeThrottled isolates errors, handles non-finite intervals, and clears on dispose", () => {
+    const bus = new ProgressBus(100_000);
+    const seen: number[] = [];
+    bus.subscribeThrottled(() => {
+      throw new Error("throttled boom");
+    }, Number.NaN);
+    bus.subscribeThrottled((snap) => seen.push(snap.positionMs), -50);
+
+    expect(() => bus.publishPoll(1000, 100_000, 0)).not.toThrow();
+    expect(seen).toEqual([1000]);
+
+    // Default fallback interval (250ms) suppresses t=100 and delivers t=250.
+    bus.publishPoll(2000, 100_000, 100);
+    expect(seen).toEqual([1000]);
+    bus.publishPoll(3000, 100_000, 250);
+    expect(seen).toEqual([1000, 3000]);
 
     bus.dispose();
+    bus.publishPoll(4000, 100_000, 5000);
+    expect(seen).toEqual([1000, 3000]);
   });
 });

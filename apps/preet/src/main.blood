@@ -55,7 +55,7 @@ pub struct CliOutcome {
 
 // Encodes a typed CliCommand into the raw control payload (without a length prefix).
 pub fn encode_cli_command_payload(cmd: preet_cli.CliCommand) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
+    let w: Vec<u8> = Vec.new()
     match cmd {
         preet_cli.CliCommand.Play => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_PLAY),
         preet_cli.CliCommand.Pause => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_PAUSE),
@@ -109,7 +109,7 @@ pub fn encode_cli_command_payload(cmd: preet_cli.CliCommand) -> Vec<u8> {
         preet_cli.CliCommand.Version => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_VERSION),
         preet_cli.CliCommand.Help => preet_daemon.push_u64_field(mut w, TAG_CMD_CODE, CMD_CODE_HELP),
     }
-    std.bytes.Writer.into_vec(move w)
+    w
 }
 
 // Encodes a typed CliCommand into a length-delimited preet_daemon frame.

@@ -30,19 +30,19 @@ pub struct DecodedFrame {
 
 // ---------- encoding (trusted outbound values) ----------
 
-pub fn push_varint(mut w: std.bytes.Writer, value: u64) {
+pub fn push_varint(mut w: Vec<u8>, value: u64) {
     loop (x: u64 = value) {
         if x < 128 {
-            w.push_u8(x.to_u8())
+            w.push(x.to_u8())
             break
         } else {
-            w.push_u8((((x & 127) | 128)).to_u8())
+            w.push((((x & 127) | 128)).to_u8())
             continue(x >> 7)
         }
     }
 }
 
-pub fn push_tag(mut w: std.bytes.Writer, field_number: u32, wire_type: WireType) {
+pub fn push_tag(mut w: Vec<u8>, field_number: u32, wire_type: WireType) {
     let code: u64 = match wire_type {
         WireType.Varint => 0,
         WireType.Fixed64 => 1,
@@ -52,32 +52,32 @@ pub fn push_tag(mut w: std.bytes.Writer, field_number: u32, wire_type: WireType)
     push_varint(mut w, (field_number.to_u64() << 3) | code)
 }
 
-pub fn push_u64_field(mut w: std.bytes.Writer, field_number: u32, value: u64) {
+pub fn push_u64_field(mut w: Vec<u8>, field_number: u32, value: u64) {
     push_tag(mut w, field_number, WireType.Varint)
     push_varint(mut w, value)
 }
 
-pub fn push_bool_field(mut w: std.bytes.Writer, field_number: u32, value: bool) {
+pub fn push_bool_field(mut w: Vec<u8>, field_number: u32, value: bool) {
     push_tag(mut w, field_number, WireType.Varint)
     push_varint(mut w, if value { 1 } else { 0 })
 }
 
-pub fn push_bytes_field(mut w: std.bytes.Writer, field_number: u32, bytes: [u8]) {
+pub fn push_bytes_field(mut w: Vec<u8>, field_number: u32, bytes: [u8]) {
     push_tag(mut w, field_number, WireType.LengthDelimited)
     push_varint(mut w, bytes.len())
     w.push_bytes(bytes)
 }
 
-pub fn push_str_field(mut w: std.bytes.Writer, field_number: u32, value: str) {
+pub fn push_str_field(mut w: Vec<u8>, field_number: u32, value: str) {
     push_bytes_field(mut w, field_number, value)
 }
 
-pub fn push_fixed32_field(mut w: std.bytes.Writer, field_number: u32, bits: u32) {
+pub fn push_fixed32_field(mut w: Vec<u8>, field_number: u32, bits: u32) {
     push_tag(mut w, field_number, WireType.Fixed32)
     w.push_u32_le(bits)
 }
 
-pub fn push_fixed64_field(mut w: std.bytes.Writer, field_number: u32, bits: u64) {
+pub fn push_fixed64_field(mut w: Vec<u8>, field_number: u32, bits: u64) {
     push_tag(mut w, field_number, WireType.Fixed64)
     w.push_u64_le(bits)
 }

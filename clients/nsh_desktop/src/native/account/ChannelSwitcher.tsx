@@ -1,435 +1,315 @@
-/**
- * Centered 440pt frosted-glass Brand Account / Channel Switcher sheet.
- *
- * - 56pt opaque rows (zero blur inside rows)
- * - 36pt avatar / initial circle, channel name, @handle, and active check icon
- * - Pending target row shows "Switching…" while keeping the previous check
- *   on the currently active channel until atomic confirmation
- * - Inline rollback error + Retry button if a switch fails
- * - Safe Escape and backdrop dismiss
- *
- * Zero raw hex literals, zero React key={}, zero alt=, zero N40 tokens.
- */
-
+// Brand Account / Channel switcher with atomic pending indicator and zero blur in rows.
 import { Image, Text, View, signal } from "nsh";
 import { parseColorToRgba } from "../../kawarp_shader";
 import type { ResolvedTheme } from "../../themes";
 import { PreetIcon } from "../icons/PreetIcons";
-import { glassProps } from "../materials/glass_policy";
 import {
-  sanitizeDisplayHandle,
-  sanitizeSafeMessage,
   type AccountChannel,
+  getInitials,
+  sanitizeDisplayHandle,
 } from "./account_model";
 
+const AVATAR_SIZE = 34;
+const AVATAR_RING_SIZE = AVATAR_SIZE + 6;
+
 export interface ChannelSwitcherProps {
-  readonly open: boolean;
   readonly theme: ResolvedTheme;
   readonly channels: readonly AccountChannel[];
-  readonly pendingChannelId?: string | null;
-  readonly errorMessage?: string | null;
-  readonly onSelectChannel: (dataSyncId: string) => void | Promise<void>;
-  readonly onRetry?: () => void | Promise<void>;
-  readonly onClose: () => void;
+  readonly pendingChannelId: string | null;
+  readonly disabled?: boolean;
+  readonly onSelectChannel: (dataSyncId: string) => void;
+  readonly testID?: string;
 }
 
-function channelInitial(name: string): string {
-  const trimmed = name.trim();
-  if (trimmed.length === 0) return "?";
-  return trimmed.slice(0, 1).toUpperCase();
+function isHttpAvatarUrl(value: string): boolean {
+  return /^https?:\/\//i.test(value.trim());
 }
 
-export function ChannelSwitcher(props: ChannelSwitcherProps) {
-  const closeHovered = signal(false);
-  const hoveredId = signal<string | null>(null);
-  const retryHovered = signal(false);
+interface ChannelRowProps {
+  readonly t: ResolvedTheme;
+  readonly channel: AccountChannel;
+  readonly isPending: boolean;
+  readonly isLast: boolean;
+  readonly disabled: boolean;
+  readonly testID?: string;
+  readonly onSelect: (dataSyncId: string) => void;
+}
 
-  if (!props.open) return null;
-
-  const t = props.theme;
-  const isDark = t.polarity === "dark";
-  const pendingId = props.pendingChannelId ?? null;
-  const hasPending = pendingId !== null;
-  const safeErrorMessage = props.errorMessage
-    ? sanitizeSafeMessage(
-        props.errorMessage,
-        "Couldn't switch channel. Your previous channel is still active.",
-      )
-    : null;
-
-  const scrimColor = parseColorToRgba(t.tokens.foundation, isDark ? 0.56 : 0.42);
-  const closeBg = parseColorToRgba(t.tokens.ink_active, isDark ? 0.06 : 0.04);
-  const closeHoverBg = parseColorToRgba(t.tokens.ink_active, isDark ? 0.12 : 0.09);
-  const avatarBg = parseColorToRgba(t.tokens.accent_vivid, isDark ? 0.20 : 0.14);
-  const errorBg = parseColorToRgba(t.tokens.destructive, isDark ? 0.14 : 0.10);
-  const errorBorder = parseColorToRgba(t.tokens.destructive, isDark ? 0.40 : 0.32);
-  const retryBg = parseColorToRgba(t.tokens.ink_active, isDark ? 0.08 : 0.06);
-  const retryHoverBg = parseColorToRgba(t.tokens.ink_active, isDark ? 0.14 : 0.10);
+function ChannelRow(props: ChannelRowProps) {
+  const t = props.t;
+  const channel = props.channel;
+  const isPending = props.isPending;
+  const isLast = props.isLast;
+  const handle = sanitizeDisplayHandle(channel.handle);
+  const avatarUrl = (channel.avatarUrl ?? "").trim();
+  const avatarFailedUrl = signal<string | null>(null);
+  const avatarVisible = (): boolean =>
+    avatarUrl.length > 0 && isHttpAvatarUrl(avatarUrl) && avatarFailedUrl() !== avatarUrl;
+  const initials = getInitials(channel.name, channel.handle);
+  const hasInitials = initials.length > 0 && initials !== "?";
+  const rowDisabled = Boolean(props.disabled || isPending || channel.active);
+  const label = channel.active
+    ? `${channel.name}, active channel`
+    : isPending
+      ? `Switching to channel ${channel.name}`
+      : `Switch to channel ${channel.name}`;
 
   return (
     <View
-      testID="channel-switcher-backdrop"
-      focusable={false}
-      onPress={props.onClose}
-      onKeyDown={(e) => {
-        if (e.key === "Escape") {
-          props.onClose();
-        }
+      testID={props.testID}
+      role="button"
+      disabled={rowDisabled}
+      accessibilityLabel={label}
+      accessibilityState={{ selected: channel.active, disabled: rowDisabled, busy: isPending }}
+      onPress={() => {
+        if (!rowDisabled) props.onSelect(channel.dataSyncId);
+      }}
+      hoverStyle={
+        rowDisabled
+          ? undefined
+          : { backgroundColor: parseColorToRgba(t.tokens.accent_vivid, 0.12) }
+      }
+      activeStyle={rowDisabled ? undefined : { opacity: 0.85 }}
+      focusVisibleStyle={{
+        outlineWidth: 2,
+        outlineColor: t.tokens.focus,
+        outlineStyle: "solid",
+        outlineOffset: -2,
       }}
       style={{
-        position: "absolute",
-        top: 0,
-        right: 0,
-        bottom: 0,
-        left: 0,
-        zIndex: 85,
-        backgroundColor: scrimColor,
-        alignItems: "center",
-        justifyContent: "center",
-        padding: 20,
+        flexDirection: "row",
+        alignItems: "stretch",
+        minWidth: 44,
+        minHeight: 44,
+        borderBottomWidth: isLast ? 0 : 1,
+        borderColor: t.tokens.border,
+        backgroundColor: channel.active
+          ? parseColorToRgba(t.tokens.accent_vivid, 0.08)
+          : t.tokens.elevated,
       }}
     >
       <View
-        testID="channel-switcher"
-        accessibilityLabel="Switch channel"
-        onPress={() => {
-          // Absorb presses inside the sheet so backdrop onPress does not fire.
+        style={{
+          width: 3,
+          backgroundColor: channel.active
+            ? t.tokens.accent_vivid
+            : parseColorToRgba(t.tokens.accent_vivid, 0),
         }}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            props.onClose();
-          }
+      />
+      <View
+        style={{
+          flex: 1,
+          minWidth: 0,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 12,
+          paddingLeft: 11,
+          paddingRight: 14,
+          paddingTop: 12,
+          paddingBottom: 12,
         }}
-        {...glassProps(t, "Sheet", 22, {
-          width: 440,
-          maxWidth: "100%",
-          padding: 20,
-          gap: 14,
-        })}
       >
-        {/* Header */}
         <View
           style={{
-            flexDirection: "row",
+            width: AVATAR_RING_SIZE,
+            height: AVATAR_RING_SIZE,
+            borderRadius: 999,
+            flexShrink: 0,
             alignItems: "center",
-            justifyContent: "space-between",
-            gap: 12,
+            justifyContent: "center",
+            backgroundColor: parseColorToRgba(t.tokens.accent_vivid, channel.active ? 0.18 : 0.1),
+            borderWidth: 1,
+            borderColor: parseColorToRgba(t.tokens.accent_vivid, channel.active ? 0.5 : 0.28),
           }}
         >
-          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <If
+            when={avatarVisible()}
+            else={
+              <View
+                testID={props.testID ? `${props.testID}-avatar-fallback` : undefined}
+                role="image"
+                accessibilityLabel={`${channel.name} profile picture`}
+                style={{
+                  width: AVATAR_SIZE,
+                  height: AVATAR_SIZE,
+                  borderRadius: 999,
+                  overflow: "hidden",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: parseColorToRgba(t.tokens.accent_vivid, channel.active ? 0.24 : 0.16),
+                  borderWidth: 2,
+                  borderColor: t.tokens.elevated,
+                }}
+              >
+                <If
+                  when={hasInitials}
+                  else={<PreetIcon name="user" size={15} color={t.tokens.accent_vivid} />}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: "700", color: t.tokens.accent_vivid }}>
+                    {initials}
+                  </Text>
+                </If>
+              </View>
+            }
+          >
+            <Image
+              testID={props.testID ? `${props.testID}-avatar` : undefined}
+              src={avatarUrl}
+              role="image"
+              accessibilityLabel={`${channel.name} profile picture`}
+              onError={() => avatarFailedUrl.set(avatarUrl)}
+              style={{
+                width: AVATAR_SIZE,
+                height: AVATAR_SIZE,
+                borderRadius: 999,
+                objectFit: "cover",
+                overflow: "hidden",
+                borderWidth: 2,
+                borderColor: t.tokens.elevated,
+                backgroundColor: parseColorToRgba(t.tokens.accent_vivid, 0.14),
+              }}
+            />
+          </If>
+        </View>
+
+        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+          <Text
+            style={{
+              fontSize: 14,
+              lineHeight: 18,
+              fontWeight: channel.active ? "700" : "600",
+              color: t.tokens.ink_active,
+              numberOfLines: 1,
+              textOverflow: "ellipsis",
+            }}
+          >
+            {channel.name}
+          </Text>
+          {handle ? (
             <Text
               style={{
-                fontSize: 18,
-                fontWeight: "700",
-                color: t.tokens.ink_active,
+                fontSize: 12,
+                lineHeight: 16,
+                fontWeight: "600",
+                color: t.tokens.ink_middle,
                 numberOfLines: 1,
                 textOverflow: "ellipsis",
               }}
             >
-              Switch channel
+              {handle}
             </Text>
-            <Text
-              style={{
-                fontSize: 12,
-                color: t.tokens.ink_middle,
-                numberOfLines: 1,
-              }}
-            >
-              Choose which YouTube Music channel is active.
-            </Text>
-          </View>
-
-          <View
-            testID="channel-switcher-close"
-            role="button"
-            accessibilityLabel="Close channel switcher"
-            onPress={props.onClose}
-            onMouseEnter={() => closeHovered.set(true)}
-            onMouseLeave={() => closeHovered.set(false)}
-            focusVisibleStyle={{
-              borderWidth: 1,
-              borderColor: t.tokens.focus,
-            }}
-            style={{
-              width: 32,
-              height: 32,
-              borderRadius: 16,
-              backgroundColor: closeHovered() ? closeHoverBg : closeBg,
-              borderWidth: 1,
-              borderColor: t.tokens.border,
-              alignItems: "center",
-              justifyContent: "center",
-              flexShrink: 0,
-            }}
-          >
-            <PreetIcon
-              name="close"
-              size={14}
-              color={closeHovered() ? t.tokens.ink_active : t.tokens.ink_middle}
-            />
-          </View>
+          ) : null}
         </View>
 
-        {/* Inline rollback error + retry */}
-        {safeErrorMessage ? (
+        {isPending ? (
           <View
-            testID="channel-switcher-error"
-            role="alert"
             style={{
               flexDirection: "row",
               alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-              borderRadius: 12,
+              gap: 4,
+              flexShrink: 0,
+              paddingLeft: 9,
+              paddingRight: 9,
+              paddingTop: 4,
+              paddingBottom: 4,
+              borderRadius: 999,
               borderWidth: 1,
-              borderColor: errorBorder,
-              backgroundColor: errorBg,
-              paddingLeft: 12,
-              paddingRight: 10,
-              paddingTop: 9,
-              paddingBottom: 9,
+              borderColor: parseColorToRgba(t.tokens.accent_vivid, 0.28),
+              backgroundColor: parseColorToRgba(t.tokens.accent_vivid, 0.14),
             }}
           >
-            <Text
-              style={{
-                flex: 1,
-                minWidth: 0,
-                fontSize: 12,
-                lineHeight: 17,
-                color: t.tokens.destructive,
-              }}
-            >
-              {safeErrorMessage}
+            <PreetIcon name="refresh" size={12} color={t.tokens.accent_vivid} />
+            <Text style={{ fontSize: 11, fontWeight: "600", color: t.tokens.accent_vivid }}>
+              Switching…
             </Text>
-
-            {props.onRetry ? (
-              <View
-                testID="channel-switcher-retry"
-                role="button"
-                accessibilityLabel="Retry channel switch"
-                accessibilityState={{ disabled: hasPending }}
-                onPress={() => {
-                  if (!hasPending) void props.onRetry?.();
-                }}
-                onMouseEnter={() => retryHovered.set(true)}
-                onMouseLeave={() => retryHovered.set(false)}
-                focusVisibleStyle={{
-                  borderWidth: 1,
-                  borderColor: t.tokens.focus,
-                }}
-                style={{
-                  borderRadius: 8,
-                  borderWidth: 1,
-                  borderColor: errorBorder,
-                  backgroundColor: retryHovered() ? retryHoverBg : retryBg,
-                  paddingLeft: 10,
-                  paddingRight: 10,
-                  paddingTop: 5,
-                  paddingBottom: 5,
-                  opacity: hasPending ? 0.55 : 1,
-                  flexShrink: 0,
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: 12,
-                    fontWeight: "600",
-                    color: t.tokens.ink_active,
-                    numberOfLines: 1,
-                  }}
-                >
-                  Retry
-                </Text>
-              </View>
-            ) : null}
           </View>
-        ) : null}
+        ) : channel.active ? (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              flexShrink: 0,
+              paddingLeft: 9,
+              paddingRight: 9,
+              paddingTop: 4,
+              paddingBottom: 4,
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: parseColorToRgba(t.tokens.accent_vivid, 0.35),
+              backgroundColor: parseColorToRgba(t.tokens.accent_vivid, 0.18),
+            }}
+          >
+            <PreetIcon name="check" size={12} color={t.tokens.accent_vivid} />
+            <Text style={{ fontSize: 11, fontWeight: "700", color: t.tokens.accent_vivid }}>
+              Active
+            </Text>
+          </View>
+        ) : (
+          <View
+            style={{
+              flexShrink: 0,
+              paddingLeft: 10,
+              paddingRight: 10,
+              paddingTop: 4,
+              paddingBottom: 4,
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: t.tokens.border,
+              backgroundColor: t.tokens.surface,
+            }}
+          >
+            <Text style={{ fontSize: 11, fontWeight: "600", color: t.tokens.ink_near }}>
+              Switch
+            </Text>
+          </View>
+        )}
+      </View>
+    </View>
+  );
+}
 
-        {/* 56pt opaque channel rows — ZERO blur inside rows */}
-        <View style={{ gap: 6 }}>
-          {props.channels.length === 0 ? (
-            <View
-              style={{
-                height: 56,
-                borderRadius: 14,
-                backgroundColor: t.tokens.surface,
-                borderWidth: 1,
-                borderColor: t.tokens.border,
-                alignItems: "center",
-                justifyContent: "center",
-                paddingLeft: 14,
-                paddingRight: 14,
-              }}
-            >
-              <Text
-                style={{
-                  fontSize: 13,
-                  color: t.tokens.ink_distant,
-                  numberOfLines: 1,
-                }}
-              >
-                No channels available
-              </Text>
-            </View>
-          ) : (
-            props.channels.map((ch) => {
-              const isSwitching = pendingId === ch.dataSyncId;
-              const isActive = ch.active;
-              const isHovered = hoveredId() === ch.dataSyncId;
-              const safeHandle = sanitizeDisplayHandle(ch.handle);
-              const disabled = hasPending && !isSwitching;
+export function ChannelSwitcher(props: ChannelSwitcherProps) {
+  const t = props.theme;
 
-              const rowBg = isActive || isHovered ? t.tokens.elevated : t.tokens.surface;
-              const rowBorder = isSwitching
-                ? t.tokens.accent_vivid
-                : isActive
-                  ? parseColorToRgba(t.tokens.accent_vivid, isDark ? 0.42 : 0.34)
-                  : t.tokens.border;
+  if (props.channels.length === 0) {
+    return null;
+  }
 
-              return (
-                <View
-                  testID={`channel-row-${ch.dataSyncId}`}
-                  role="button"
-                  accessibilityLabel={
-                    isSwitching
-                      ? `Switching to ${ch.name}`
-                      : isActive
-                        ? `${ch.name}, active channel`
-                        : `Switch to ${ch.name}`
-                  }
-                  accessibilityState={{
-                    selected: isActive,
-                    busy: isSwitching,
-                    disabled: hasPending,
-                  }}
-                  onPress={() => {
-                    if (hasPending || isActive) return;
-                    props.onSelectChannel(ch.dataSyncId);
-                  }}
-                  onMouseEnter={() => hoveredId.set(ch.dataSyncId)}
-                  onMouseLeave={() => {
-                    if (hoveredId() === ch.dataSyncId) hoveredId.set(null);
-                  }}
-                  focusVisibleStyle={{
-                    borderWidth: 1,
-                    borderColor: t.tokens.focus,
-                  }}
-                  style={{
-                    height: 56,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 12,
-                    borderRadius: 14,
-                    borderWidth: 1,
-                    borderColor: rowBorder,
-                    backgroundColor: rowBg,
-                    paddingLeft: 12,
-                    paddingRight: 14,
-                    opacity: disabled ? 0.65 : 1,
-                  }}
-                >
-                  {/* 36pt avatar / initial circle */}
-                  <View
-                    style={{
-                      width: 36,
-                      height: 36,
-                      borderRadius: 18,
-                      backgroundColor: avatarBg,
-                      alignItems: "center",
-                      justifyContent: "center",
-                      overflow: "hidden",
-                      flexShrink: 0,
-                    }}
-                  >
-                    {ch.avatarUrl ? (
-                      <Image
-                        src={ch.avatarUrl}
-                        style={{
-                          width: 36,
-                          height: 36,
-                          borderRadius: 18,
-                        }}
-                      />
-                    ) : (
-                      <Text
-                        style={{
-                          fontSize: 14,
-                          fontWeight: "700",
-                          color: t.tokens.accent_vivid,
-                        }}
-                      >
-                        {channelInitial(ch.name)}
-                      </Text>
-                    )}
-                  </View>
-
-                  {/* Name & @handle */}
-                  <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-                    <Text
-                      style={{
-                        fontSize: 14,
-                        fontWeight: isActive ? "600" : "500",
-                        color: t.tokens.ink_active,
-                        numberOfLines: 1,
-                        textOverflow: "ellipsis",
-                      }}
-                    >
-                      {ch.name}
-                    </Text>
-                    {safeHandle ? (
-                      <Text
-                        style={{
-                          fontSize: 12,
-                          color: t.tokens.ink_distant,
-                          numberOfLines: 1,
-                          textOverflow: "ellipsis",
-                        }}
-                      >
-                        {safeHandle}
-                      </Text>
-                    ) : null}
-                  </View>
-
-                  {/* Keep previous check icon until atomic confirmation; target shows "Switching…" */}
-                  {isSwitching ? (
-                    <Text
-                      testID="channel-row-switching"
-                      style={{
-                        fontSize: 12,
-                        fontWeight: "600",
-                        color: t.tokens.accent_vivid,
-                        numberOfLines: 1,
-                        flexShrink: 0,
-                      }}
-                    >
-                      Switching…
-                    </Text>
-                  ) : isActive ? (
-                    <View
-                      testID="channel-row-check"
-                      style={{
-                        width: 24,
-                        height: 24,
-                        borderRadius: 12,
-                        backgroundColor: avatarBg,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        flexShrink: 0,
-                      }}
-                    >
-                      <PreetIcon
-                        name="check"
-                        size={13}
-                        color={t.tokens.accent_vivid}
-                        strokeWidth={2.2}
-                      />
-                    </View>
-                  ) : null}
-                </View>
-              );
-            })
-          )}
+  return (
+    <View testID={props.testID} style={{ gap: 8 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingLeft: 2 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <PreetIcon name="users" size={14} color={t.tokens.ink_middle} />
+          <Text style={{ fontSize: 13, fontWeight: "700", color: t.tokens.ink_active }}>
+            Brand Accounts &amp; Channels
+          </Text>
         </View>
+        <Text style={{ fontSize: 11, color: t.tokens.ink_distant, fontVariant: ["tabular-nums"] }}>
+          {props.channels.length} available
+        </Text>
+      </View>
+
+      <View
+        style={{
+          borderRadius: 14,
+          borderWidth: 1,
+          borderColor: t.tokens.border,
+          backgroundColor: t.tokens.elevated,
+          overflow: "hidden",
+        }}
+      >
+        {props.channels.map((channel, index) => (
+          <ChannelRow
+            t={t}
+            channel={channel}
+            isPending={props.pendingChannelId === channel.dataSyncId}
+            isLast={index === props.channels.length - 1}
+            disabled={Boolean(props.disabled || props.pendingChannelId !== null)}
+            testID={props.testID ? `${props.testID}-item-${channel.dataSyncId}` : undefined}
+            onSelect={props.onSelectChannel}
+          />
+        ))}
       </View>
     </View>
   );

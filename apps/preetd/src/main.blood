@@ -250,6 +250,7 @@ pub fn main() -> u8 {
                             preet_daemon_uds_ffi.UdsC,
                             preet_daemon_uds_ffi.UdsPollC,
                             preet_storage_sqlite_ffi.SqliteC,
+                            std.sys.SystemFs,
                             std.mem.Arena,
                         } {
                             serve_multi_client_uds(
@@ -262,7 +263,7 @@ pub fn main() -> u8 {
                         }
                         true
                     } else {
-                        let (_, ok) = provide { preet_daemon_uds_ffi.UdsC, std.mem.Arena } {
+                        let (_, ok) = provide { preet_daemon_uds_ffi.UdsC, std.sys.SystemFs, std.mem.Arena } {
                             serve_one_uds_request(move ready_rt, socket_path)?
                         }
                         ok

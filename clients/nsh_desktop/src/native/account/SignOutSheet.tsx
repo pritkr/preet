@@ -1,271 +1,180 @@
-/**
- * Calm centered confirmation modal for signing out of Preet.
- *
- * - Max width 440pt, radius 22, frosted outer surface via `glassProps("Sheet")`.
- * - Zero blur inside buttons/rows.
- * - Cancel is the safe primary default; Sign out uses semantic critical tint.
- * - Zero raw hex literals; zero React `key` props; `numberOfLines` inside `style`.
- */
-
+// Sign-out confirmation sheet that explains encrypted vault wiping clearly.
 import { Text, View } from "nsh";
 import { parseColorToRgba } from "../../kawarp_shader";
 import type { ResolvedTheme } from "../../themes";
 import { PreetIcon } from "../icons/PreetIcons";
-import { glassProps } from "../materials/glass_policy";
-import { sanitizeSafeMessage } from "./account_model";
+
+function focusRing(t: ResolvedTheme) {
+  return {
+    outlineWidth: 2,
+    outlineColor: t.tokens.focus,
+    outlineStyle: "solid" as const,
+    outlineOffset: 2,
+  };
+}
 
 export interface SignOutSheetProps {
-  readonly open: boolean;
   readonly theme: ResolvedTheme;
-  readonly channelName?: string | null;
+  readonly accountName?: string;
   readonly busy?: boolean;
-  readonly errorMessage?: string | null;
+  readonly onConfirm: () => void;
   readonly onCancel: () => void;
-  readonly onConfirmSignOut: () => void;
+  readonly testID?: string;
 }
 
 export function SignOutSheet(props: SignOutSheetProps) {
-  if (!props.open) return null;
-
   const t = props.theme;
-  const isDark = t.polarity === "dark";
-  const busy = props.busy ?? false;
-  const scrimColor = parseColorToRgba(t.tokens.foundation, isDark ? 0.56 : 0.36);
-  const sheetGlass = glassProps(t, "Sheet", 22, {
-    width: "100%",
-    maxWidth: 440,
-    padding: 24,
-    gap: 18,
-  });
-
-  const criticalBg = parseColorToRgba(t.tokens.destructive, isDark ? 0.18 : 0.12);
-  const criticalBorder = parseColorToRgba(t.tokens.destructive, isDark ? 0.48 : 0.38);
-  const closeBg = parseColorToRgba(t.tokens.ink_active, isDark ? 0.08 : 0.06);
-
-  const channelSuffix =
-    props.channelName && props.channelName.trim().length > 0
-      ? ` for ${props.channelName.trim()}`
-      : "";
-  const safeErrorMessage = props.errorMessage
-    ? sanitizeSafeMessage(
-        props.errorMessage,
-        "Couldn't sign out right now. Please try again.",
-      )
-    : null;
+  const label = props.accountName?.trim() || "your YouTube Music account";
 
   return (
     <View
-      testID="sign-out-sheet-backdrop"
-      accessibilityLabel="Sign out confirmation dialog"
+      testID={props.testID}
       style={{
-        position: "absolute",
-        top: 0,
-        right: 0,
-        bottom: 0,
-        left: 0,
-        zIndex: 95,
-        backgroundColor: scrimColor,
-        alignItems: "center",
-        justifyContent: "center",
-        padding: 24,
-      }}
-      onPress={busy ? undefined : props.onCancel}
-      onKeyDown={(e) => {
-        if (e.key === "Escape" && !busy) {
-          props.onCancel();
-        }
+        borderRadius: 18,
+        borderWidth: 1,
+        borderColor: t.tokens.border,
+        backgroundColor: t.tokens.elevated,
+        padding: 18,
+        gap: 14,
       }}
     >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+        <View
+          style={{
+            width: 40,
+            height: 40,
+            flexShrink: 0,
+            borderRadius: 999,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: parseColorToRgba(t.tokens.destructive, 0.14),
+          }}
+        >
+          <PreetIcon name="log_out" size={18} color={t.tokens.destructive} />
+        </View>
+        <View style={{ flex: 1, gap: 2 }}>
+          <Text role="header" style={{ fontSize: 17, lineHeight: 22, fontWeight: "700", color: t.tokens.ink_active }}>
+            Sign out of Preet?
+          </Text>
+          <Text style={{ fontSize: 12, lineHeight: 17, color: t.tokens.ink_distant }}>
+            This signs out of {label} and wipes the encrypted local vault.
+          </Text>
+        </View>
+      </View>
+
       <View
-        testID="sign-out-sheet-card"
-        {...(sheetGlass.ios ? { ios: sheetGlass.ios } : {})}
-        {...(sheetGlass.windows ? { windows: sheetGlass.windows } : {})}
-        style={sheetGlass.style}
-        onPress={() => {
-          // Absorb presses inside the modal card so backdrop dismissal does not fire.
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Escape" && !busy) {
-            props.onCancel();
-          }
+        style={{
+          borderRadius: 12,
+          borderWidth: 1,
+          borderColor: t.tokens.border,
+          backgroundColor: t.tokens.foundation,
+          padding: 12,
+          gap: 10,
         }}
       >
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "flex-start",
-            justifyContent: "space-between",
-            gap: 12,
-          }}
-        >
-          <View style={{ flex: 1, minWidth: 0, gap: 6 }}>
-            <Text
-              style={{
-                fontSize: 20,
-                lineHeight: 26,
-                fontWeight: "600",
-                color: t.tokens.ink_active,
-              }}
-            >
-              Sign out of Preet?
-            </Text>
-            <Text
-              style={{
-                fontSize: 14,
-                lineHeight: 20,
-                color: t.tokens.ink_near,
-              }}
-            >
-              {`This removes your local session cookies and saved account details${channelSuffix} from this device.`}
-            </Text>
-          </View>
-
+        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 9 }}>
           <View
-            testID="sign-out-sheet-close"
-            accessibilityLabel="Close sign out dialog"
             style={{
-              width: 32,
-              height: 32,
-              borderRadius: 16,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: closeBg,
-              opacity: busy ? 0.5 : 1,
+              width: 8,
+              height: 8,
+              borderRadius: 999,
+              marginTop: 4,
+              backgroundColor: t.tokens.destructive,
             }}
-            onPress={busy ? undefined : props.onCancel}
-          >
-            <PreetIcon name="close" size={16} color={t.tokens.ink_middle} />
+          />
+          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+            <Text style={{ fontSize: 12, fontWeight: "700", color: t.tokens.ink_active }}>
+              Removed on this device
+            </Text>
+            <Text style={{ fontSize: 12, color: t.tokens.ink_middle }}>
+              Cookies, OAuth tokens, and your local vault key.
+            </Text>
           </View>
         </View>
 
+        <View style={{ height: 1, backgroundColor: t.tokens.border }} />
+
+        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 9 }}>
+          <View
+            style={{
+              width: 8,
+              height: 8,
+              borderRadius: 999,
+              marginTop: 4,
+              backgroundColor: t.tokens.status_ok,
+            }}
+          />
+          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+            <Text style={{ fontSize: 12, fontWeight: "700", color: t.tokens.ink_active }}>
+              Kept safe
+            </Text>
+            <Text style={{ fontSize: 12, color: t.tokens.ink_middle }}>
+              Local downloads and playlists.
+            </Text>
+          </View>
+        </View>
+      </View>
+
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 10 }}>
         <View
+          testID={props.testID ? `${props.testID}-cancel` : undefined}
+          role="button"
+          disabled={props.busy}
+          accessibilityLabel="Cancel sign out"
+          onPress={() => {
+            if (!props.busy) props.onCancel();
+          }}
+          hoverStyle={{ backgroundColor: parseColorToRgba(t.tokens.ink_active, 0.08) }}
+          activeStyle={{ opacity: 0.8 }}
+          focusVisibleStyle={focusRing(t)}
           style={{
-            borderRadius: 14,
+            minWidth: 44,
+            minHeight: 44,
+            alignItems: "center",
+            justifyContent: "center",
+            paddingLeft: 16,
+            paddingRight: 16,
+            paddingTop: 10,
+            paddingBottom: 10,
+            borderRadius: 10,
             borderWidth: 1,
             borderColor: t.tokens.border,
-            backgroundColor: parseColorToRgba(t.tokens.surface, isDark ? 0.55 : 0.72),
-            padding: 14,
-            gap: 4,
+            opacity: props.busy ? 0.6 : 1,
           }}
         >
-          <Text
-            style={{
-              fontSize: 13,
-              lineHeight: 18,
-              fontWeight: "600",
-              color: t.tokens.ink_active,
-            }}
-          >
-            You can keep listening anonymously
-          </Text>
-          <Text
-            style={{
-              fontSize: 13,
-              lineHeight: 18,
-              color: t.tokens.ink_middle,
-            }}
-          >
-            Local preferences, themes, and downloaded files stay on this device. You can sign in again or import cookies at any time.
+          <Text style={{ fontSize: 13, fontWeight: "600", color: t.tokens.ink_active }}>
+            Cancel
           </Text>
         </View>
 
-        {safeErrorMessage ? (
-          <View
-            testID="sign-out-sheet-error"
-            accessibilityLabel={safeErrorMessage}
-            style={{
-              borderRadius: 12,
-              borderWidth: 1,
-              borderColor: criticalBorder,
-              backgroundColor: criticalBg,
-              paddingLeft: 12,
-              paddingRight: 12,
-              paddingTop: 10,
-              paddingBottom: 10,
-            }}
-          >
-            <Text
-              style={{
-                fontSize: 13,
-                lineHeight: 18,
-                color: t.tokens.destructive,
-              }}
-            >
-              {safeErrorMessage}
-            </Text>
-          </View>
-        ) : null}
-
         <View
+          testID={props.testID ? `${props.testID}-confirm` : undefined}
+          role="button"
+          disabled={props.busy}
+          accessibilityLabel="Confirm sign out and wipe vault"
+          onPress={() => {
+            if (!props.busy) props.onConfirm();
+          }}
+          hoverStyle={{ opacity: 0.9 }}
+          activeStyle={{ opacity: 0.8 }}
+          focusVisibleStyle={focusRing(t)}
           style={{
-            flexDirection: "row",
+            minWidth: 44,
+            minHeight: 44,
             alignItems: "center",
-            justifyContent: "flex-end",
-            gap: 10,
-            paddingTop: 4,
+            justifyContent: "center",
+            paddingLeft: 16,
+            paddingRight: 16,
+            paddingTop: 10,
+            paddingBottom: 10,
+            borderRadius: 10,
+            backgroundColor: t.tokens.destructive,
+            opacity: props.busy ? 0.6 : 1,
           }}
         >
-          <View
-            testID="sign-out-sheet-cancel"
-            accessibilityLabel="Cancel sign out"
-            style={{
-              borderRadius: 12,
-              backgroundColor: t.tokens.accent_vivid,
-              paddingLeft: 18,
-              paddingRight: 18,
-              paddingTop: 10,
-              paddingBottom: 10,
-              minHeight: 40,
-              alignItems: "center",
-              justifyContent: "center",
-              opacity: busy ? 0.6 : 1,
-            }}
-            onPress={busy ? undefined : props.onCancel}
-          >
-            <Text
-              style={{
-                fontSize: 14,
-                lineHeight: 20,
-                fontWeight: "600",
-                color: t.tokens.on_accent,
-                numberOfLines: 1,
-              }}
-            >
-              Cancel
-            </Text>
-          </View>
-
-          <View
-            testID="sign-out-sheet-confirm"
-            accessibilityLabel={busy ? "Signing out" : "Confirm sign out"}
-            style={{
-              borderRadius: 12,
-              borderWidth: 1,
-              borderColor: criticalBorder,
-              backgroundColor: criticalBg,
-              paddingLeft: 18,
-              paddingRight: 18,
-              paddingTop: 10,
-              paddingBottom: 10,
-              minHeight: 40,
-              alignItems: "center",
-              justifyContent: "center",
-              opacity: busy ? 0.6 : 1,
-            }}
-            onPress={busy ? undefined : props.onConfirmSignOut}
-          >
-            <Text
-              style={{
-                fontSize: 14,
-                lineHeight: 20,
-                fontWeight: "600",
-                color: t.tokens.destructive,
-                numberOfLines: 1,
-              }}
-            >
-              {busy ? "Signing out..." : "Sign out"}
-            </Text>
-          </View>
+          <Text style={{ fontSize: 13, fontWeight: "700", color: t.tokens.on_accent }}>
+            {props.busy ? "Signing out…" : "Sign out & wipe vault"}
+          </Text>
         </View>
       </View>
     </View>

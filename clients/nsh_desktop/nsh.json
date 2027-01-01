@@ -1,8 +1,65 @@
 {
   "name": "Preet",
   "id": "dev.preet.music",
-  "version": "0.1.0",
-  "build": 1,
+  "version": "0.2.0",
+  "build": 2,
+  "minRuntime": "0.12.0",
   "appearance": "system",
-  "theme": "theme.json"
+  "theme": "theme.json",
+  "capabilities": {
+    "network": {
+      "hosts": [
+        "127.0.0.1",
+        "localhost",
+        "music.youtube.com",
+        "www.youtube.com",
+        "youtubei.googleapis.com",
+        "*.googlevideo.com",
+        "lh3.googleusercontent.com",
+        "*.googleusercontent.com",
+        "*.ggpht.com",
+        "yt3.googleusercontent.com",
+        "i.ytimg.com",
+        "*.ytimg.com",
+        "lrclib.net",
+        "unison.betterlyrics.org",
+        "lyrics.api.dacubeking.com",
+        "jnn-pa.googleapis.com",
+        "www.google.com",
+        "www.gstatic.com",
+        "accounts.google.com",
+        "oauth2.googleapis.com"
+      ]
+    },
+    "openUrl": {
+      "schemes": ["https"]
+    },
+    "webview": {
+      "hosts": [
+        "accounts.google.com",
+        "accounts.google.co.in",
+        "accounts.google.co.uk",
+        "*.google.com",
+        "*.google.co.in",
+        "accounts.youtube.com",
+        "consent.google.com",
+        "consent.google.co.in",
+        "consent.youtube.com",
+        "myaccount.google.com",
+        "gds.google.com",
+        "music.youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "*.youtube.com",
+        "www.google.com",
+        "www.google.co.in"
+      ],
+      "input": true
+    },
+    "audio": true,
+    "process": {
+      "env": ["PREET_BRIDGE_TOKEN", "PREET_BRIDGE_PORT"]
+    },
+    "application": true
+  }
 }

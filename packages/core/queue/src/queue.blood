@@ -693,3 +693,473 @@ test "u64 boundary indices and atomic item_id exhaustion do not trap or partiall
     })?
     assert oob.snapshot.current_index == .Some(oob.snapshot.entries.len() - 1)
 }
+
+
+test "new engine defaults and set_queue boundaries" {
+    let q = QueueEngine.new()
+    assert q.snapshot.queue_rev == 1
+    assert q.snapshot.current_index.is_none()
+    assert q.snapshot.entries.is_empty()
+    assert q.next_item_id == 1
+    assert next_index(q, .Off).is_none()
+    assert lookahead_entries(q).is_empty()
+
+    // Empty SetQueue keeps current_index None and does not consume item ids.
+    let rev = apply_mutation(mut q, .SetQueue {
+        expected_queue_rev: 1,
+        tracks: [],
+        start_index: 42,
+    })?
+    assert rev == 2
+    assert q.snapshot.entries.is_empty()
+    assert q.snapshot.current_index.is_none()
+    assert q.next_item_id == 1
+
+    // Out-of-range start_index clamps to the last entry and tracks are system-added.
+    let rev2 = apply_mutation(mut q, .SetQueue {
+        expected_queue_rev: rev,
+        tracks: [make_track("a", "A"), make_track("b", "B")],
+        start_index: std.u64.MAX,
+    })?
+    assert rev2 == 3
+    assert q.snapshot.current_index == .Some(1)
+    assert q.snapshot.entries[1].track.id == "b"
+    assert q.next_item_id == 3
+    assert !q.snapshot.entries[0].added_by_user
+    assert !q.snapshot.entries[1].added_by_user
+    let old_id0 = q.snapshot.entries[0].item_id
+
+    // Replacing the queue allocates fresh item ids and never reuses old ones.
+    let rev3 = apply_mutation(mut q, .SetQueue {
+        expected_queue_rev: rev2,
+        tracks: [make_track("a", "A")],
+        start_index: 0,
+    })?
+    assert rev3 == 4
+    assert q.snapshot.entries.len() == 1
+    assert q.snapshot.entries[0].item_id > old_id0
+    assert q.snapshot.current_index == .Some(0)
+}
+
+test "append and play_next ordering, user flags, and current index preservation" {
+    let q = QueueEngine.new()
+    let rev = apply_mutation(mut q, .Append {
+        expected_queue_rev: 1,
+        tracks: [make_track("a", "A"), make_track("b", "B")],
+    })?
+    assert rev == 2
+    assert q.snapshot.entries.len() == 2
+    assert q.snapshot.entries[0].track.id == "a"
+    assert q.snapshot.entries[1].track.id == "b"
+    assert q.snapshot.entries[0].added_by_user
+    assert q.snapshot.entries[1].added_by_user
+    assert q.snapshot.current_index == .Some(0)
+    assert q.snapshot.entries[0].item_id == 1
+    assert q.snapshot.entries[1].item_id == 2
+
+    // Append to a non-empty queue leaves the current entry alone.
+    let rev2 = apply_mutation(mut q, .Append {
+        expected_queue_rev: rev,
+        tracks: [make_track("c", "C")],
+    })?
+    assert rev2 == 3
+    assert q.snapshot.current_index == .Some(0)
+    assert q.snapshot.entries[2].track.id == "c"
+
+    // PlayNext inserts the batch after the current index in order.
+    let rev3 = apply_mutation(mut q, .PlayNext {
+        expected_queue_rev: rev2,
+        tracks: [make_track("p", "P"), make_track("q", "Q")],
+    })?
+    assert rev3 == 4
+    assert q.snapshot.entries.len() == 5
+    assert q.snapshot.entries[0].track.id == "a"
+    assert q.snapshot.entries[1].track.id == "p"
+    assert q.snapshot.entries[2].track.id == "q"
+    assert q.snapshot.entries[3].track.id == "b"
+    assert q.snapshot.entries[4].track.id == "c"
+    assert q.snapshot.current_index == .Some(0)
+
+    // PlayNext with no current entry inserts at the front and keeps current None.
+    q.snapshot.current_index = .None
+    let rev4 = apply_mutation(mut q, .PlayNext {
+        expected_queue_rev: rev3,
+        tracks: [make_track("front", "Front")],
+    })?
+    assert rev4 == 5
+    assert q.snapshot.entries[0].track.id == "front"
+    assert q.snapshot.current_index.is_none()
+
+    // PlayNext on an empty queue selects the inserted entry as current.
+    let fresh = QueueEngine.new()
+    let rev5 = apply_mutation(mut fresh, .PlayNext {
+        expected_queue_rev: 1,
+        tracks: [make_track("only", "Only")],
+    })?
+    assert rev5 == 2
+    assert fresh.snapshot.current_index == .Some(0)
+    assert fresh.snapshot.entries[0].track.id == "only"
+
+    // Empty Append still bumps the revision.
+    let rev6 = apply_mutation(mut fresh, .Append {
+        expected_queue_rev: rev5,
+        tracks: [],
+    })?
+    assert rev6 == 3
+    assert fresh.snapshot.entries.len() == 1
+}
+
+test "unknown item_id mutations fail closed without state change" {
+    let q = make_queue_with_start(1)?
+    let before_rev = q.snapshot.queue_rev
+    let before_next = q.next_item_id
+    let before_cur = q.snapshot.current_index
+    let id0 = q.snapshot.entries[0].item_id
+    let id1 = q.snapshot.entries[1].item_id
+    let id2 = q.snapshot.entries[2].item_id
+
+    let rm = try {
+        let _ = apply_mutation(mut q, .Remove { expected_queue_rev: before_rev, item_id: 0 })?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert rm
+    let mv = try {
+        let _ = apply_mutation(mut q, .Move { expected_queue_rev: before_rev, item_id: 999, to_index: 0 })?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert mv
+    let jmp = try {
+        let _ = apply_mutation(mut q, .JumpTo { expected_queue_rev: before_rev, item_id: 999 })?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert jmp
+    assert q.snapshot.queue_rev == before_rev
+    assert q.next_item_id == before_next
+    assert q.snapshot.current_index == before_cur
+    assert q.snapshot.entries[0].item_id == id0
+    assert q.snapshot.entries[1].item_id == id1
+    assert q.snapshot.entries[2].item_id == id2
+
+    // Moving an item to its current slot still fences the revision.
+    let rev = apply_mutation(mut q, .Move {
+        expected_queue_rev: before_rev,
+        item_id: id1,
+        to_index: 1,
+    })?
+    assert rev == before_rev + 1
+    assert q.snapshot.current_index == .Some(1)
+    assert q.snapshot.entries[0].item_id == id0
+    assert q.snapshot.entries[1].item_id == id1
+    assert q.snapshot.entries[2].item_id == id2
+}
+
+test "move reorders entries and current_index follows the active item" {
+    let q = QueueEngine.new()
+    let rev = apply_mutation(mut q, .SetQueue {
+        expected_queue_rev: 1,
+        tracks: [
+            make_track("a", "A"),
+            make_track("b", "B"),
+            make_track("c", "C"),
+            make_track("d", "D"),
+        ],
+        start_index: 1,
+    })?
+    let id_a = q.snapshot.entries[0].item_id
+    let id_b = q.snapshot.entries[1].item_id
+    let id_c = q.snapshot.entries[2].item_id
+    let id_d = q.snapshot.entries[3].item_id
+
+    // Move first entry to the end: active item b shifts to index 0.
+    let rev2 = apply_mutation(mut q, .Move { expected_queue_rev: rev, item_id: id_a, to_index: 3 })?
+    assert rev2 == rev + 1
+    assert q.snapshot.entries[0].item_id == id_b
+    assert q.snapshot.entries[1].item_id == id_c
+    assert q.snapshot.entries[2].item_id == id_d
+    assert q.snapshot.entries[3].item_id == id_a
+    assert q.snapshot.current_index == .Some(0)
+
+    // Move the active item itself: current_index follows it.
+    let rev3 = apply_mutation(mut q, .Move { expected_queue_rev: rev2, item_id: id_b, to_index: 2 })?
+    assert q.snapshot.entries[0].item_id == id_c
+    assert q.snapshot.entries[1].item_id == id_d
+    assert q.snapshot.entries[2].item_id == id_b
+    assert q.snapshot.entries[3].item_id == id_a
+    assert q.snapshot.current_index == .Some(2)
+
+    // to_index clamps to the last slot.
+    let rev4 = apply_mutation(mut q, .Move { expected_queue_rev: rev3, item_id: id_c, to_index: 1000 })?
+    assert rev4 == rev3 + 1
+    assert q.snapshot.entries[0].item_id == id_d
+    assert q.snapshot.entries[1].item_id == id_b
+    assert q.snapshot.entries[2].item_id == id_a
+    assert q.snapshot.entries[3].item_id == id_c
+    assert q.snapshot.current_index == .Some(1)
+
+    // No current entry: move keeps current_index None.
+    q.snapshot.current_index = .None
+    let _ = apply_mutation(mut q, .Move { expected_queue_rev: rev4, item_id: id_c, to_index: 0 })?
+    assert q.snapshot.current_index.is_none()
+    assert q.snapshot.entries[0].item_id == id_c
+    assert q.snapshot.entries[3].item_id == id_a
+}
+
+test "remove before current shifts focus and remove after current preserves it" {
+    let q = make_queue_with_start(2)?
+    let id0 = q.snapshot.entries[0].item_id
+    let id1 = q.snapshot.entries[1].item_id
+    let id2 = q.snapshot.entries[2].item_id
+
+    // Removing an entry before current shifts current_index down by one.
+    let rev = apply_mutation(mut q, .Remove { expected_queue_rev: 2, item_id: id0 })?
+    assert rev == 3
+    assert q.snapshot.current_index == .Some(1)
+    assert q.snapshot.entries[0].item_id == id1
+    assert q.snapshot.entries[1].item_id == id2
+
+    // Removing while current_index is None keeps it None.
+    q.snapshot.current_index = .None
+    let rev2 = apply_mutation(mut q, .Remove { expected_queue_rev: rev, item_id: id2 })?
+    assert rev2 == 4
+    assert q.snapshot.current_index.is_none()
+    assert q.snapshot.entries.len() == 1
+    assert q.snapshot.entries[0].item_id == id1
+
+    // Removing an entry after current keeps current_index unchanged.
+    let q2 = make_queue_with_start(0)?
+    let a0 = q2.snapshot.entries[0].item_id
+    let a2 = q2.snapshot.entries[2].item_id
+    let rev3 = apply_mutation(mut q2, .Remove { expected_queue_rev: 2, item_id: a2 })?
+    assert rev3 == 3
+    assert q2.snapshot.current_index == .Some(0)
+    assert q2.snapshot.entries.len() == 2
+    assert q2.snapshot.entries[0].item_id == a0
+}
+
+test "jump_to and clear semantics" {
+    let q = make_queue_with_start(0)?
+    let id0 = q.snapshot.entries[0].item_id
+    let id2 = q.snapshot.entries[2].item_id
+
+    let rev = apply_mutation(mut q, .JumpTo { expected_queue_rev: 2, item_id: id2 })?
+    assert rev == 3
+    assert q.snapshot.current_index == .Some(2)
+    assert q.snapshot.entries[0].item_id == id0
+
+    // Jumping to the already-current item still bumps the revision.
+    let rev2 = apply_mutation(mut q, .JumpTo { expected_queue_rev: rev, item_id: id2 })?
+    assert rev2 == 4
+    assert q.snapshot.current_index == .Some(2)
+
+    let rev3 = apply_mutation(mut q, .Clear { expected_queue_rev: rev2 })?
+    assert rev3 == 5
+    assert q.snapshot.entries.is_empty()
+    assert q.snapshot.current_index.is_none()
+
+    // Clearing an already-empty queue still fences and bumps.
+    let rev4 = apply_mutation(mut q, .Clear { expected_queue_rev: rev3 })?
+    assert rev4 == 6
+    assert q.snapshot.entries.is_empty()
+    assert q.snapshot.current_index.is_none()
+    assert q.next_item_id == 4
+}
+
+test "queue_rev saturates at u64::MAX without wrapping" {
+    let q = make_queue_with_start(0)?
+    q.snapshot.queue_rev = std.u64.MAX
+    let stale = try {
+        let _ = apply_mutation(mut q, .Clear { expected_queue_rev: std.u64.MAX - 1 })?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert stale
+    assert q.snapshot.queue_rev == std.u64.MAX
+    assert q.snapshot.entries.len() == 3
+
+    let rev = apply_mutation(mut q, .Append {
+        expected_queue_rev: std.u64.MAX,
+        tracks: [make_track("sat", "Sat")],
+    })?
+    assert rev == std.u64.MAX
+    assert q.snapshot.queue_rev == std.u64.MAX
+    assert q.snapshot.entries.len() == 4
+    assert q.snapshot.entries[3].track.id == "sat"
+
+    // Saturated revision still matches subsequent mutations and never wraps to 0.
+    let rev2 = apply_mutation(mut q, .JumpTo {
+        expected_queue_rev: rev,
+        item_id: q.snapshot.entries[0].item_id,
+    })?
+    assert rev2 == std.u64.MAX
+    assert q.snapshot.current_index == .Some(0)
+}
+
+test "shuffle is deterministic for a seed and handles unpinned or out-of-range current" {
+    let q1 = make_queue_with_start(1)?
+    let q2 = make_queue_with_start(1)?
+    let r1 = shuffle_queue(mut q1, 1234567)
+    let r2 = shuffle_queue(mut q2, 1234567)
+    assert r1 == 3 && r2 == 3
+    for i in 0..3 {
+        assert q1.snapshot.entries[i].item_id == q2.snapshot.entries[i].item_id
+    }
+
+    // Seed 0 is normalized to 1.
+    let z1 = make_queue_with_start(1)?
+    let z2 = make_queue_with_start(1)?
+    let _ = shuffle_queue(mut z1, 0)
+    let _ = shuffle_queue(mut z2, 1)
+    for i in 0..3 {
+        assert z1.snapshot.entries[i].item_id == z2.snapshot.entries[i].item_id
+    }
+
+    // Single-entry queue is unchanged and keeps its revision.
+    let single = QueueEngine.new()
+    let _ = apply_mutation(mut single, .SetQueue {
+        expected_queue_rev: 1,
+        tracks: [make_track("only", "Only")],
+        start_index: 0,
+    })?
+    let single_rev = shuffle_queue(mut single, 9)
+    assert single_rev == 2
+    assert single.snapshot.entries.len() == 1
+    assert single.snapshot.entries[0].track.id == "only"
+    assert single.snapshot.current_index == .Some(0)
+
+    // No current entry: all four entries are shuffled and revision bumps.
+    let unpinned = QueueEngine.new()
+    let _ = apply_mutation(mut unpinned, .SetQueue {
+        expected_queue_rev: 1,
+        tracks: [
+            make_track("u1", "U1"),
+            make_track("u2", "U2"),
+            make_track("u3", "U3"),
+            make_track("u4", "U4"),
+        ],
+        start_index: 0,
+    })?
+    unpinned.snapshot.current_index = .None
+    let unpinned_rev = shuffle_queue(mut unpinned, 77)
+    assert unpinned_rev == 3
+    assert unpinned.snapshot.current_index.is_none()
+    assert unpinned.snapshot.entries.len() == 4
+    let sum_ids: u64 = 0
+    for i in 0..4 {
+        sum_ids += unpinned.snapshot.entries[i].item_id
+    }
+    assert sum_ids == 1 + 2 + 3 + 4
+
+    // Out-of-range current_index is treated as unpinned and remains untouched.
+    let oob = make_queue_with_start(0)?
+    oob.snapshot.current_index = .Some(99)
+    let oob_rev = shuffle_queue(mut oob, 77)
+    assert oob_rev == 3
+    assert oob.snapshot.current_index == .Some(99)
+    assert oob.snapshot.entries.len() == 3
+    let oob_sum: u64 = 0
+    for i in 0..3 {
+        oob_sum += oob.snapshot.entries[i].item_id
+    }
+    assert oob_sum == 1 + 2 + 3
+}
+
+test "next_index and lookahead handle missing or out-of-range current_index" {
+    let q = make_queue_with_start(0)?
+    q.snapshot.current_index = .None
+    // No current entry on a non-empty queue resumes at index 0.
+    assert next_index(q, .Off) == .Some(0)
+    assert next_index(q, .All) == .Some(0)
+    assert next_index(q, .One) == .Some(0)
+    assert lookahead_entries(q).is_empty()
+
+    q.snapshot.current_index = .Some(3)
+    assert next_index(q, .Off).is_none()
+    assert next_index(q, .All) == .Some(0)
+    assert next_index(q, .One) == .Some(2)
+    assert lookahead_entries(q).is_empty()
+
+    // Lookahead tail boundary: fewer than LOOKAHEAD_TRACKS remain.
+    let tail = QueueEngine.new()
+    let _ = apply_mutation(mut tail, .SetQueue {
+        expected_queue_rev: 1,
+        tracks: [
+            make_track("l1", "L1"),
+            make_track("l2", "L2"),
+            make_track("l3", "L3"),
+            make_track("l4", "L4"),
+            make_track("l5", "L5"),
+        ],
+        start_index: 2,
+    })?
+    let ahead = lookahead_entries(tail)
+    assert ahead.len() == 2
+    assert ahead[0].track.id == "l4"
+    assert ahead[1].track.id == "l5"
+
+    // Advancing to the last index yields no lookahead.
+    let rev = apply_mutation(mut tail, .JumpTo {
+        expected_queue_rev: 2,
+        item_id: tail.snapshot.entries[4].item_id,
+    })?
+    assert rev == 3
+    assert lookahead_entries(tail).is_empty()
+    assert next_index(tail, .Off).is_none()
+    assert next_index(tail, .All) == .Some(0)
+    assert next_index(tail, .One) == .Some(4)
+}
+
+test "item_id allocation succeeds at the last id then fails atomically" {
+    let q = QueueEngine.new()
+    q.next_item_id = std.u64.MAX - 1
+    let rev = apply_mutation(mut q, .Append {
+        expected_queue_rev: 1,
+        tracks: [make_track("last", "Last")],
+    })?
+    assert rev == 2
+    assert q.snapshot.entries.len() == 1
+    assert q.snapshot.entries[0].item_id == std.u64.MAX - 1
+    assert q.next_item_id == std.u64.MAX
+    assert q.snapshot.current_index == .Some(0)
+
+    let exhausted = try {
+        let _ = apply_mutation(mut q, .Append {
+            expected_queue_rev: rev,
+            tracks: [make_track("none", "None")],
+        })?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert exhausted
+    assert q.snapshot.queue_rev == rev
+    assert q.snapshot.entries.len() == 1
+    assert q.next_item_id == std.u64.MAX
+
+    // PlayNext exhausts the same way without touching entries.
+    let play_next = try {
+        let _ = apply_mutation(mut q, .PlayNext {
+            expected_queue_rev: rev,
+            tracks: [make_track("none2", "None2")],
+        })?
+        false
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind == .QueueRevisionConflict,
+    }
+    assert play_next
+    assert q.snapshot.entries.len() == 1
+    assert q.snapshot.queue_rev == rev
+
+    // Empty batches still succeed at the boundary.
+    let rev2 = apply_mutation(mut q, .Append {
+        expected_queue_rev: rev,
+        tracks: [],
+    })?
+    assert rev2 == rev + 1
+}

@@ -26,7 +26,28 @@ export type PreetIconName =
   | "settings"
   | "video"
   | "user"
-  | "check";
+  | "check"
+  | "home"
+  | "arrow_left"
+  | "arrow_right"
+  | "heart"
+  | "share"
+  | "bookmark"
+  | "sparkles"
+  | "captions"
+  | "shield"
+  | "radio"
+  | "podcast"
+  | "users"
+  | "sliders"
+  | "music"
+  | "log_in"
+  | "log_out"
+  | "refresh"
+  | "external_link"
+  | "corner_down_left"
+  | "alert_circle"
+  | "clock";
 
 export interface PreetIconProps {
   readonly name: PreetIconName;
@@ -310,6 +331,235 @@ function drawPreetIcon(
     }
     case "check": {
       cx.stroke(new Path2D("M 4.5 12.5 L 9.5 17.5 L 19.5 6.8"));
+      return;
+    }
+    case "home": {
+      const roof = new Path2D("M 3 10.8 L 12 3.5 L 21 10.8");
+      const body = new Path2D(
+        "M 5.5 9.8 L 5.5 19 A 1.5 1.5 0 0 0 7 20.5 L 17 20.5 A 1.5 1.5 0 0 0 18.5 19 L 18.5 9.8",
+      );
+      if (filled) {
+        const solid = new Path2D(
+          "M 3 10.8 L 12 3.5 L 21 10.8 L 18.5 10.8 L 18.5 19 A 1.5 1.5 0 0 1 17 20.5 L 7 20.5 A 1.5 1.5 0 0 1 5.5 19 L 5.5 10.8 Z",
+        );
+        cx.fill(solid);
+      } else {
+        cx.stroke(roof);
+        cx.stroke(body);
+        cx.stroke(new Path2D("M 9.8 20.5 L 9.8 14.5 L 14.2 14.5 L 14.2 20.5"));
+      }
+      return;
+    }
+    case "arrow_left": {
+      cx.stroke(new Path2D("M 19 12 L 5 12 M 11 6 L 5 12 L 11 18"));
+      return;
+    }
+    case "arrow_right": {
+      cx.stroke(new Path2D("M 5 12 L 19 12 M 13 6 L 19 12 L 13 18"));
+      return;
+    }
+    case "heart": {
+      const heart = new Path2D(
+        "M 12 20.2 C 12 20.2 4 15.1 4 9.2 A 4.4 4.4 0 0 1 12 6.8 A 4.4 4.4 0 0 1 20 9.2 C 20 15.1 12 20.2 12 20.2 Z",
+      );
+      if (filled) {
+        cx.fill(heart);
+      } else {
+        cx.stroke(heart);
+      }
+      return;
+    }
+    case "share": {
+      cx.stroke(new Path2D("M 12 3.8 L 12 14.8 M 7.8 8 L 12 3.8 L 16.2 8"));
+      cx.stroke(
+        new Path2D(
+          "M 5 12.8 L 5 18.5 A 2 2 0 0 0 7 20.5 L 17 20.5 A 2 2 0 0 0 19 18.5 L 19 12.8",
+        ),
+      );
+      return;
+    }
+    case "bookmark": {
+      const bm = new Path2D(
+        "M 6.5 4.2 A 1.7 1.7 0 0 1 8.2 2.5 L 15.8 2.5 A 1.7 1.7 0 0 1 17.5 4.2 L 17.5 20.8 L 12 16.8 L 6.5 20.8 Z",
+      );
+      if (filled) {
+        cx.fill(bm);
+      } else {
+        cx.stroke(bm);
+      }
+      return;
+    }
+    case "sparkles": {
+      const main = new Path2D(
+        "M 11 3 L 12.8 8.2 L 18 10 L 12.8 11.8 L 11 17 L 9.2 11.8 L 4 10 L 9.2 8.2 Z",
+      );
+      const sub = new Path2D(
+        "M 18.5 14 L 19.3 16.2 L 21.5 17 L 19.3 17.8 L 18.5 20 L 17.7 17.8 L 15.5 17 L 17.7 16.2 Z",
+      );
+      if (filled) {
+        cx.fill(main);
+        cx.fill(sub);
+      } else {
+        cx.stroke(main);
+        cx.stroke(sub);
+      }
+      return;
+    }
+    case "captions": {
+      const frame = new Path2D();
+      frame.roundRect(2.5, 5, 19, 14, 2.4);
+      cx.stroke(frame);
+      cx.stroke(
+        new Path2D(
+          "M 10.6 9.8 A 2.4 2.4 0 1 0 10.6 14.2 " +
+            "M 16.8 9.8 A 2.4 2.4 0 1 0 16.8 14.2",
+        ),
+      );
+      return;
+    }
+    case "shield": {
+      const s = new Path2D(
+        "M 12 2.8 L 19.5 6 L 19.5 11.8 C 19.5 16.2 16.2 19.8 12 21.4 C 7.8 19.8 4.5 16.2 4.5 11.8 L 4.5 6 Z",
+      );
+      if (filled) {
+        cx.fill(s);
+      } else {
+        cx.stroke(s);
+        cx.stroke(new Path2D("M 9 12.2 L 11.2 14.4 L 15.5 9.8"));
+      }
+      return;
+    }
+    case "radio": {
+      const dot = new Path2D();
+      dot.arc(12, 12, 1.8, 0, Math.PI * 2);
+      cx.fill(dot);
+      cx.stroke(
+        new Path2D(
+          "M 8.2 8.2 A 5.4 5.4 0 0 0 8.2 15.8 " +
+            "M 15.8 8.2 A 5.4 5.4 0 0 1 15.8 15.8 " +
+            "M 5.1 5.1 A 9.7 9.7 0 0 0 5.1 18.9 " +
+            "M 18.9 5.1 A 9.7 9.7 0 0 1 18.9 18.9",
+        ),
+      );
+      return;
+    }
+    case "podcast": {
+      const head = new Path2D();
+      head.arc(12, 10.5, 2.2, 0, Math.PI * 2);
+      cx.fill(head);
+      cx.stroke(new Path2D("M 12 12.7 L 12 20.5"));
+      cx.stroke(
+        new Path2D(
+          "M 8.5 14 A 5 5 0 1 1 15.5 14 " +
+            "M 5.4 16.8 A 9 9 0 1 1 18.6 16.8",
+        ),
+      );
+      return;
+    }
+    case "users": {
+      const h1 = new Path2D();
+      h1.arc(9, 8.2, 3.2, 0, Math.PI * 2);
+      const h2 = new Path2D();
+      h2.arc(16.4, 9.2, 2.5, 0, Math.PI * 2);
+      cx.stroke(h1);
+      cx.stroke(h2);
+      cx.stroke(
+        new Path2D(
+          "M 3.2 19.6 C 3.2 16.4 5.8 14 9 14 C 12.2 14 14.8 16.4 14.8 19.6 " +
+            "M 15.2 14.4 C 17.8 14.4 20.2 16.2 20.2 19.2",
+        ),
+      );
+      return;
+    }
+    case "sliders": {
+      cx.stroke(
+        new Path2D(
+          "M 5 4 L 5 9 M 5 13 L 5 20 " +
+            "M 12 4 L 12 14 M 12 18 L 12 20 " +
+            "M 19 4 L 19 7 M 19 11 L 19 20",
+        ),
+      );
+      const k1 = new Path2D();
+      k1.arc(5, 11, 2, 0, Math.PI * 2);
+      const k2 = new Path2D();
+      k2.arc(12, 16, 2, 0, Math.PI * 2);
+      const k3 = new Path2D();
+      k3.arc(19, 9, 2, 0, Math.PI * 2);
+      cx.stroke(k1);
+      cx.stroke(k2);
+      cx.stroke(k3);
+      return;
+    }
+    case "music": {
+      const n1 = new Path2D();
+      n1.arc(7.5, 17.5, 2.6, 0, Math.PI * 2);
+      const n2 = new Path2D();
+      n2.arc(17.5, 15.5, 2.6, 0, Math.PI * 2);
+      cx.stroke(new Path2D("M 10.1 17.5 L 10.1 5.5 L 20.1 3.8 L 20.1 15.5"));
+      if (filled) {
+        cx.fill(n1);
+        cx.fill(n2);
+      } else {
+        cx.stroke(n1);
+        cx.stroke(n2);
+      }
+      return;
+    }
+    case "log_in": {
+      cx.stroke(
+        new Path2D(
+          "M 14 4 L 18.5 4 A 2 2 0 0 1 20.5 6 L 20.5 18 A 2 2 0 0 1 18.5 20 L 14 20 " +
+            "M 3.5 12 L 15 12 M 11 8 L 15 12 L 11 16",
+        ),
+      );
+      return;
+    }
+    case "log_out": {
+      cx.stroke(
+        new Path2D(
+          "M 10 4 L 5.5 4 A 2 2 0 0 0 3.5 6 L 3.5 18 A 2 2 0 0 0 5.5 20 L 10 20 " +
+            "M 9.5 12 L 20.5 12 M 16.5 8 L 20.5 12 L 16.5 16",
+        ),
+      );
+      return;
+    }
+    case "refresh": {
+      cx.stroke(
+        new Path2D(
+          "M 19.5 12 A 7.5 7.5 0 1 1 17.4 6.8 " +
+            "M 17.8 3.6 L 17.6 7.1 L 14.1 6.9",
+        ),
+      );
+      return;
+    }
+    case "external_link": {
+      cx.stroke(
+        new Path2D(
+          "M 14 4 L 20 4 L 20 10 M 10.5 13.5 L 20 4 " +
+            "M 18 13.5 L 18 18.5 A 2 2 0 0 1 16 20.5 L 5.5 20.5 A 2 2 0 0 1 3.5 18.5 L 3.5 8 A 2 2 0 0 1 5.5 6 L 10.5 6",
+        ),
+      );
+      return;
+    }
+    case "corner_down_left": {
+      cx.stroke(new Path2D("M 19 5 L 19 13 A 2 2 0 0 1 17 15 L 5 15 M 9 11 L 5 15 L 9 19"));
+      return;
+    }
+    case "alert_circle": {
+      const c = new Path2D();
+      c.arc(12, 12, 9, 0, Math.PI * 2);
+      cx.stroke(c);
+      cx.stroke(new Path2D("M 12 7.5 L 12 12.8"));
+      const dot = new Path2D();
+      dot.arc(12, 16.4, 0.9, 0, Math.PI * 2);
+      cx.fill(dot);
+      return;
+    }
+    case "clock": {
+      const c = new Path2D();
+      c.arc(12, 12, 9, 0, Math.PI * 2);
+      cx.stroke(c);
+      cx.stroke(new Path2D("M 12 7 L 12 12.2 L 15.6 14.2"));
       return;
     }
   }

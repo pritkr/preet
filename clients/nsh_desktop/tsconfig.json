@@ -7,6 +7,17 @@
     "resolveJsonModule": true,
     "esModuleInterop": true
   },
-  "include": ["NativeApp.tsx", "src/native/**/*.ts", "src/native/**/*.tsx", "src/kawarp_shader.ts", "src/live_media.ts", "src/shared_tokens.ts", "src/themes.ts", "src/ytmusic_live.ts"],
-  "exclude": ["**/*.test.ts", "**/*.test.tsx"]
+  "include": [
+    "NativeApp.tsx",
+    "src/native/**/*.ts",
+    "src/native/**/*.tsx",
+    "src/api/**/*.ts",
+    "src/model/**/*.ts",
+    "src/runtime/**/*.ts",
+    "src/kawarp_shader.ts",
+    "src/shared_tokens.ts",
+    "src/themes.ts",
+    "src/ytmusic_live.ts"
+  ],
+  "exclude": ["**/*.test.ts", "**/*.test.tsx", "**/.nsh/**"]
 }

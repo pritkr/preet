@@ -345,3 +345,457 @@ test "unity and 101 percent boundary handling on unknown device" {
     assert above_unity.reason == ClampReason.UnknownDevice
 }
 
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let diff = if a >= b { a - b } else { b - a }
+    diff <= eps
+}
+
+test "crossfade duration clamps to 0..=12000 ms" {
+    assert MAX_CROSSFADE_MS == 12_000
+    assert clamp_crossfade_ms(0) == 0
+    assert clamp_crossfade_ms(3_000) == 3_000
+    assert clamp_crossfade_ms(12_000) == 12_000
+    assert clamp_crossfade_ms(50_000) == 12_000
+}
+
+test "crossfade_gains equal_power matches C11 parity and unity energy" {
+    let eps: f32 = 0.0001
+    let nan = 0.0 / 0.0
+
+    let (o0, i0) = crossfade_gains(CrossfadeCurve.EqualPower, 0.0)
+    assert approx_eq(o0, 1.0, eps) && approx_eq(i0, 0.0, eps)
+
+    let (o25, i25) = crossfade_gains(CrossfadeCurve.EqualPower, 0.25)
+    assert approx_eq(o25, 0.9238795, eps) && approx_eq(i25, 0.3826834, eps)
+    assert approx_eq(o25 * o25 + i25 * i25, 1.0, eps)
+
+    let (o50, i50) = crossfade_gains(CrossfadeCurve.EqualPower, 0.5)
+    assert approx_eq(o50, 0.70710678, eps) && approx_eq(i50, 0.70710678, eps)
+    assert approx_eq(o50 * o50 + i50 * i50, 1.0, eps)
+
+    let (o75, i75) = crossfade_gains(CrossfadeCurve.EqualPower, 0.75)
+    assert approx_eq(o75, 0.3826834, eps) && approx_eq(i75, 0.9238795, eps)
+    assert approx_eq(o75 * o75 + i75 * i75, 1.0, eps)
+
+    let (o1, i1) = crossfade_gains(CrossfadeCurve.EqualPower, 1.0)
+    assert approx_eq(o1, 0.0, eps) && approx_eq(i1, 1.0, eps)
+
+    let (on, in_w) = crossfade_gains(CrossfadeCurve.EqualPower, nan)
+    assert approx_eq(on, 1.0, eps) && approx_eq(in_w, 0.0, eps)
+}
+
+test "crossfade_gains s_curve and linear match C11 parity" {
+    let eps: f32 = 0.0001
+
+    let (s0o, s0i) = crossfade_gains(CrossfadeCurve.SCurve, 0.0)
+    assert approx_eq(s0o, 1.0, eps) && approx_eq(s0i, 0.0, eps)
+
+    let (s25o, s25i) = crossfade_gains(CrossfadeCurve.SCurve, 0.25)
+    assert approx_eq(s25o, 0.84375, eps) && approx_eq(s25i, 0.15625, eps)
+    assert approx_eq(s25o + s25i, 1.0, eps)
+
+    let (s50o, s50i) = crossfade_gains(CrossfadeCurve.SCurve, 0.5)
+    assert approx_eq(s50o, 0.5, eps) && approx_eq(s50i, 0.5, eps)
+
+    let (s75o, s75i) = crossfade_gains(CrossfadeCurve.SCurve, 0.75)
+    assert approx_eq(s75o, 0.15625, eps) && approx_eq(s75i, 0.84375, eps)
+    assert approx_eq(s75o + s75i, 1.0, eps)
+
+    let (s1o, s1i) = crossfade_gains(CrossfadeCurve.SCurve, 1.0)
+    assert approx_eq(s1o, 0.0, eps) && approx_eq(s1i, 1.0, eps)
+
+    let (l25o, l25i) = crossfade_gains(CrossfadeCurve.Linear, 0.25)
+    assert approx_eq(l25o, 0.75, eps) && approx_eq(l25i, 0.25, eps)
+}
+
+
+test "crossfade_gains equal_power interior points keep unity energy" {
+    let eps: f32 = 0.0001
+
+    let (o10, i10) = crossfade_gains(CrossfadeCurve.EqualPower, 0.1)
+    assert approx_eq(o10, 0.9876884, eps) && approx_eq(i10, 0.15643447, eps)
+    assert approx_eq(o10 * o10 + i10 * i10, 1.0, eps)
+
+    let (o20, i20) = crossfade_gains(CrossfadeCurve.EqualPower, 0.2)
+    assert approx_eq(o20, 0.95105654, eps) && approx_eq(i20, 0.309017, eps)
+    assert approx_eq(o20 * o20 + i20 * i20, 1.0, eps)
+
+    let (o80, i80) = crossfade_gains(CrossfadeCurve.EqualPower, 0.8)
+    assert approx_eq(o80, 0.309017, eps) && approx_eq(i80, 0.95105654, eps)
+    assert approx_eq(o80 * o80 + i80 * i80, 1.0, eps)
+
+    let (o90, i90) = crossfade_gains(CrossfadeCurve.EqualPower, 0.9)
+    assert approx_eq(o90, 0.15643447, eps) && approx_eq(i90, 0.9876884, eps)
+    assert approx_eq(o90 * o90 + i90 * i90, 1.0, eps)
+}
+
+test "crossfade_gains equal_power is symmetric around midpoint" {
+    let eps: f32 = 0.0001
+
+    let (o33, i33) = crossfade_gains(CrossfadeCurve.EqualPower, 1.0 / 3.0)
+    assert approx_eq(o33, 0.8660254, eps) && approx_eq(i33, 0.5, eps)
+
+    let (o66, i66) = crossfade_gains(CrossfadeCurve.EqualPower, 2.0 / 3.0)
+    assert approx_eq(o66, 0.5, eps) && approx_eq(i66, 0.8660254, eps)
+
+    assert approx_eq(o33, i66, eps)
+    assert approx_eq(i33, o66, eps)
+}
+
+test "crossfade_gains s_curve interior points and symmetry" {
+    let eps: f32 = 0.0001
+
+    let (s10o, s10i) = crossfade_gains(CrossfadeCurve.SCurve, 0.1)
+    assert approx_eq(s10o, 0.972, eps) && approx_eq(s10i, 0.028, eps)
+    assert approx_eq(s10o + s10i, 1.0, eps)
+
+    let (s20o, s20i) = crossfade_gains(CrossfadeCurve.SCurve, 0.2)
+    assert approx_eq(s20o, 0.896, eps) && approx_eq(s20i, 0.104, eps)
+
+    let (s80o, s80i) = crossfade_gains(CrossfadeCurve.SCurve, 0.8)
+    assert approx_eq(s80o, 0.104, eps) && approx_eq(s80i, 0.896, eps)
+
+    let (s90o, s90i) = crossfade_gains(CrossfadeCurve.SCurve, 0.9)
+    assert approx_eq(s90o, 0.028, eps) && approx_eq(s90i, 0.972, eps)
+
+    assert approx_eq(s10o, s90i, eps)
+    assert approx_eq(s10i, s90o, eps)
+    assert approx_eq(s20o, s80i, eps)
+    assert approx_eq(s20i, s80o, eps)
+}
+
+test "crossfade_gains s_curve is eased not linear at midpoint-adjacent points" {
+    let eps: f32 = 0.0001
+
+    let (s33o, s33i) = crossfade_gains(CrossfadeCurve.SCurve, 1.0 / 3.0)
+    assert approx_eq(s33o, 0.7407407, eps) && approx_eq(s33i, 0.2592593, eps)
+    assert approx_eq(s33o + s33i, 1.0, eps)
+
+    let (s66o, s66i) = crossfade_gains(CrossfadeCurve.SCurve, 2.0 / 3.0)
+    assert approx_eq(s66o, 0.2592593, eps) && approx_eq(s66i, 0.7407407, eps)
+    assert approx_eq(s66o + s66i, 1.0, eps)
+}
+
+test "crossfade_gains linear full sweep sums to one" {
+    let eps: f32 = 0.0001
+
+    let (l0o, l0i) = crossfade_gains(CrossfadeCurve.Linear, 0.0)
+    assert approx_eq(l0o, 1.0, eps) && approx_eq(l0i, 0.0, eps)
+
+    let (l10o, l10i) = crossfade_gains(CrossfadeCurve.Linear, 0.1)
+    assert approx_eq(l10o, 0.9, eps) && approx_eq(l10i, 0.1, eps)
+
+    let (l33o, l33i) = crossfade_gains(CrossfadeCurve.Linear, 1.0 / 3.0)
+    assert approx_eq(l33o, 2.0 / 3.0, eps) && approx_eq(l33i, 1.0 / 3.0, eps)
+
+    let (l50o, l50i) = crossfade_gains(CrossfadeCurve.Linear, 0.5)
+    assert approx_eq(l50o, 0.5, eps) && approx_eq(l50i, 0.5, eps)
+
+    let (l75o, l75i) = crossfade_gains(CrossfadeCurve.Linear, 0.75)
+    assert approx_eq(l75o, 0.25, eps) && approx_eq(l75i, 0.75, eps)
+
+    let (l90o, l90i) = crossfade_gains(CrossfadeCurve.Linear, 0.9)
+    assert approx_eq(l90o, 0.1, eps) && approx_eq(l90i, 0.9, eps)
+
+    let (l1o, l1i) = crossfade_gains(CrossfadeCurve.Linear, 1.0)
+    assert approx_eq(l1o, 0.0, eps) && approx_eq(l1i, 1.0, eps)
+
+    assert approx_eq(l10o + l10i, 1.0, eps)
+    assert approx_eq(l50o + l50i, 1.0, eps)
+    assert approx_eq(l90o + l90i, 1.0, eps)
+}
+
+test "crossfade_gains clamps out-of-range progress for every curve" {
+    let eps: f32 = 0.0001
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    let nan = 0.0 / 0.0
+
+    let (ep_neg_o, ep_neg_i) = crossfade_gains(CrossfadeCurve.EqualPower, -0.5)
+    assert approx_eq(ep_neg_o, 1.0, eps) && approx_eq(ep_neg_i, 0.0, eps)
+
+    let (ep_hi_o, ep_hi_i) = crossfade_gains(CrossfadeCurve.EqualPower, 1.5)
+    assert approx_eq(ep_hi_o, 0.0, eps) && approx_eq(ep_hi_i, 1.0, eps)
+
+    let (ep_ninf_o, ep_ninf_i) = crossfade_gains(CrossfadeCurve.EqualPower, neg_inf)
+    assert approx_eq(ep_ninf_o, 1.0, eps) && approx_eq(ep_ninf_i, 0.0, eps)
+
+    let (ep_inf_o, ep_inf_i) = crossfade_gains(CrossfadeCurve.EqualPower, pos_inf)
+    assert approx_eq(ep_inf_o, 0.0, eps) && approx_eq(ep_inf_i, 1.0, eps)
+
+    let (s_neg_o, s_neg_i) = crossfade_gains(CrossfadeCurve.SCurve, -0.5)
+    assert approx_eq(s_neg_o, 1.0, eps) && approx_eq(s_neg_i, 0.0, eps)
+
+    let (s_hi_o, s_hi_i) = crossfade_gains(CrossfadeCurve.SCurve, 1.5)
+    assert approx_eq(s_hi_o, 0.0, eps) && approx_eq(s_hi_i, 1.0, eps)
+
+    let (s_nan_o, s_nan_i) = crossfade_gains(CrossfadeCurve.SCurve, nan)
+    assert approx_eq(s_nan_o, 1.0, eps) && approx_eq(s_nan_i, 0.0, eps)
+
+    let (s_ninf_o, s_ninf_i) = crossfade_gains(CrossfadeCurve.SCurve, neg_inf)
+    assert approx_eq(s_ninf_o, 1.0, eps) && approx_eq(s_ninf_i, 0.0, eps)
+
+    let (s_inf_o, s_inf_i) = crossfade_gains(CrossfadeCurve.SCurve, pos_inf)
+    assert approx_eq(s_inf_o, 0.0, eps) && approx_eq(s_inf_i, 1.0, eps)
+
+    let (l_neg_o, l_neg_i) = crossfade_gains(CrossfadeCurve.Linear, -0.5)
+    assert approx_eq(l_neg_o, 1.0, eps) && approx_eq(l_neg_i, 0.0, eps)
+
+    let (l_hi_o, l_hi_i) = crossfade_gains(CrossfadeCurve.Linear, 1.5)
+    assert approx_eq(l_hi_o, 0.0, eps) && approx_eq(l_hi_i, 1.0, eps)
+
+    let (l_nan_o, l_nan_i) = crossfade_gains(CrossfadeCurve.Linear, nan)
+    assert approx_eq(l_nan_o, 1.0, eps) && approx_eq(l_nan_i, 0.0, eps)
+
+    let (l_ninf_o, l_ninf_i) = crossfade_gains(CrossfadeCurve.Linear, neg_inf)
+    assert approx_eq(l_ninf_o, 1.0, eps) && approx_eq(l_ninf_i, 0.0, eps)
+
+    let (l_inf_o, l_inf_i) = crossfade_gains(CrossfadeCurve.Linear, pos_inf)
+    assert approx_eq(l_inf_o, 0.0, eps) && approx_eq(l_inf_i, 1.0, eps)
+}
+
+test "crossfade_gains monotonic across all curves mid transition" {
+    let eps: f32 = 0.0001
+    let (a_o, a_i) = crossfade_gains(CrossfadeCurve.EqualPower, 0.25)
+    let (b_o, b_i) = crossfade_gains(CrossfadeCurve.EqualPower, 0.5)
+    let (c_o, c_i) = crossfade_gains(CrossfadeCurve.EqualPower, 0.75)
+    assert a_o > b_o && b_o > c_o
+    assert a_i < b_i && b_i < c_i
+
+    let (sa_o, sa_i) = crossfade_gains(CrossfadeCurve.SCurve, 0.25)
+    let (sb_o, sb_i) = crossfade_gains(CrossfadeCurve.SCurve, 0.5)
+    let (sc_o, sc_i) = crossfade_gains(CrossfadeCurve.SCurve, 0.75)
+    assert sa_o > sb_o && sb_o > sc_o
+    assert sa_i < sb_i && sb_i < sc_i
+
+    let (la_o, la_i) = crossfade_gains(CrossfadeCurve.Linear, 0.25)
+    let (lb_o, lb_i) = crossfade_gains(CrossfadeCurve.Linear, 0.5)
+    let (lc_o, lc_i) = crossfade_gains(CrossfadeCurve.Linear, 0.75)
+    assert la_o > lb_o && lb_o > lc_o
+    assert la_i < lb_i && lb_i < lc_i
+
+    assert approx_eq(a_o * a_o + a_i * a_i, 1.0, eps)
+    assert approx_eq(sa_o + sa_i, 1.0, eps)
+    assert approx_eq(la_o + la_i, 1.0, eps)
+}
+
+test "boost clamp constants match contract values" {
+    assert MAX_BOOST_GAIN_PCT == 200
+    assert UNITY_GAIN_PCT == 100
+    assert MAX_BOOST_GAIN_PCT == MAX_VOLUME_PCT.to_u32()
+}
+
+test "boost clamp preserves requested gain at and below unity on every path" {
+    for requested in [0u32, 1, 50, 99, 100] {
+        let unknown = resolve_gain_on_device_switch(DeviceSwitchRequest {
+            requested_gain_pct: requested,
+            pref: .None,
+            supports_pcm_boost: true,
+        })
+        assert unknown.effective_gain_pct == requested
+        assert !unknown.clamped
+        assert !unknown.mute_before_apply
+        assert unknown.reason == ClampReason.NoClamp
+
+        let pref_off = DeviceBoostPref {
+            key: DeviceKey { device_id: "speaker", name_hash: 1 },
+            boost_opted_in: false,
+            max_gain_pct: 200,
+        }
+        let not_opted_in = resolve_gain_on_device_switch(DeviceSwitchRequest {
+            requested_gain_pct: requested,
+            pref: .Some(pref_off),
+            supports_pcm_boost: true,
+        })
+        assert not_opted_in.effective_gain_pct == requested
+        assert !not_opted_in.clamped
+        assert !not_opted_in.mute_before_apply
+        assert not_opted_in.reason == ClampReason.NoClamp
+
+        let pref_on = DeviceBoostPref {
+            key: DeviceKey { device_id: "usb-dac", name_hash: 2 },
+            boost_opted_in: true,
+            max_gain_pct: 200,
+        }
+        let no_pcm = resolve_gain_on_device_switch(DeviceSwitchRequest {
+            requested_gain_pct: requested,
+            pref: .Some(pref_on),
+            supports_pcm_boost: false,
+        })
+        assert no_pcm.effective_gain_pct == requested
+        assert !no_pcm.clamped
+        assert !no_pcm.mute_before_apply
+        assert no_pcm.reason == ClampReason.NoClamp
+    }
+}
+
+test "boost clamp zero device ceiling clamps even unity to zero" {
+    let pref = DeviceBoostPref {
+        key: DeviceKey { device_id: "muted-dac", name_hash: 3 },
+        boost_opted_in: true,
+        max_gain_pct: 0,
+    }
+    let boosted = resolve_gain_on_device_switch(DeviceSwitchRequest {
+        requested_gain_pct: 150,
+        pref: .Some(pref.clone()),
+        supports_pcm_boost: true,
+    })
+    assert boosted.effective_gain_pct == 0
+    assert boosted.clamped
+    assert boosted.mute_before_apply
+    assert boosted.reason == ClampReason.AboveDeviceMax
+
+    let unity = resolve_gain_on_device_switch(DeviceSwitchRequest {
+        requested_gain_pct: 100,
+        pref: .Some(pref),
+        supports_pcm_boost: true,
+    })
+    assert unity.effective_gain_pct == 0
+    assert unity.clamped
+    assert unity.mute_before_apply
+    assert unity.reason == ClampReason.AboveDeviceMax
+}
+
+test "boost clamp exact device ceiling boundary is allowed" {
+    let pref = DeviceBoostPref {
+        key: DeviceKey { device_id: "dac-150", name_hash: 4 },
+        boost_opted_in: true,
+        max_gain_pct: 150,
+    }
+    let exact = resolve_gain_on_device_switch(DeviceSwitchRequest {
+        requested_gain_pct: 150,
+        pref: .Some(pref.clone()),
+        supports_pcm_boost: true,
+    })
+    assert exact.effective_gain_pct == 150
+    assert !exact.clamped
+    assert !exact.mute_before_apply
+    assert exact.reason == ClampReason.NoClamp
+
+    let one_over = resolve_gain_on_device_switch(DeviceSwitchRequest {
+        requested_gain_pct: 151,
+        pref: .Some(pref),
+        supports_pcm_boost: true,
+    })
+    assert one_over.effective_gain_pct == 150
+    assert one_over.clamped
+    assert one_over.mute_before_apply
+    assert one_over.reason == ClampReason.AboveDeviceMax
+}
+
+test "boost clamp device ceiling above global cap does not exceed 200" {
+    let pref = DeviceBoostPref {
+        key: DeviceKey { device_id: "dac-250", name_hash: 5 },
+        boost_opted_in: true,
+        max_gain_pct: 250,
+    }
+    let at_cap = resolve_gain_on_device_switch(DeviceSwitchRequest {
+        requested_gain_pct: 200,
+        pref: .Some(pref.clone()),
+        supports_pcm_boost: true,
+    })
+    assert at_cap.effective_gain_pct == 200
+    assert !at_cap.clamped
+    assert at_cap.reason == ClampReason.NoClamp
+
+    let over_cap = resolve_gain_on_device_switch(DeviceSwitchRequest {
+        requested_gain_pct: 201,
+        pref: .Some(pref),
+        supports_pcm_boost: true,
+    })
+    assert over_cap.effective_gain_pct == 200
+    assert over_cap.clamped
+    assert over_cap.mute_before_apply
+    assert over_cap.reason == ClampReason.AboveMaxGain
+}
+
+test "boost clamp reason precedence picks first disqualifier" {
+    let opted_out = DeviceBoostPref {
+        key: DeviceKey { device_id: "hdmi", name_hash: 6 },
+        boost_opted_in: false,
+        max_gain_pct: 200,
+    }
+    // Unknown device is reported before PCM support or opt-in state.
+    let unknown = resolve_gain_on_device_switch(DeviceSwitchRequest {
+        requested_gain_pct: 180,
+        pref: .None,
+        supports_pcm_boost: false,
+    })
+    assert unknown.effective_gain_pct == 100
+    assert unknown.reason == ClampReason.UnknownDevice
+
+    // Non-PCM path is reported before opt-in state.
+    let no_pcm = resolve_gain_on_device_switch(DeviceSwitchRequest {
+        requested_gain_pct: 180,
+        pref: .Some(opted_out.clone()),
+        supports_pcm_boost: false,
+    })
+    assert no_pcm.effective_gain_pct == 100
+    assert no_pcm.reason == ClampReason.BoostUnsupported
+
+    // Opt-in state is reported before device ceiling.
+    let not_opted_in = resolve_gain_on_device_switch(DeviceSwitchRequest {
+        requested_gain_pct: 180,
+        pref: .Some(opted_out),
+        supports_pcm_boost: true,
+    })
+    assert not_opted_in.effective_gain_pct == 100
+    assert not_opted_in.reason == ClampReason.BoostNotOptedIn
+}
+
+test "boost clamp above-global-cap on limited device picks min ceiling" {
+    let pref = DeviceBoostPref {
+        key: DeviceKey { device_id: "dac-120", name_hash: 8 },
+        boost_opted_in: true,
+        max_gain_pct: 120,
+    }
+    let decision = resolve_gain_on_device_switch(DeviceSwitchRequest {
+        requested_gain_pct: 400,
+        pref: .Some(pref),
+        supports_pcm_boost: true,
+    })
+    assert decision.effective_gain_pct == 120
+    assert decision.clamped
+    assert decision.mute_before_apply
+    assert decision.reason == ClampReason.AboveMaxGain
+}
+
+test "boost clamp requested 200 on opted-in device at 200 stays unclamped" {
+    let pref = DeviceBoostPref {
+        key: DeviceKey { device_id: "dac-200", name_hash: 9 },
+        boost_opted_in: true,
+        max_gain_pct: 200,
+    }
+    let decision = resolve_gain_on_device_switch(DeviceSwitchRequest {
+        requested_gain_pct: 200,
+        pref: .Some(pref),
+        supports_pcm_boost: true,
+    })
+    assert decision.effective_gain_pct == MAX_BOOST_GAIN_PCT
+    assert !decision.clamped
+    assert !decision.mute_before_apply
+    assert decision.reason == ClampReason.NoClamp
+}
+
+test "boost clamp and crossfade duration handle u32 MAX without overflow" {
+    assert clamp_crossfade_ms(std.u32.MAX) == MAX_CROSSFADE_MS
+
+    let pref = DeviceBoostPref {
+        key: DeviceKey { device_id: "dac-overflow", name_hash: 10 },
+        boost_opted_in: true,
+        max_gain_pct: std.u32.MAX,
+    }
+    let decision = resolve_gain_on_device_switch(DeviceSwitchRequest {
+        requested_gain_pct: std.u32.MAX,
+        pref: .Some(pref),
+        supports_pcm_boost: true,
+    })
+    assert decision.effective_gain_pct == MAX_BOOST_GAIN_PCT
+    assert decision.clamped
+    assert decision.mute_before_apply
+    assert decision.reason == ClampReason.AboveMaxGain
+
+    let (o0, i0) = crossfade_gains(CrossfadeCurve.EqualPower, -0.0)
+    assert o0 == 1.0 && i0 == 0.0
+}
+

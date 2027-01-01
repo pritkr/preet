@@ -11,6 +11,16 @@ pub const DEFAULT_AUTH_ORIGIN: str = "https://music.youtube.com"
 pub const DEFAULT_AUTH_HOST: str = "music.youtube.com"
 pub const VAULT_SESSION_KEY_PREFIX: str = "preet.auth.session."
 
+priv fn has_control_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 13 || b == 10 || b == 0 {
+            return true
+        }
+    }
+    false
+}
+
 pub struct AccountProfile {
     pub account_id: str,
     pub auth_user_index: u32,
@@ -49,6 +59,16 @@ pub fn switch_account(
         fail preet_contract.AuthErr {
             kind: .MissingCookies,
             message: "account_id must not be empty",
+        }
+    }
+    let brand_has_control: bool = match brand_page_id {
+        .Some(raw) => has_control_char(raw),
+        .None => false,
+    }
+    if brand_has_control {
+        fail preet_contract.AuthErr {
+            kind: .MissingCookies,
+            message: "brand_page_id contains forbidden control bytes",
         }
     }
     let clean_brand: Option<str> = match brand_page_id {
@@ -100,6 +120,12 @@ pub fn build_auth_headers_for_client(
     origin: str,
     now_ms: u64,
 ) -> Vec<AuthHeader> needs { CookieStore } fails { preet_contract.AuthErr } {
+    if has_control_char(host) || has_control_char(origin) {
+        fail preet_contract.AuthErr {
+            kind: .MissingCookies,
+            message: "host and origin must not contain forbidden control bytes",
+        }
+    }
     let cap = preet_contract.max_allowed_auth_mode(client)
     if cap == .AnonymousOnly {
         if requested_mode == .CookiesRequired {
@@ -129,6 +155,14 @@ pub fn build_auth_headers_for_client(
         return []
     }
 
+    let auth_origin = origin.trim()
+    if auth_origin.is_empty() || !auth_origin.starts_with("https://") {
+        fail preet_contract.AuthErr {
+            kind: .MissingCookies,
+            message: "https origin required for authenticated requests",
+        }
+    }
+
     let cookies = CookieStore.cookies_for(host, "/", now_ms)?
     let cookie_hdr = build_cookie_header(cookies)
     if cookie_hdr.is_empty() {
@@ -155,10 +189,18 @@ pub fn build_auth_headers_for_client(
         }
     }
 
+    let auth_hdr = sapisid_auth_header(sapisid_val, auth_origin, now_ms)
+    if auth_hdr.is_empty() {
+        fail preet_contract.AuthErr {
+            kind: .MissingCookies,
+            message: "SAPISIDHASH authorization header could not be generated",
+        }
+    }
+
     let out: Vec<AuthHeader> = [
         AuthHeader { name: "Cookie", value: cookie_hdr },
-        AuthHeader { name: "Authorization", value: sapisid_auth_header(sapisid_val, origin, now_ms) },
-        AuthHeader { name: "Origin", value: origin.clone() },
+        AuthHeader { name: "Authorization", value: auth_hdr },
+        AuthHeader { name: "Origin", value: auth_origin.clone() },
     ]
     match session.active_account {
         .Some(acct) => {
@@ -220,6 +262,12 @@ pub fn restore_session_from_vault(
     domain: str,
     now_ms: u64,
 ) -> bool needs { CookieStore, SecretVault, VaultC } fails { preet_contract.AuthErr } {
+    if domain.trim().is_empty() {
+        fail preet_contract.AuthErr {
+            kind: .MissingCookies,
+            message: "cookie domain must be non-empty",
+        }
+    }
     let key = "${VAULT_SESSION_KEY_PREFIX}${account_id.trim()}"
     let .Some(buf) = SecretVault.get(key)? else {
         return false
@@ -256,6 +304,13 @@ pub fn restore_session_from_vault(
         let name = pair[0..eq].trim()
         let val = pair[(eq + 1)..pair.len()].trim()
         if name.is_empty() || val.is_empty() {
+            continue
+        }
+        if has_control_char(name) || has_control_char(val) {
+            continue
+        }
+        // A `__Host-` cookie cannot live on a dot-domain; skip rather than fail the restore.
+        if name.starts_with("__Host-") && domain.starts_with(".") {
             continue
         }
         CookieStore.put(

@@ -30,6 +30,14 @@ class MiniPlayerController(
         val payloadBytes: ByteArray?,
     )
 
+    enum class NotificationAction {
+        PLAY_PAUSE,
+        PREV,
+        NEXT,
+        SEEK_TO,
+        STOP,
+    }
+
     companion object {
         const val DEFAULT_EVENT_BUFFER_BYTES: Int = 65_536
         const val MAX_EVENT_BUFFER_BYTES: Int = PreetCoreBridge.MAX_CONTROL_FRAME_BYTES
@@ -42,8 +50,17 @@ class MiniPlayerController(
         ByteBuffer.allocateDirect(safeCapacity).order(ByteOrder.nativeOrder())
     private val outRequestId = LongArray(1)
     private val outEventLen = IntArray(1)
+    private var pausedForNoisyOutput: Boolean = false
 
     fun isClosed(): Boolean = closed.get() || handle.isClosed()
+
+    fun isPausedForNoisyOutput(): Boolean = synchronized(lock) { pausedForNoisyOutput }
+
+    /** Explicit user/caller resume: clears the noisy-output pause latch. */
+    fun onPlaybackResumed() = synchronized(lock) {
+        if (closed.get()) return@synchronized
+        pausedForNoisyOutput = false
+    }
 
     /**
      * Submits a serialized protobuf `CommandEnvelope` frame to `libpreet_core.so`.
@@ -52,6 +69,12 @@ class MiniPlayerController(
     fun submitCommand(commandFrame: ByteArray): Pair<Int, Long> = synchronized(lock) {
         if (isClosed()) {
             return@synchronized Pair(PreetCoreBridge.PREET_ERR_INVALID_HANDLE, 0L)
+        }
+        if (commandFrame.isEmpty()) {
+            return@synchronized Pair(PreetCoreBridge.PREET_ERR_INVALID_ARG, 0L)
+        }
+        if (commandFrame.size > PreetCoreBridge.MAX_CONTROL_FRAME_BYTES) {
+            return@synchronized Pair(PreetCoreBridge.PREET_ERR_FRAME_TOO_LARGE, 0L)
         }
         outRequestId[0] = 0L
         val rc = handle.submit(commandFrame, commandFrame.size, outRequestId)
@@ -93,7 +116,33 @@ class MiniPlayerController(
      * Enforces clamp-before-unmute when Android reports a headphones/Bluetooth/speaker route change.
      */
     fun onAudioRouteChanged(): RouteSafetyResult = synchronized(lock) {
+        if (closed.get()) {
+            return@synchronized RouteSafetyResult(
+                clampedToUnity = true,
+                activeBoostGain = PreetDspAudioProcessor.UNITY_GAIN,
+            )
+        }
         dspProcessor.flush()
+        RouteSafetyResult(
+            clampedToUnity = dspProcessor.getBoostGain() == PreetDspAudioProcessor.UNITY_GAIN,
+            activeBoostGain = dspProcessor.getBoostGain(),
+        )
+    }
+
+    /**
+     * Handles `AudioManager.ACTION_AUDIO_BECOMING_NOISY` (headphone unplug / BT
+     * disconnect): flushes the limiter so the next playback starts clamped to unity
+     * and latches [isPausedForNoisyOutput] until [onPlaybackResumed].
+     */
+    fun onAudioBecomingNoisy(): RouteSafetyResult = synchronized(lock) {
+        if (closed.get()) {
+            return@synchronized RouteSafetyResult(
+                clampedToUnity = true,
+                activeBoostGain = PreetDspAudioProcessor.UNITY_GAIN,
+            )
+        }
+        dspProcessor.flush()
+        pausedForNoisyOutput = true
         RouteSafetyResult(
             clampedToUnity = dspProcessor.getBoostGain() == PreetDspAudioProcessor.UNITY_GAIN,
             activeBoostGain = dspProcessor.getBoostGain(),
@@ -104,9 +153,12 @@ class MiniPlayerController(
      * Updates the DSP pre-gain target lock-free (clamped by `PreetDspAudioProcessor` to `0.0..2.0`
      * or `1.0` when the native limiter is unavailable).
      */
-    fun setBoostGain(gain: Float): Float {
+    fun setBoostGain(gain: Float): Float = synchronized(lock) {
+        if (closed.get()) {
+            return@synchronized PreetDspAudioProcessor.UNITY_GAIN
+        }
         dspProcessor.setBoostGain(gain)
-        return dspProcessor.getBoostGain()
+        dspProcessor.getBoostGain()
     }
 
     fun cancelRequest(requestId: Long): Int = synchronized(lock) {
@@ -117,8 +169,16 @@ class MiniPlayerController(
         if (closed.getAndSet(true)) {
             return@synchronized
         }
-        dspProcessor.release()
-        handle.shutdown()
-        handle.close()
+        pausedForNoisyOutput = false
+        pollBuffer.clear()
+        try {
+            dspProcessor.release()
+        } finally {
+            try {
+                handle.shutdown()
+            } finally {
+                handle.close()
+            }
+        }
     }
 }

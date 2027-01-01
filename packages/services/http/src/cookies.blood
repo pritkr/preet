@@ -138,6 +138,24 @@ fn remove_matching(mut store: CookieStore, name: str, domain: str, path: str, no
     store.entries = kept
 }
 
+fn has_control_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 13 || b == 10 || b == 0 {
+            return true
+        }
+    }
+    false
+}
+
+fn add_max_age_epoch(now_epoch_s: i64, max_age_s: i64) -> i64 {
+    if now_epoch_s > 0 && max_age_s > std.i64.MAX - now_epoch_s {
+        std.i64.MAX
+    } else {
+        now_epoch_s + max_age_s
+    }
+}
+
 // Parse a single Set-Cookie header value according to RFC 6265 §5.2–5.3.
 // Honors Domain, Path, Secure, HttpOnly, SameSite, Expires, and Max-Age
 // (Max-Age takes precedence over Expires; Max-Age <= 0 deletes the cookie).
@@ -149,6 +167,9 @@ pub fn set_cookie_header(
     header_value: str,
     now_epoch_s: i64,
 ) -> bool {
+    if has_control_char(header_value) || has_control_char(request_host) || has_control_char(request_path) {
+        return false
+    }
     let parts = header_value.split(";")
     if parts.is_empty() {
         return false
@@ -157,12 +178,12 @@ pub fn set_cookie_header(
     let eq_idx = name_val.find("=") catch { NotFound => return false }
     let name = name_val[0..eq_idx].trim()
     let value = name_val[(eq_idx + 1)..name_val.len()].trim()
-    if name.is_empty() {
+    if name.is_empty() || has_control_char(name) || has_control_char(value) {
         return false
     }
 
     let req_host = to_ascii_lower(request_host.trim())
-    if req_host.is_empty() {
+    if req_host.is_empty() || has_control_char(req_host) {
         return false
     }
 
@@ -193,7 +214,7 @@ pub fn set_cookie_header(
         if attr_name == "domain" {
             has_domain_attr = true
             if !attr_val.is_empty() {
-                if !valid_cookie_domain(req_host, attr_val) {
+                if has_control_char(attr_val) || !valid_cookie_domain(req_host, attr_val) {
                     return false
                 }
                 domain = normalize_domain(attr_val)
@@ -201,6 +222,9 @@ pub fn set_cookie_header(
             }
         } else if attr_name == "path" {
             if !attr_val.is_empty() && attr_val.byte(0) == 47 {
+                if has_control_char(attr_val) {
+                    return false
+                }
                 path = attr_val.clone()
             } else {
                 path = default_path(request_path)
@@ -249,7 +273,7 @@ pub fn set_cookie_header(
             remove_matching(mut store, name, domain, path, now_epoch_s)
             return true
         }
-        Option.Some(now_epoch_s + max_age_s)
+        Option.Some(add_max_age_epoch(now_epoch_s, max_age_s))
     } else {
         expires_attr
     }

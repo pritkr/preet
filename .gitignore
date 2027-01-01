@@ -7,6 +7,9 @@ target/
 **/target/
 .nsh/
 **/.nsh/
+.wrangler/
+dist/
+docs/aeri_reference/
 preetd_app
 
 # JS / Bun

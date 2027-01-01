@@ -136,7 +136,8 @@ float preet_audio_mailbox_last_gr_db(void) {
     if (!g_mailbox.slots[idx].valid) {
         return 0.0f;
     }
-    return g_mailbox.slots[idx].limiter_gr_db;
+    const float gr = g_mailbox.slots[idx].limiter_gr_db;
+    return gr > 0.0f ? -gr : 0.0f;
 }
 
 /*

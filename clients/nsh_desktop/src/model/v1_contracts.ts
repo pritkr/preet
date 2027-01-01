@@ -27,6 +27,33 @@ export type {
   Track,
 };
 
+// Additive Wave 5 route contracts (existing RouteId stays untouched for compatibility).
+export type FeedRouteId =
+  | "subscriptions"
+  | "channel"
+  | "shorts"
+  | "history"
+  | "downloads";
+
+export type AppRouteId = RouteId | "explore" | "rooms" | "video" | FeedRouteId;
+
+export type ChannelTabId = "videos" | "shorts" | "live" | "playlists" | "community";
+
+export interface ChannelRouteParams {
+  readonly channelId: string;
+  readonly tab?: ChannelTabId;
+}
+
+export interface PrivacyToggleState {
+  readonly privacyProxyEnabled: boolean;
+  readonly privacyProxyKind: "none" | "piped" | "invidious";
+  readonly privacyProxyInstanceUrl: string;
+  readonly sponsorBlockEnabled: boolean;
+  readonly deArrowEnabled: boolean;
+  readonly watchHistoryPaused: boolean;
+  readonly localOnlyHistoryMode: boolean;
+}
+
 // ---- Navigation ----
 
 export interface NavSnapshot {
@@ -76,10 +103,10 @@ export interface ProgressBus {
 // ---- Playback controller ----
 
 export type PlaybackErrorKind =
-  | { kind: "auth_required"; message: "Sign in to play this track." }
-  | { kind: "offline"; message: "You're offline. Check your connection to play music." }
-  | { kind: "bridge_unavailable"; message: "Audio service unavailable." }
-  | { kind: "stream_failed"; message: "Couldn't play this track." };
+  | { kind: "auth_required"; message: string }
+  | { kind: "offline"; message: string }
+  | { kind: "bridge_unavailable"; message: string }
+  | { kind: "stream_failed"; message: string };
 
 export interface PlaybackSnapshot {
   readonly status: PlaybackStatus;
@@ -152,6 +179,7 @@ export interface MediaServiceOptions {
 
 export interface PlayStreamRequest {
   streamUrl: string;
+  hlsManifestUrl?: string;
   videoId: string;
   title: string;
   volume?: number;
@@ -197,6 +225,7 @@ export interface CollectionDetail {
 
 export interface StreamResolution {
   streamUrl: string;
+  hlsManifestUrl?: string;
   durationSec?: number;
   mimeType?: string;
   headers?: Record<string, string>;
@@ -276,6 +305,7 @@ export interface BrandChannel {
   id: string;
   name: string;
   handle?: string;
+  avatarUrl?: string;
 }
 
 export interface AuthStatus {
@@ -283,6 +313,7 @@ export interface AuthStatus {
   health: "ok" | "expired" | "error";
   activeChannel?: BrandChannel;
   channels: BrandChannel[];
+  avatarUrl?: string;
 }
 
 export interface AuthClient {

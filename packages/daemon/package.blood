@@ -4,4 +4,5 @@ Package {
     deps: [
         Dep { name: "preet_contract", source: .Path { path: "../contract" } }
     ]
+    caps: []
 }

@@ -1,5 +1,32 @@
 namespace preet_settings;
 
+priv fn settings_with_bounds(
+    theme_id: str,
+    volume_pct: u16,
+    offline_quota_mb: u32,
+) -> UserSettings {
+    UserSettings {
+        theme_id: theme_id.clone(),
+        appearance_dark: false,
+        volume_pct,
+        audio_quality: .High,
+        sponsorblock_enabled: true,
+        scrobble_enabled: false,
+        offline_quota_mb,
+        reduced_motion: false,
+        reduced_transparency: false,
+    }
+}
+
+priv fn rejected_with_field(s: UserSettings, expected_field: str) -> bool {
+    try {
+        validate_settings(s)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == expected_field,
+    }
+}
+
 test "default_settings passes validation" {
     let d = default_settings()
     assert d.theme_id == "studio"
@@ -442,5 +469,229 @@ test "reset_settings restores validated defaults after mutations" {
         assert loaded.reduced_motion == defaults.reduced_motion
         assert loaded.reduced_transparency == defaults.reduced_transparency
         validate_settings(loaded)?
+    }
+}
+
+test "settings bound constants match documented limits" {
+    assert MAX_VOLUME_PCT == 200
+    assert MIN_OFFLINE_QUOTA_MB == 64
+    assert MAX_OFFLINE_QUOTA_MB == 102_400
+}
+
+test "validate_settings accepts exact volume_pct boundaries and rejects above 200" {
+    let accepted: [u16] = [0, 1, 99, 100, 199, 200]
+    for pct in accepted {
+        validate_settings(settings_with_bounds("studio", pct, 2048))?
+    }
+
+    let rejected: [u16] = [201, 202, 500, 1000, 65_535]
+    for pct in rejected {
+        assert rejected_with_field(settings_with_bounds("studio", pct, 2048), "volume_pct")
+    }
+}
+
+test "validate_settings accepts exact offline_quota_mb boundaries and rejects outside 64..=102400" {
+    let accepted: [u32] = [64, 65, 1024, 2048, 102_399, 102_400]
+    for quota in accepted {
+        validate_settings(settings_with_bounds("studio", 100, quota))?
+    }
+
+    let rejected: [u32] = [0, 1, 63, 102_401, 200_000, 4_294_967_295]
+    for quota in rejected {
+        assert rejected_with_field(settings_with_bounds("studio", 100, quota), "offline_quota_mb")
+    }
+}
+
+test "validate_settings reports the first invalid field deterministically" {
+    assert rejected_with_field(settings_with_bounds("missing-theme", 201, 1), "theme_id")
+    assert rejected_with_field(settings_with_bounds("studio", 201, 1), "volume_pct")
+    assert rejected_with_field(settings_with_bounds("studio", 100, 1), "offline_quota_mb")
+}
+
+test "validate_settings accepts every registered built-in and community theme id" {
+    for m in preet_theme_store.builtin_manifests() {
+        let id = m.id.clone()
+        validate_theme_id(id)?
+        validate_settings(settings_with_bounds(id, 100, 2048))?
+    }
+    for m in preet_theme_store.community_manifests() {
+        let id = m.id.clone()
+        validate_theme_id(id)?
+        validate_settings(settings_with_bounds(id, 100, 2048))?
+    }
+}
+
+test "parse_palette_id and validate_palette_id reject case, whitespace, and empty slugs" {
+    let invalid = ["", "Terracotta", " terracotta", "terracotta ", "atlantic ", "neon-slop"]
+    for bad in invalid {
+        let parse_rejected = try {
+            let _ = parse_palette_id(bad)?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "palette_id",
+        }
+        assert parse_rejected
+
+        let validate_rejected = try {
+            validate_palette_id(bad)?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "palette_id",
+        }
+        assert validate_rejected
+    }
+}
+
+test "update_settings round-trips inclusive min and max bounds" {
+    provide { SettingsStore.InMemory } {
+        update_settings(settings_with_bounds("nocturne", 0, MAX_OFFLINE_QUOTA_MB))?
+        let low_volume = SettingsStore.load()
+        assert low_volume.theme_id == "nocturne"
+        assert low_volume.volume_pct == 0
+        assert low_volume.offline_quota_mb == MAX_OFFLINE_QUOTA_MB
+
+        update_settings(settings_with_bounds("sleeve", MAX_VOLUME_PCT, MIN_OFFLINE_QUOTA_MB))?
+        let high_volume = SettingsStore.load()
+        assert high_volume.theme_id == "sleeve"
+        assert high_volume.volume_pct == MAX_VOLUME_PCT
+        assert high_volume.offline_quota_mb == MIN_OFFLINE_QUOTA_MB
+    }
+}
+
+test "update_settings rejects invalid theme, volume, and quota without mutating store" {
+    provide { SettingsStore.InMemory } {
+        update_settings(settings_with_bounds("paper", 200, 64))?
+        assert SettingsStore.load().theme_id == "paper"
+        assert SettingsStore.load().volume_pct == 200
+        assert SettingsStore.load().offline_quota_mb == 64
+
+        let bad_theme_rejected = try {
+            update_settings(settings_with_bounds("missing-theme", 100, 2048))?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "theme_id",
+        }
+        assert bad_theme_rejected
+
+        let bad_volume_rejected = try {
+            update_settings(settings_with_bounds("studio", 201, 2048))?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "volume_pct",
+        }
+        assert bad_volume_rejected
+
+        let low_quota_rejected = try {
+            update_settings(settings_with_bounds("studio", 100, 63))?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "offline_quota_mb",
+        }
+        assert low_quota_rejected
+
+        let high_quota_rejected = try {
+            update_settings(settings_with_bounds("studio", 100, 102_401))?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "offline_quota_mb",
+        }
+        assert high_quota_rejected
+
+        let after = SettingsStore.load()
+        assert after.theme_id == "paper"
+        assert after.volume_pct == 200
+        assert after.offline_quota_mb == 64
+    }
+}
+
+test "select_theme preserves playback, feature, and storage preferences" {
+    provide {
+        SettingsStore.InMemory,
+        preet_theme_store.ThemeRegistry.InMemory,
+    } {
+        let configured = UserSettings {
+            theme_id: "studio",
+            palette_id: .Some(.Atlantic),
+            appearance_dark: true,
+            volume_pct: 200,
+            audio_quality: .LosslessLocal,
+            sponsorblock_enabled: false,
+            scrobble_enabled: true,
+            offline_quota_mb: 64,
+            reduced_motion: true,
+            reduced_transparency: true,
+        }
+        update_settings(configured)?
+        select_theme("paper")?
+
+        let loaded = SettingsStore.load()
+        assert loaded.theme_id == "paper"
+        assert loaded.palette_id == .None
+        assert loaded.appearance_dark
+        assert loaded.volume_pct == 200
+        assert loaded.audio_quality == .LosslessLocal
+        assert !loaded.sponsorblock_enabled
+        assert loaded.scrobble_enabled
+        assert loaded.offline_quota_mb == 64
+        assert loaded.reduced_motion
+        assert loaded.reduced_transparency
+    }
+}
+
+test "palette override selection and clearing preserve other theme overrides" {
+    provide {
+        SettingsStore.InMemory,
+        preet_theme_store.ThemeRegistry.InMemory,
+    } {
+        let prior = preet_theme_store.ThemeOverrides {
+            appearance: .Some(.Dark),
+            browse_bg_mode: .Some(.Solid),
+            immersive_bg_mode: .Some(.CoverStatic),
+            mix: .Some(0.40),
+            zoom: .Some(1.10),
+            warp: .Some(0.05),
+            sat: .Some(1.05),
+            blur_sigma: .Some(6.0),
+            pulse: .Some(0.015),
+            crossfade_ms: .Some(700),
+            glass_enabled: .Some(false),
+            glass_tint: .Some(0.90),
+            glass_strength: .Some(0.70),
+            palette_id: .None,
+        }
+        preet_theme_store.ThemeRegistry.save_overrides("studio", prior)?
+
+        update_settings(settings_with_bounds("studio", 145, 4096))?
+        select_palette_override(.Garnet)?
+        match preet_theme_store.ThemeRegistry.load_overrides("studio") {
+            .Some(o) => {
+                assert o.palette_id == .Some(.Garnet)
+                assert o.appearance == .Some(.Dark)
+                assert o.browse_bg_mode == .Some(.Solid)
+                assert o.immersive_bg_mode == .Some(.CoverStatic)
+                assert o.crossfade_ms == .Some(700)
+                assert o.glass_enabled == .Some(false)
+            },
+            .None => assert false,
+        }
+
+        clear_palette_override()?
+        match preet_theme_store.ThemeRegistry.load_overrides("studio") {
+            .Some(o) => {
+                assert o.palette_id == .None
+                assert o.appearance == .Some(.Dark)
+                assert o.browse_bg_mode == .Some(.Solid)
+                assert o.immersive_bg_mode == .Some(.CoverStatic)
+                assert o.crossfade_ms == .Some(700)
+                assert o.glass_enabled == .Some(false)
+            },
+            .None => assert false,
+        }
+
+        let loaded = SettingsStore.load()
+        assert loaded.palette_id == .None
+        assert loaded.theme_id == "studio"
+        assert loaded.volume_pct == 145
+        assert loaded.offline_quota_mb == 4096
     }
 }

@@ -50,6 +50,12 @@ const PLAYER_CLIENT_USER_AGENTS: Record<string, string> = {
   VISIONOS: "com.google.ios.youtube/1.02 (RealityDevice14,1; U; CPU visionOS 2_0 like Mac OS X)",
 };
 
+const PLAYER_CLIENT_IDS: Record<string, string> = {
+  IOS: "5",
+  ANDROID_VR: "28",
+  VISIONOS: "101",
+};
+
 export interface FetchStreamInfoOptions {
   readonly excludeClients?: readonly string[];
   readonly preferHls?: boolean;
@@ -557,14 +563,158 @@ export function redactSensitive(message: string): string {
     .replace(SENSITIVE_KV_RE, redactKeyValueMatch);
 }
 
+export type InnerTubeTransport = (
+  endpoint: string,
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+  extraHeaders?: Record<string, string>
+) => Promise<Record<string, unknown>>;
+
+let activeTransport: InnerTubeTransport | null = null;
+
+export function setInnerTubeTransport(transport: InnerTubeTransport | null): void {
+  activeTransport = transport;
+}
+
+export function getInnerTubeTransport(): InnerTubeTransport | null {
+  return activeTransport;
+}
+
+const AUTH_ROUTED_READ_ENDPOINTS = new Set<string>([
+  "browse",
+  "next",
+  "search",
+  "music/get_search_suggestions",
+]);
+
+const AUTH_ROUTED_WRITE_ENDPOINTS = new Set<string>([
+  "like/like",
+  "like/removelike",
+  "like/dislike",
+  "browse/edit_playlist",
+  "playlist/create",
+  "playlist/delete",
+  "comment/create_comment",
+  "comment/perform_comment_action",
+  "history",
+  "subscription/subscribe",
+  "subscription/unsubscribe",
+]);
+
+const MAX_ON_BEHALF_OF_USER_LENGTH = 256;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const SENSITIVE_ON_BEHALF_OF_USER_RE =
+  /(sapisid|apisid|__secure-|cookie|authorization|bearer|password|secret|token)/i;
+
+let activeOnBehalfOfUser: string | null = null;
+
+export function setActiveOnBehalfOfUser(dataSyncId: string | null): void {
+  const previous = activeOnBehalfOfUser;
+  if (typeof dataSyncId !== "string") {
+    activeOnBehalfOfUser = null;
+    if (previous !== null) {
+      clearPersonalizedCaches();
+    }
+    return;
+  }
+  const trimmed = dataSyncId.trim();
+  if (
+    !trimmed ||
+    trimmed.length > MAX_ON_BEHALF_OF_USER_LENGTH ||
+    CONTROL_CHAR_RE.test(trimmed) ||
+    SENSITIVE_ON_BEHALF_OF_USER_RE.test(trimmed)
+  ) {
+    activeOnBehalfOfUser = null;
+    if (previous !== null) {
+      clearPersonalizedCaches();
+    }
+    return;
+  }
+  activeOnBehalfOfUser = trimmed;
+  if (previous !== trimmed) {
+    clearPersonalizedCaches();
+  }
+}
+
+export function getActiveOnBehalfOfUser(): string | null {
+  return activeOnBehalfOfUser;
+}
+
+function isAuthRoutedEndpoint(path: string): boolean {
+  return AUTH_ROUTED_READ_ENDPOINTS.has(path) || AUTH_ROUTED_WRITE_ENDPOINTS.has(path);
+}
+
+function withActiveOnBehalfOfUser(
+  path: string,
+  body: JsonRecord,
+  extraHeaders?: Record<string, string>
+): { body: JsonRecord; headers?: Record<string, string> } {
+  const pageId = activeOnBehalfOfUser;
+  if (!pageId || !isAuthRoutedEndpoint(path)) {
+    return { body, headers: extraHeaders };
+  }
+
+  const context = asRecord(body.context) ?? {};
+  const user = asRecord(context.user) ?? {};
+  const callerPageId = asString(user.onBehalfOfUser).trim();
+
+  let routedBody = body;
+  if (!callerPageId) {
+    routedBody = {
+      ...body,
+      context: {
+        ...context,
+        user: { ...user, onBehalfOfUser: pageId },
+      },
+    };
+  }
+
+  let routedHeaders = extraHeaders;
+  const hasPageIdHeader =
+    extraHeaders !== undefined &&
+    Object.keys(extraHeaders).some((key) => key.toLowerCase() === "x-goog-pageid");
+  if (!hasPageIdHeader) {
+    routedHeaders = { ...(extraHeaders ?? {}), "X-Goog-PageId": pageId };
+  }
+
+  return { body: routedBody, headers: routedHeaders };
+}
+
+const AUTH_ERROR_RE = /\b401\b|\b403\b|expired|unauthenticated|unauthorized/i;
+
 async function postInnerTube(
   path: string,
   body: JsonRecord,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  extraHeaders?: Record<string, string>
 ): Promise<JsonRecord> {
+  const transport = activeTransport;
+  if (transport && isAuthRoutedEndpoint(path)) {
+    const routed = withActiveOnBehalfOfUser(path, body, extraHeaders);
+    try {
+      const response = await transport(path, routed.body, signal, routed.headers);
+      const rec = asRecord(response);
+      if (!rec) {
+        throw new Error(`InnerTube ${path} returned non-object JSON`);
+      }
+      return rec;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      const raw = err instanceof Error ? err.message : String(err);
+      const isRead = AUTH_ROUTED_READ_ENDPOINTS.has(path);
+      if (isRead && AUTH_ERROR_RE.test(raw)) {
+        // Auth-routed read failed with 401/403/expired: fall through to anonymous fetch.
+        // Anonymous fallback below receives the original unmodified body/headers.
+      } else {
+        // Writes never fall back to anonymous fetch; sanitize every surfaced error.
+        throw new Error(redactSensitive(raw));
+      }
+    }
+  }
+
   const response = await fetch(`${YTM_ORIGIN}/youtubei/v1/${path}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...extraHeaders },
     body: JSON.stringify(body),
     signal,
   });
@@ -579,6 +729,84 @@ async function postInnerTube(
     throw new Error(`InnerTube ${path} returned non-object JSON`);
   }
   return rec;
+}
+
+export interface YtMusicCollectionMatch {
+  browseId: string;
+  kind: "album" | "artist" | "playlist";
+  title: string;
+  subtitle: string;
+  artworkUrl: string;
+}
+
+export interface YtMusicSearchBundle {
+  tracks: YtMusicTrack[];
+  albums: YtMusicCollectionMatch[];
+  artists: YtMusicCollectionMatch[];
+}
+
+function collectSearchCollections(
+  node: unknown,
+  albums: YtMusicCollectionMatch[],
+  artists: YtMusicCollectionMatch[],
+  seen: Set<string>,
+): void {
+  if (node === null || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectSearchCollections(item, albums, artists, seen);
+    return;
+  }
+  const rec = node as JsonRecord;
+  if (rec.musicTwoRowItemRenderer || rec.musicResponsiveListItemRenderer) {
+    const parsed = parseExploreItem(rec);
+    if (
+      parsed &&
+      parsed.browseId &&
+      (parsed.kind === "album" || parsed.kind === "artist" || parsed.kind === "playlist")
+    ) {
+      const key = `${parsed.kind}:${parsed.browseId}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        const match: YtMusicCollectionMatch = {
+          browseId: parsed.browseId,
+          kind: parsed.kind,
+          title: parsed.title,
+          subtitle: parsed.subtitle,
+          artworkUrl: parsed.thumbnailUrl,
+        };
+        if (parsed.kind === "artist") artists.push(match);
+        else albums.push(match);
+      }
+    }
+  }
+  for (const key of Object.keys(rec)) {
+    if (key === "responseContext" || key === "trackingParams") continue;
+    collectSearchCollections(rec[key], albums, artists, seen);
+  }
+}
+
+export async function searchYouTubeMusicResults(
+  query: string,
+  signal?: AbortSignal
+): Promise<YtMusicSearchBundle> {
+  const trimmed = typeof query === "string" ? query.trim() : "";
+  if (!trimmed) return { tracks: [], albums: [], artists: [] };
+
+  const data = await postInnerTube(
+    "search",
+    {
+      context: { client: WEB_REMIX_CLIENT },
+      query: trimmed,
+    },
+    signal
+  );
+
+  const tracks: YtMusicTrack[] = [];
+  collectSearchTracks(data, tracks, new Set<string>());
+  const albums: YtMusicCollectionMatch[] = [];
+  const artists: YtMusicCollectionMatch[] = [];
+  collectSearchCollections(data, albums, artists, new Set<string>());
+  return { tracks, albums, artists };
 }
 
 export async function searchYouTubeMusic(
@@ -806,6 +1034,774 @@ export async function fetchUpNextQueue(
   return tracks;
 }
 
+const MAX_SEARCH_SUGGESTIONS = 10;
+
+export async function fetchSearchSuggestions(
+  query: string,
+  signal?: AbortSignal
+): Promise<string[]> {
+  const trimmed = typeof query === "string" ? query.trim() : "";
+  if (!trimmed) return [];
+
+  try {
+    const data = await postInnerTube(
+      "music/get_search_suggestions",
+      {
+        context: { client: WEB_REMIX_CLIENT },
+        input: trimmed,
+      },
+      signal
+    );
+
+    const suggestions: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of asArray(data.contents)) {
+      const section = asRecord(asRecord(entry)?.searchSuggestionsSectionRenderer);
+      if (!section) continue;
+      for (const suggestionEntry of asArray(section.contents)) {
+        const rec = asRecord(suggestionEntry);
+        if (!rec) continue;
+        const renderer =
+          asRecord(rec.searchSuggestionRenderer) ?? asRecord(rec.historySuggestionRenderer);
+        if (!renderer) continue;
+        const text = readText(renderer.suggestion);
+        if (!text) continue;
+        const key = text.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        suggestions.push(text);
+        if (suggestions.length >= MAX_SEARCH_SUGGESTIONS) return suggestions;
+      }
+    }
+    return suggestions;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return [];
+  }
+}
+
+export async function fetchLikedSongsRaw(signal?: AbortSignal): Promise<YtMusicTrack[]> {
+  const channelAtStart = activeOnBehalfOfUser;
+  const data = await postInnerTube(
+    "browse",
+    {
+      context: { client: WEB_REMIX_CLIENT },
+      browseId: "FEmusic_liked_videos",
+    },
+    signal
+  );
+  const tracks: YtMusicTrack[] = [];
+  collectSearchTracks(data, tracks, new Set<string>());
+  recordFeedCache("likes", channelAtStart, tracks);
+  return tracks;
+}
+
+export async function fetchLibraryPlaylistsRaw(
+  signal?: AbortSignal
+): Promise<YtMusicCollectionMatch[]> {
+  const channelAtStart = activeOnBehalfOfUser;
+  const data = await postInnerTube(
+    "browse",
+    {
+      context: { client: WEB_REMIX_CLIENT },
+      browseId: "FEmusic_liked_playlists",
+    },
+    signal
+  );
+  const albums: YtMusicCollectionMatch[] = [];
+  const artists: YtMusicCollectionMatch[] = [];
+  collectSearchCollections(data, albums, artists, new Set<string>());
+  const playlists = albums.filter((item) => item.kind === "playlist");
+  recordFeedCache("playlists", channelAtStart, playlists);
+  return playlists;
+}
+
+export async function fetchPersonalizedHome(
+  signal?: AbortSignal
+): Promise<YtMusicExploreSection[]> {
+  const channelAtStart = activeOnBehalfOfUser;
+  const data = await postInnerTube(
+    "browse",
+    {
+      context: { client: WEB_REMIX_CLIENT },
+      browseId: "FEmusic_home",
+    },
+    signal
+  );
+  const sections: YtMusicExploreSection[] = [];
+  collectExploreSections(data, sections);
+  recordFeedCache("home", channelAtStart, sections);
+  return sections;
+}
+
+export async function fetchWatchHistory(
+  signal?: AbortSignal
+): Promise<YtMusicTrack[]> {
+  const channelAtStart = activeOnBehalfOfUser;
+  const data = await postInnerTube(
+    "browse",
+    {
+      context: { client: WEB_REMIX_CLIENT },
+      browseId: "FEhistory",
+    },
+    signal
+  );
+  const tracks: YtMusicTrack[] = [];
+  collectWatchHistoryTracks(data, tracks, new Set<string>());
+  recordFeedCache("history", channelAtStart, tracks);
+  return tracks;
+}
+
+export async function fetchSubscriptionsFeed(
+  signal?: AbortSignal
+): Promise<YtMusicExploreSection[]> {
+  const channelAtStart = activeOnBehalfOfUser;
+  const data = await postInnerTube(
+    "browse",
+    {
+      context: { client: WEB_REMIX_CLIENT },
+      browseId: "FEsubscriptions",
+    },
+    signal
+  );
+  const sections: YtMusicExploreSection[] = [];
+  collectSubscriptionSections(data, sections);
+  recordFeedCache("subscriptions", channelAtStart, sections);
+  return sections;
+}
+
+export async function fetchWatchLater(
+  signal?: AbortSignal
+): Promise<YtMusicTrack[]> {
+  const channelAtStart = activeOnBehalfOfUser;
+  const data = await postInnerTube(
+    "browse",
+    {
+      context: { client: WEB_REMIX_CLIENT },
+      browseId: "VLWL",
+    },
+    signal
+  );
+  const tracks: YtMusicTrack[] = [];
+  collectSearchTracks(data, tracks, new Set<string>());
+  recordFeedCache("watch_later", channelAtStart, tracks);
+  return tracks;
+}
+
+// ---------------------------------------------------------------------------
+// Personalized Feed Merging, Deduplication & Channel-Scoped Cache
+// ---------------------------------------------------------------------------
+
+export type SyncSource = "youtube" | "local";
+
+export type PersonalizedFeedKey =
+  | "home"
+  | "subscriptions"
+  | "history"
+  | "likes"
+  | "watch_later"
+  | "playlists";
+
+export const PERSONALIZED_FEED_BROWSE_IDS: Readonly<Record<PersonalizedFeedKey, string>> = {
+  home: "FEmusic_home",
+  subscriptions: "FEsubscriptions",
+  history: "FEhistory",
+  likes: "FEmusic_liked_videos",
+  watch_later: "VLWL",
+  playlists: "FEmusic_liked_playlists",
+};
+
+export interface TaggedYtMusicTrack extends YtMusicTrack {
+  source: SyncSource;
+}
+
+export interface TaggedYtMusicPlaylist extends YtMusicCollectionMatch {
+  playlistId: string;
+  source: SyncSource;
+}
+
+export interface TaggedYtMusicExploreItem extends YtMusicExploreItem {
+  source: SyncSource;
+}
+
+export interface TaggedYtMusicExploreSection {
+  title: string;
+  items: TaggedYtMusicExploreItem[];
+}
+
+export interface PersonalizedFeedStatus {
+  key: PersonalizedFeedKey;
+  live: boolean;
+  lastSyncMs: number | null;
+  itemCount: number;
+  error?: string;
+}
+
+export interface PersonalizedSyncSnapshot {
+  channelId: string | null;
+  lastSyncMs: number | null;
+  feeds: Record<PersonalizedFeedKey, PersonalizedFeedStatus>;
+}
+
+export interface LocalPersonalizedRows {
+  readonly home?: readonly YtMusicExploreSection[];
+  readonly subscriptions?: readonly YtMusicExploreSection[];
+  readonly history?: readonly YtMusicTrack[];
+  readonly likes?: readonly YtMusicTrack[];
+  readonly watch_later?: readonly YtMusicTrack[];
+  readonly playlists?: readonly (YtMusicCollectionMatch & { playlistId?: string })[];
+}
+
+export interface PersonalizedSyncBundle {
+  home: TaggedYtMusicExploreSection[];
+  subscriptions: TaggedYtMusicExploreSection[];
+  history: TaggedYtMusicTrack[];
+  likes: TaggedYtMusicTrack[];
+  watch_later: TaggedYtMusicTrack[];
+  playlists: TaggedYtMusicPlaylist[];
+  status: PersonalizedSyncSnapshot;
+}
+
+const ALL_PERSONALIZED_FEED_KEYS: readonly PersonalizedFeedKey[] = [
+  "home",
+  "subscriptions",
+  "history",
+  "likes",
+  "watch_later",
+  "playlists",
+];
+
+function normalizePlaylistDedupKey(rawId: string): string {
+  const trimmed = rawId.trim();
+  if (!trimmed) return "";
+  return trimmed.startsWith("VL") && trimmed.length > 2 ? trimmed.slice(2) : trimmed;
+}
+
+export function mergeTracksWithLocal(
+  remoteTracks: readonly YtMusicTrack[],
+  localTracks: readonly YtMusicTrack[]
+): TaggedYtMusicTrack[] {
+  const merged: TaggedYtMusicTrack[] = [];
+  const byVideoId = new Map<string, number>();
+
+  for (const track of remoteTracks) {
+    const videoId = typeof track?.videoId === "string" ? track.videoId.trim() : "";
+    if (!videoId) continue;
+    if (byVideoId.has(videoId)) continue;
+    byVideoId.set(videoId, merged.length);
+    merged.push({ ...track, videoId, source: "youtube" });
+  }
+
+  for (const local of localTracks) {
+    const videoId = typeof local?.videoId === "string" ? local.videoId.trim() : "";
+    if (!videoId) continue;
+    const existingIdx = byVideoId.get(videoId);
+    if (existingIdx !== undefined) {
+      const existing = merged[existingIdx];
+      merged[existingIdx] = {
+        ...existing,
+        title: existing.title || local.title,
+        artist: existing.artist || local.artist,
+        album: existing.album || local.album,
+        durationText: existing.durationText || local.durationText,
+        durationMs: existing.durationMs > 0 ? existing.durationMs : local.durationMs,
+        thumbnailUrl: existing.thumbnailUrl || local.thumbnailUrl,
+      };
+      continue;
+    }
+    byVideoId.set(videoId, merged.length);
+    merged.push({ ...local, videoId, source: "local" });
+  }
+
+  return merged;
+}
+
+export function mergePlaylistsWithLocal(
+  remotePlaylists: readonly YtMusicCollectionMatch[],
+  localPlaylists: readonly (YtMusicCollectionMatch & { playlistId?: string })[]
+): TaggedYtMusicPlaylist[] {
+  const merged: TaggedYtMusicPlaylist[] = [];
+  const byKey = new Map<string, number>();
+
+  for (const playlist of remotePlaylists) {
+    const rawId = typeof playlist?.browseId === "string" ? playlist.browseId.trim() : "";
+    const key = normalizePlaylistDedupKey(rawId);
+    if (!key) continue;
+    if (byKey.has(key)) continue;
+    byKey.set(key, merged.length);
+    merged.push({
+      ...playlist,
+      browseId: rawId,
+      playlistId: key,
+      source: "youtube",
+    });
+  }
+
+  for (const local of localPlaylists) {
+    const rawBrowseId = typeof local?.browseId === "string" ? local.browseId.trim() : "";
+    const rawPlaylistId = typeof local?.playlistId === "string" ? local.playlistId.trim() : "";
+    const primaryRaw = rawPlaylistId || rawBrowseId;
+    const key = normalizePlaylistDedupKey(primaryRaw);
+    if (!key) continue;
+    const existingIdx = byKey.get(key);
+    if (existingIdx !== undefined) {
+      const existing = merged[existingIdx];
+      merged[existingIdx] = {
+        ...existing,
+        title: existing.title || local.title,
+        subtitle: existing.subtitle || local.subtitle,
+        artworkUrl: existing.artworkUrl || local.artworkUrl,
+      };
+      continue;
+    }
+    byKey.set(key, merged.length);
+    merged.push({
+      browseId: rawBrowseId || primaryRaw,
+      kind: local.kind,
+      title: local.title,
+      subtitle: local.subtitle,
+      artworkUrl: local.artworkUrl,
+      playlistId: key,
+      source: "local",
+    });
+  }
+
+  return merged;
+}
+
+function exploreItemDedupKey(item: YtMusicExploreItem): string {
+  const videoId = typeof item.videoId === "string" ? item.videoId.trim() : "";
+  if (videoId) return `v:${videoId}`;
+  const browseId = typeof item.browseId === "string" ? item.browseId.trim() : "";
+  if (browseId) return `p:${normalizePlaylistDedupKey(browseId)}`;
+  const id = typeof item.id === "string" ? item.id.trim() : "";
+  return id ? `i:${normalizePlaylistDedupKey(id)}` : "";
+}
+
+export function mergeExploreSectionsWithLocal(
+  remoteSections: readonly YtMusicExploreSection[],
+  localSections: readonly YtMusicExploreSection[]
+): TaggedYtMusicExploreSection[] {
+  const sections: TaggedYtMusicExploreSection[] = [];
+  const sectionIdxByTitle = new Map<string, number>();
+  const itemIdxBySection = new Map<number, Map<string, number>>();
+
+  const ingest = (list: readonly YtMusicExploreSection[], source: SyncSource): void => {
+    for (const sec of list) {
+      const title = typeof sec?.title === "string" ? sec.title.trim() : "";
+      if (!title) continue;
+      const titleKey = title.toLowerCase();
+      let secIdx = sectionIdxByTitle.get(titleKey);
+      if (secIdx === undefined) {
+        secIdx = sections.length;
+        sectionIdxByTitle.set(titleKey, secIdx);
+        sections.push({ title, items: [] });
+        itemIdxBySection.set(secIdx, new Map<string, number>());
+      }
+      const target = sections[secIdx];
+      const itemMap = itemIdxBySection.get(secIdx)!;
+
+      for (const item of sec.items ?? []) {
+        const key = exploreItemDedupKey(item);
+        if (!key) continue;
+        const existingIdx = itemMap.get(key);
+        if (existingIdx !== undefined) {
+          if (source === "local") {
+            const existing = target.items[existingIdx];
+            target.items[existingIdx] = {
+              ...existing,
+              title: existing.title || item.title,
+              subtitle: existing.subtitle || item.subtitle,
+              thumbnailUrl: existing.thumbnailUrl || item.thumbnailUrl,
+            };
+          }
+          continue;
+        }
+        itemMap.set(key, target.items.length);
+        target.items.push({ ...item, source });
+      }
+    }
+  };
+
+  ingest(remoteSections, "youtube");
+  ingest(localSections, "local");
+  return sections;
+}
+
+interface PersonalizedFeedCacheEntry {
+  live: boolean;
+  lastSyncMs: number | null;
+  itemCount: number;
+  error?: string;
+  data: unknown;
+}
+
+let personalizedFeedCache = new Map<PersonalizedFeedKey, PersonalizedFeedCacheEntry>();
+
+function countFeedItems(key: PersonalizedFeedKey, data: unknown): number {
+  if (!Array.isArray(data)) return 0;
+  if (key === "home" || key === "subscriptions") {
+    let total = 0;
+    for (const sec of data) {
+      const items = asRecord(sec)?.items;
+      if (Array.isArray(items)) total += items.length;
+    }
+    return total;
+  }
+  return data.length;
+}
+
+function recordFeedCache(
+  key: PersonalizedFeedKey,
+  channelAtStart: string | null,
+  data: unknown,
+  nowMs = Date.now()
+): void {
+  // Guard against stale responses landing after a Brand Account switch or sign-out.
+  if (activeOnBehalfOfUser !== channelAtStart) return;
+  personalizedFeedCache.set(key, {
+    live: true,
+    lastSyncMs: nowMs,
+    itemCount: countFeedItems(key, data),
+    data,
+  });
+}
+
+function recordFeedError(
+  key: PersonalizedFeedKey,
+  channelAtStart: string | null,
+  err: unknown,
+  nowMs = Date.now()
+): void {
+  if (activeOnBehalfOfUser !== channelAtStart) return;
+  const raw = err instanceof Error ? err.message : String(err);
+  personalizedFeedCache.set(key, {
+    live: false,
+    lastSyncMs: nowMs,
+    itemCount: 0,
+    error: redactSensitive(raw),
+    data: undefined,
+  });
+}
+
+export function clearPersonalizedCaches(): void {
+  personalizedFeedCache = new Map<PersonalizedFeedKey, PersonalizedFeedCacheEntry>();
+}
+
+export function getPersonalizedFeedCache<T = unknown>(key: PersonalizedFeedKey): T | undefined {
+  const entry = personalizedFeedCache.get(key);
+  if (!entry || !entry.live) return undefined;
+  return entry.data as T;
+}
+
+export function getPersonalizedFeedStatus(): PersonalizedSyncSnapshot {
+  const feeds = {} as Record<PersonalizedFeedKey, PersonalizedFeedStatus>;
+  let latestSyncMs: number | null = null;
+  for (const key of ALL_PERSONALIZED_FEED_KEYS) {
+    const entry = personalizedFeedCache.get(key);
+    const lastSyncMs = entry?.lastSyncMs ?? null;
+    if (lastSyncMs !== null && (latestSyncMs === null || lastSyncMs > latestSyncMs)) {
+      latestSyncMs = lastSyncMs;
+    }
+    feeds[key] = {
+      key,
+      live: Boolean(entry?.live),
+      lastSyncMs,
+      itemCount: entry?.itemCount ?? 0,
+      ...(entry?.error ? { error: entry.error } : {}),
+    };
+  }
+  return {
+    channelId: activeOnBehalfOfUser,
+    lastSyncMs: latestSyncMs,
+    feeds,
+  };
+}
+
+export async function syncPersonalizedFeeds(options?: {
+  readonly local?: LocalPersonalizedRows;
+  readonly signal?: AbortSignal;
+}): Promise<PersonalizedSyncBundle> {
+  const channelAtStart = activeOnBehalfOfUser;
+  const local = options?.local;
+  const signal = options?.signal;
+
+  const [homeRes, subsRes, historyRes, likesRes, watchLaterRes, playlistsRes] =
+    await Promise.allSettled([
+      fetchPersonalizedHome(signal),
+      fetchSubscriptionsFeed(signal),
+      fetchWatchHistory(signal),
+      fetchLikedSongsRaw(signal),
+      fetchWatchLater(signal),
+      fetchLibraryPlaylistsRaw(signal),
+    ]);
+
+  if (homeRes.status === "rejected") recordFeedError("home", channelAtStart, homeRes.reason);
+  if (subsRes.status === "rejected") recordFeedError("subscriptions", channelAtStart, subsRes.reason);
+  if (historyRes.status === "rejected") recordFeedError("history", channelAtStart, historyRes.reason);
+  if (likesRes.status === "rejected") recordFeedError("likes", channelAtStart, likesRes.reason);
+  if (watchLaterRes.status === "rejected") recordFeedError("watch_later", channelAtStart, watchLaterRes.reason);
+  if (playlistsRes.status === "rejected") recordFeedError("playlists", channelAtStart, playlistsRes.reason);
+
+  const remoteHome = homeRes.status === "fulfilled" ? homeRes.value : [];
+  const remoteSubs = subsRes.status === "fulfilled" ? subsRes.value : [];
+  const remoteHistory = historyRes.status === "fulfilled" ? historyRes.value : [];
+  const remoteLikes = likesRes.status === "fulfilled" ? likesRes.value : [];
+  const remoteWatchLater = watchLaterRes.status === "fulfilled" ? watchLaterRes.value : [];
+  const remotePlaylists = playlistsRes.status === "fulfilled" ? playlistsRes.value : [];
+
+  return {
+    home: mergeExploreSectionsWithLocal(remoteHome, local?.home ?? []),
+    subscriptions: mergeExploreSectionsWithLocal(remoteSubs, local?.subscriptions ?? []),
+    history: mergeTracksWithLocal(remoteHistory, local?.history ?? []),
+    likes: mergeTracksWithLocal(remoteLikes, local?.likes ?? []),
+    watch_later: mergeTracksWithLocal(remoteWatchLater, local?.watch_later ?? []),
+    playlists: mergePlaylistsWithLocal(remotePlaylists, local?.playlists ?? []),
+    status: getPersonalizedFeedStatus(),
+  };
+}
+
+function parseVideoRendererTrack(renderer: unknown): YtMusicTrack | undefined {
+  const rec = asRecord(renderer);
+  if (!rec) return undefined;
+  const videoId = asString(rec.videoId).trim();
+  if (!VIDEO_ID_RE.test(videoId)) return undefined;
+  const title = readText(rec.title);
+  if (!title) return undefined;
+
+  const artist =
+    readText(rec.ownerText) || readText(rec.longBylineText) || readText(rec.shortBylineText);
+  const durationText = readText(rec.lengthText);
+
+  return {
+    videoId,
+    title,
+    artist,
+    album: "",
+    durationText,
+    durationMs: parseDurationMs(durationText),
+    thumbnailUrl: pickBestThumbnail(rec.thumbnail),
+  };
+}
+
+function collectWatchHistoryTracks(
+  node: unknown,
+  out: YtMusicTrack[],
+  seen: Set<string>
+): void {
+  if (node === null || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectWatchHistoryTracks(item, out, seen);
+    return;
+  }
+  const rec = node as JsonRecord;
+  if (rec.musicResponsiveListItemRenderer) {
+    const track = parseResponsiveTrack(rec.musicResponsiveListItemRenderer);
+    if (track && !seen.has(track.videoId)) {
+      seen.add(track.videoId);
+      out.push(track);
+    }
+    return;
+  }
+  if (rec.videoRenderer) {
+    const track = parseVideoRendererTrack(rec.videoRenderer);
+    if (track && !seen.has(track.videoId)) {
+      seen.add(track.videoId);
+      out.push(track);
+    }
+    return;
+  }
+  if (rec.musicCardShelfRenderer) {
+    const track = parseCardTrack(rec.musicCardShelfRenderer);
+    if (track && !seen.has(track.videoId)) {
+      seen.add(track.videoId);
+      out.push(track);
+    }
+  }
+  for (const key of Object.keys(rec)) {
+    if (key === "responseContext" || key === "trackingParams") continue;
+    collectWatchHistoryTracks(rec[key], out, seen);
+  }
+}
+
+function parseVideoExploreItem(renderer: unknown): YtMusicExploreItem | undefined {
+  const track = parseVideoRendererTrack(renderer);
+  if (!track) return undefined;
+  const subtitle = [track.artist, track.durationText].filter(Boolean).join(" • ");
+  return {
+    id: track.videoId,
+    videoId: track.videoId,
+    title: track.title,
+    subtitle,
+    thumbnailUrl: track.thumbnailUrl,
+    kind: "video",
+  };
+}
+
+function parseSubscriptionItem(node: unknown): YtMusicExploreItem | undefined {
+  const rec = asRecord(node);
+  if (!rec) return undefined;
+  if (rec.videoRenderer) return parseVideoExploreItem(rec.videoRenderer);
+  if (rec.richItemRenderer) {
+    return parseSubscriptionItem(asRecord(rec.richItemRenderer)?.content);
+  }
+  if (
+    rec.musicTwoRowItemRenderer ||
+    rec.musicResponsiveListItemRenderer ||
+    rec.musicNavigationButtonRenderer
+  ) {
+    return parseExploreItem(node);
+  }
+  return undefined;
+}
+
+function readSectionTitle(header: unknown): string {
+  const rec = asRecord(header);
+  if (!rec) return "";
+  return (
+    readText(rec.title) ||
+    readText(asRecord(rec.musicCarouselShelfBasicHeaderRenderer)?.title) ||
+    readText(asRecord(rec.gridHeaderRenderer)?.title) ||
+    readText(asRecord(rec.itemSectionHeaderRenderer)?.title) ||
+    readText(asRecord(rec.richGridHeaderRenderer)?.title) ||
+    readText(rec.simpleText)
+  );
+}
+
+function isNestedSectionRenderer(rec: JsonRecord): boolean {
+  return Boolean(
+    rec.musicCarouselShelfRenderer ||
+      rec.gridRenderer ||
+      rec.richGridRenderer ||
+      rec.itemSectionRenderer ||
+      rec.musicShelfRenderer
+  );
+}
+
+function collectSubscriptionSections(node: unknown, out: YtMusicExploreSection[]): void {
+  if (node === null || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectSubscriptionSections(item, out);
+    return;
+  }
+  const rec = node as JsonRecord;
+
+  const carousel = asRecord(rec.musicCarouselShelfRenderer);
+  if (carousel) {
+    const title = readSectionTitle(carousel.header) || "Featured";
+    const items: YtMusicExploreItem[] = [];
+    const seen = new Set<string>();
+    for (const entry of asArray(carousel.contents)) {
+      const parsed = parseSubscriptionItem(entry);
+      if (parsed && !seen.has(parsed.id)) {
+        seen.add(parsed.id);
+        items.push(parsed);
+      }
+    }
+    if (items.length > 0) out.push({ title, items });
+    return;
+  }
+
+  const grid = asRecord(rec.gridRenderer);
+  if (grid) {
+    const title = readSectionTitle(grid.header) || "Browse";
+    const items: YtMusicExploreItem[] = [];
+    const seen = new Set<string>();
+    for (const entry of asArray(grid.items)) {
+      const parsed = parseSubscriptionItem(entry);
+      if (parsed && !seen.has(parsed.id)) {
+        seen.add(parsed.id);
+        items.push(parsed);
+      }
+    }
+    if (items.length > 0) out.push({ title, items });
+    return;
+  }
+
+  const richGrid = asRecord(rec.richGridRenderer);
+  if (richGrid) {
+    const title = readSectionTitle(richGrid.header) || "Recommended";
+    const items: YtMusicExploreItem[] = [];
+    const seen = new Set<string>();
+    for (const entry of asArray(richGrid.contents)) {
+      const parsed = parseSubscriptionItem(entry);
+      if (parsed && !seen.has(parsed.id)) {
+        seen.add(parsed.id);
+        items.push(parsed);
+      }
+    }
+    if (items.length > 0) out.push({ title, items });
+    return;
+  }
+
+  const shelf = asRecord(rec.musicShelfRenderer);
+  if (shelf) {
+    const title = readText(shelf.title) || "Songs";
+    const items: YtMusicExploreItem[] = [];
+    const seen = new Set<string>();
+    for (const entry of asArray(shelf.contents)) {
+      const parsed = parseSubscriptionItem(entry);
+      if (parsed && !seen.has(parsed.id)) {
+        seen.add(parsed.id);
+        items.push(parsed);
+      }
+    }
+    if (items.length > 0) out.push({ title, items });
+    return;
+  }
+
+  const itemSection = asRecord(rec.itemSectionRenderer);
+  if (itemSection) {
+    const title =
+      readSectionTitle(itemSection.header) ||
+      readText(itemSection.title) ||
+      "Recommended";
+    const items: YtMusicExploreItem[] = [];
+    const seen = new Set<string>();
+    const nested: unknown[] = [];
+    for (const entry of asArray(itemSection.contents)) {
+      const entryRec = asRecord(entry);
+      if (entryRec && isNestedSectionRenderer(entryRec)) {
+        nested.push(entry);
+        continue;
+      }
+      const parsed = parseSubscriptionItem(entry);
+      if (parsed && !seen.has(parsed.id)) {
+        seen.add(parsed.id);
+        items.push(parsed);
+      }
+    }
+    if (items.length > 0) out.push({ title, items });
+    for (const entry of nested) collectSubscriptionSections(entry, out);
+    return;
+  }
+
+  for (const key of Object.keys(rec)) {
+    if (key === "responseContext" || key === "trackingParams") continue;
+    collectSubscriptionSections(rec[key], out);
+  }
+}
+
+export async function setRemoteLikeStatus(
+  videoId: string,
+  liked: boolean,
+  signal?: AbortSignal
+): Promise<boolean> {
+  const cleanId = typeof videoId === "string" ? videoId.trim() : "";
+  if (!VIDEO_ID_RE.test(cleanId)) return false;
+  if (!activeTransport) return false;
+
+  await postInnerTube(
+    liked ? "like/like" : "like/removelike",
+    {
+      context: { client: WEB_REMIX_CLIENT },
+      target: { videoId: cleanId },
+    },
+    signal
+  );
+  return true;
+}
+
 export async function fetchStreamInfo(
   videoId: string,
   signal?: AbortSignal,
@@ -839,6 +1835,13 @@ export async function fetchStreamInfo(
       continue;
     }
     try {
+      const clientHeaders: Record<string, string> = {};
+      const clientUa = PLAYER_CLIENT_USER_AGENTS[client.clientName];
+      const clientId = PLAYER_CLIENT_IDS[client.clientName];
+      if (clientUa) clientHeaders["User-Agent"] = clientUa;
+      if (clientId) clientHeaders["X-YouTube-Client-Name"] = clientId;
+      clientHeaders["X-YouTube-Client-Version"] = client.clientVersion;
+
       const data = await postInnerTube(
         "player",
         {
@@ -847,7 +1850,8 @@ export async function fetchStreamInfo(
           contentCheckOk: true,
           racyCheckOk: true,
         },
-        signal
+        signal,
+        clientHeaders
       );
 
       const details = asRecord(data.videoDetails);
@@ -944,6 +1948,7 @@ export interface FetchSyncedLyricsParams {
   artist?: string;
   durationMs?: number;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 function splitWholeWords(text: string): string[] {
@@ -1067,14 +2072,27 @@ function plainTextToLines(plainText: string, fallbackDurationMs?: number): LiveL
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
-  timeoutMs: number
+  timeoutMs: number,
+  externalSignal?: AbortSignal
 ): Promise<Response> {
   const controller = new AbortController();
+  const onAbort = (): void => {
+    try {
+      controller.abort();
+    } catch {
+      // Ignore abort races.
+    }
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) onAbort();
+    else externalSignal.addEventListener("abort", onAbort, { once: true });
+  }
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await fetch(url, { ...init, signal: controller.signal });
   } finally {
     clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -1136,7 +2154,8 @@ function extractYtMusicLyricsText(node: unknown): string {
 
 async function fetchYtMusicPlainLyrics(
   videoId: string,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<string> {
   const cleanId = videoId.trim();
   if (!VIDEO_ID_RE.test(cleanId)) return "";
@@ -1151,9 +2170,10 @@ async function fetchYtMusicPlainLyrics(
         videoId: cleanId,
       }),
     },
-    timeoutMs
+    timeoutMs,
+    signal
   );
-  if (!nextRes.ok) return "";
+  if (signal?.aborted || !nextRes.ok) return "";
   const nextData = asRecord(await nextRes.json());
   if (!nextData) return "";
 
@@ -1170,9 +2190,10 @@ async function fetchYtMusicPlainLyrics(
         browseId,
       }),
     },
-    timeoutMs
+    timeoutMs,
+    signal
   );
-  if (!browseRes.ok) return "";
+  if (signal?.aborted || !browseRes.ok) return "";
   const browseData = asRecord(await browseRes.json());
   if (!browseData) return "";
 
@@ -1216,9 +2237,11 @@ export async function fetchSyncedLyrics(
         method: "GET",
         headers: { "User-Agent": "Preet/0.1" },
       },
-      timeoutMs
+      timeoutMs,
+      params.signal
     );
 
+    if (params.signal?.aborted) return empty;
     if (res.ok) {
       const data = asRecord(await res.json());
       if (data) {
@@ -1247,7 +2270,8 @@ export async function fetchSyncedLyrics(
   // (b) Fallback: YouTube Music /next -> MPLYt_... -> /browse (unsynced plain lyrics).
   if (params.videoId && VIDEO_ID_RE.test(params.videoId.trim())) {
     try {
-      const ytPlain = await fetchYtMusicPlainLyrics(params.videoId, timeoutMs);
+      const ytPlain = await fetchYtMusicPlainLyrics(params.videoId, timeoutMs, params.signal);
+      if (params.signal?.aborted) return empty;
       if (ytPlain) {
         return {
           source: "ytmusic",

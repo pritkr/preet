@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   CANONICAL_THEME_IDS,
   POLARITY_MODES,
@@ -116,9 +117,19 @@ describe("shared_tokens pure helpers", () => {
     expect(parseBloodTokenSnapshot("   ")).toBeNull();
     expect(parseBloodTokenSnapshot("{not json")).toBeNull();
     expect(parseBloodTokenSnapshot("[]")).toBeNull();
+    expect(parseBloodTokenSnapshot("null")).toBeNull();
+    expect(parseBloodTokenSnapshot('"text"')).toBeNull();
+    expect(parseBloodTokenSnapshot("42")).toBeNull();
     expect(parseBloodTokenSnapshot(JSON.stringify({ ...snapshot, theme: "unknown" }))).toBeNull();
     expect(parseBloodTokenSnapshot(JSON.stringify({ ...snapshot, mode: "system" }))).toBeNull();
+    expect(parseBloodTokenSnapshot(JSON.stringify({ ...snapshot, app: 123 }))).toBeNull();
+    expect(parseBloodTokenSnapshot(JSON.stringify({ ...snapshot, tokens: null }))).toBeNull();
+    expect(parseBloodTokenSnapshot(JSON.stringify({ ...snapshot, tokens: { ...snapshot.tokens, surface: 0 } }))).toBeNull();
     expect(parseBloodTokenSnapshot(JSON.stringify({ ...snapshot, glass: { ...snapshot.glass, dock_blur_dp: "bad" } }))).toBeNull();
+    expect(parseBloodTokenSnapshot(JSON.stringify({ ...snapshot, glass: { ...snapshot.glass, dock_frost: "true" } }))).toBeNull();
+    expect(parseBloodTokenSnapshot(JSON.stringify({ ...snapshot, layout: { ...snapshot.layout, sidebar_dp: "232" } }))).toBeNull();
+    expect(parseBloodTokenSnapshot(JSON.stringify({ ...snapshot, lyrics: { ...snapshot.lyrics, solid_and_sharp: 1 } }))).toBeNull();
+    expect(parseBloodTokenSnapshot(JSON.stringify({ ...snapshot, guards: { ...snapshot.guards, dark_ink_ok: "yes" } }))).toBeNull();
   });
 
   test("compareBloodAndNshTokens returns empty diffs when aligned and reports drifts", () => {
@@ -132,6 +143,85 @@ describe("shared_tokens pure helpers", () => {
     };
     const diffs = compareBloodAndNshTokens(drifted, nsh);
     expect(diffs.map((d) => d.field)).toEqual(["tokens.foundation", "layout.sidebar_dp"]);
+  });
+
+  test("compareBloodAndNshTokens reports every tracked color, tier, glass, and layout drift and respects float epsilon", () => {
+    const { snapshot, nsh } = makeAlignedSnapshot();
+    const withinEpsilon: BloodTokenSnapshot = {
+      ...snapshot,
+      glass: {
+        ...snapshot.glass,
+        dock_blur_dp: nsh.glass.Dock.blurDp + 0.0005,
+        dock_alpha: nsh.glass.Dock.alpha - 0.0005,
+        queue_blur_dp: nsh.glass.Queue.blurDp + 0.0009,
+      },
+    };
+    expect(compareBloodAndNshTokens(withinEpsilon, nsh)).toEqual([]);
+
+    const driftedAll: BloodTokenSnapshot = {
+      ...snapshot,
+      render_tier: "TierE:Opaque",
+      tokens: {
+        foundation: "rgb(0,0,1)",
+        surface: "rgb(0,0,2)",
+        elevated: "rgb(0,0,3)",
+        ink_active: "rgb(0,0,4)",
+        ink_distant: "rgb(0,0,5)",
+        accent_vivid: "rgb(0,0,6)",
+      },
+      glass: {
+        dock_frost: !nsh.glass.Dock.frostActive,
+        dock_blur_dp: nsh.glass.Dock.blurDp + 0.01,
+        dock_alpha: nsh.glass.Dock.alpha + 0.01,
+        queue_blur_dp: nsh.glass.Queue.blurDp + 0.01,
+      },
+      layout: {
+        ...snapshot.layout,
+        sidebar_dp: PREET_LAYOUT_METRICS.sidebarExpandedDp + 1,
+        now_playing_split: "50/50",
+        update_pill_slot: "100x20",
+      },
+    };
+    expect(compareBloodAndNshTokens(driftedAll, nsh).map((d) => d.field)).toEqual([
+      "tokens.foundation",
+      "tokens.surface",
+      "tokens.elevated",
+      "tokens.ink_active",
+      "tokens.ink_distant",
+      "tokens.accent_vivid",
+      "render_tier",
+      "glass.dock_frost",
+      "glass.dock_blur_dp",
+      "glass.dock_alpha",
+      "glass.queue_blur_dp",
+      "layout.sidebar_dp",
+      "layout.now_playing_split",
+      "layout.update_pill_slot",
+    ]);
+  });
+
+  test("all canonical theme x polarity pairs resolve with finite glass metrics and paper disables frost", () => {
+    for (const themeId of CANONICAL_THEME_IDS) {
+      const def = findThemeById(themeId);
+      for (const mode of POLARITY_MODES) {
+        const resolved = resolveTheme({
+          themeId,
+          appearanceMode: mode,
+          systemPolarity: mode,
+          customizer: def.preset,
+          artworkPaletteId: null,
+          preferredRenderTier: "TierA:KawarpMesh",
+          opaqueFallback: false,
+          reducedMotion: false,
+        });
+        expect(Number.isFinite(resolved.glass.Dock.blurDp)).toBe(true);
+        expect(Number.isFinite(resolved.glass.Dock.alpha)).toBe(true);
+        expect(Number.isFinite(resolved.glass.Queue.blurDp)).toBe(true);
+        if (themeId === "paper") {
+          expect(resolved.glass.Dock.frostActive).toBe(false);
+        }
+      }
+    }
   });
 });
 
@@ -252,4 +342,77 @@ describe("shared_tokens drift guards (non-failing contracts)", () => {
   test("hexToRgbTupleString limitation: 3-digit shorthand is misparsed as 0x0fff", () => {
     expect(hexToRgbTupleString("#fff")).toBe("rgb(0,15,255)");
   });
+});
+
+describe("Wave 2 view semantic-token coverage", () => {
+  const repoRoot = join(import.meta.dir, "..");
+  const viewFiles = [
+    "clients/nsh_desktop/src/native/shell/BottomNavBar.tsx",
+    "clients/nsh_desktop/src/native/browse/BrowseExploreView.tsx",
+    "clients/nsh_desktop/src/native/video/MusicVideoView.tsx",
+    "clients/nsh_desktop/src/native/rooms/ListenTogetherView.tsx",
+    "clients/nsh_desktop/src/native/palette/CommandPalette.tsx",
+    "clients/nsh_desktop/src/native/player/NowPlayingStage.tsx",
+    "clients/nsh_desktop/src/native/player/StageMediaPane.tsx",
+    "clients/nsh_desktop/src/native/player/MiniPlayer.tsx",
+    "clients/nsh_desktop/src/native/player/TransportBar.tsx",
+    "clients/nsh_desktop/src/native/player/OutputDevicesPopup.tsx",
+    "clients/nsh_desktop/src/native/settings/SettingsPrimitives.tsx",
+    "clients/nsh_desktop/src/native/settings/SettingsSectionsAudio.tsx",
+    "clients/nsh_desktop/src/native/settings/SettingsSectionsLook.tsx",
+    "clients/nsh_desktop/src/native/account/DeviceCodeSignInView.tsx",
+    "clients/nsh_desktop/src/native/account/EmbeddedAuthWebView.tsx",
+  ] as const;
+
+  function stripComments(source: string): string {
+    return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+  }
+
+  for (const relPath of viewFiles) {
+    test(`${relPath} uses semantic tokens only (zero raw color literals, zero lit_chars)`, () => {
+      const code = stripComments(readFileSync(join(repoRoot, relPath), "utf8"));
+      expect(code).not.toMatch(/#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/);
+      expect(code).not.toMatch(/\b(?:rgba?|hsla?)\s*\(/);
+      expect(code).not.toContain("lit_chars");
+      expect(code).toMatch(/\btokens\./);
+    });
+  }
+
+  test("BottomNavBar consumes shared glass_policy chrome tokens", () => {
+    const source = readFileSync(
+      join(repoRoot, "clients/nsh_desktop/src/native/shell/BottomNavBar.tsx"),
+      "utf8",
+    );
+    expect(source).toContain('from "../materials/glass_policy"');
+    expect(source).toContain("glassProps(");
+  });
+});
+
+describe("Wave 2–5 audit view semantic-token coverage", () => {
+  const repoRoot = join(import.meta.dir, "..");
+  const auditViewFiles = [
+    "clients/nsh_desktop/src/native/subscriptions/ChannelView.tsx",
+    "clients/nsh_desktop/src/native/subscriptions/FeedGroupsBar.tsx",
+    "clients/nsh_desktop/src/native/subscriptions/SubscriptionsView.tsx",
+    "clients/nsh_desktop/src/native/video/ChaptersBar.tsx",
+    "clients/nsh_desktop/src/native/video/CommentsPanel.tsx",
+    "clients/nsh_desktop/src/native/video/DescriptionSheet.tsx",
+    "clients/nsh_desktop/src/native/library/LibraryDownloadsTab.tsx",
+    "clients/nsh_desktop/src/native/settings/SettingsSectionsPrivacy.tsx",
+    "clients/nsh_desktop/src/native/browse/ShortsView.tsx",
+  ] as const;
+
+  function stripComments(source: string): string {
+    return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+  }
+
+  for (const relPath of auditViewFiles) {
+    test(`${relPath} uses semantic tokens only (zero raw color literals, zero lit_chars)`, () => {
+      const code = stripComments(readFileSync(join(repoRoot, relPath), "utf8"));
+      expect(code).not.toMatch(/#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/);
+      expect(code).not.toMatch(/\b(?:rgba?|hsla?)\s*\(/);
+      expect(code).not.toContain("lit_chars");
+      expect(code).toMatch(/\btokens\./);
+    });
+  }
 });

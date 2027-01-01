@@ -9,6 +9,21 @@ pub struct VoteEstimate {
 
 pub fn parse_ryd_json(payload: str) -> VoteEstimate fails { preet_contract.ParseErr } {
     let bytes = std.bytes.of_str(payload)
+    // Validate the entire document before field extraction so malformed or
+    // truncated roots and trailing data never parse as a partial estimate.
+    let probe = std.json.Cursor.new(bytes.view_of())
+    probe.skip_value() catch {
+        std.json.Bad { .. } => fail preet_contract.ParseErr {
+            field: "$",
+            message: "malformed RYD JSON",
+        },
+    }
+    if !probe.at_end() {
+        fail preet_contract.ParseErr {
+            field: "$",
+            message: "trailing data after RYD JSON root",
+        }
+    }
     let cursor = std.json.Cursor.new(bytes.view_of())
     let video_id = read_str_field(cursor, "id")?
     if video_id.is_empty() {

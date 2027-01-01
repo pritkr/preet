@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "app_name": "Preet",
+  "bundle_id": "dev.preet.music",
+  "version": "0.1.0",
+  "build": 1,
+  "nsh_manifest_path": "clients/nsh_desktop/nsh.json",
+  "required_capabilities": [
+    "audio",
+    "network",
+    "webview",
+    "openUrl",
+    "application"
+  ],
+  "android": {
+    "enabled": true,
+    "namespace": "dev.preet.music.core",
+    "gradle_path": "platform/android/preet-core/build.gradle.kts",
+    "manifest_path": "platform/android/preet-core/src/main/AndroidManifest.xml",
+    "packaging_contract_path": "platform/android/preet-core/src/main/kotlin/dev/preet/music/core/PreetPackagingContract.kt",
+    "min_sdk": 28,
+    "compile_sdk": 36,
+    "abi_filters": [
+      "arm64-v8a"
+    ],
+    "legacy_packaging": false,
+    "artifact_name": "preet-core-release.aar",
+    "required_native_libs": [
+      "libpreet_core.so",
+      "libpreet_jni.so"
+    ]
+  },
+  "ios": {
+    "enabled": true,
+    "bundle_id": "dev.preet.music",
+    "info_plist_template": "platform/ios/Info.plist.template",
+    "entitlements_template": "platform/ios/Preet.entitlements.template",
+    "readme_path": "platform/ios/README.md",
+    "min_ios_version": "16.0",
+    "required_background_modes": [
+      "audio"
+    ],
+    "allows_arbitrary_loads": false,
+    "required_ats_domains": [
+      "music.youtube.com",
+      "youtubei.googleapis.com",
+      "googlevideo.com",
+      "googleusercontent.com",
+      "ytimg.com",
+      "lrclib.net",
+      "unison.betterlyrics.org",
+      "lyrics.api.dacubeking.com",
+      "accounts.google.com",
+      "oauth2.googleapis.com"
+    ]
+  },
+  "signing": {
+    "algorithm": "ed25519",
+    "manifest_schema_version": 1,
+    "require_downgrade_protection": true
+  }
+}

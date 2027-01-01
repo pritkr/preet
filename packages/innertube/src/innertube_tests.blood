@@ -386,3 +386,1018 @@ test "AnonymousOnly strips Brand Account headers and rejects CR/LF injection" {
         assert hdrs[0].name == "Accept"
     }
 }
+
+priv fn assert_parse_root_fails_with_field(raw: str, expected_field: str) {
+    let matched: bool = try {
+        let _ = parse_root(std.bytes.of_str(raw).view_of())?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == expected_field,
+    }
+    assert matched
+}
+
+test "parse_root rejects truncated and malformed json without trapping" {
+    let malformed = [
+        "{",
+        "[",
+        "{\"a\"",
+        "{\"a\":",
+        "{\"a\":1",
+        "{\"a\":1,",
+        "{\"a\":}",
+        "{\"a\":1,}",
+        "[1,2",
+        "[1 2]",
+        "{\"a\" 1}",
+        "[}",
+        "\"unterminated",
+        "{\"title\":{\"runs\":[{\"text\":\"cut",
+        "{\"streamingData\":{\"adaptiveFormats\":[{\"itag\":251,\"url\":\"https://example.invalid/op",
+        "tru",
+        "nul",
+        "fals",
+        "-",
+        "1.",
+        "1e",
+        "\"",
+    ]
+    for raw in malformed {
+        assert_parse_root_fails_with_field(raw, "$")
+    }
+
+    // Valid wrappers with surrounding whitespace remain accepted.
+    let ok: bool = try {
+        let root = parse_root(std.bytes.of_str("  [1, 2, 3]  \n").view_of())?
+        assert root.at_end() == false
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert ok
+}
+
+test "parse_root rejects invalid utf-8 and accepts valid multibyte strings" {
+    let bad_ff = std.bytes.Bytes.new()
+    bad_ff.push_bytes([123, 34, 97, 34, 58, 34, 255, 34, 125])
+    let rejected_ff: bool = try {
+        let _ = parse_root(bad_ff.view_of())?
+        false
+    } catch {
+        preet_contract.ParseErr { field, message } => field == "$" && message.contains("utf-8"),
+    }
+    assert rejected_ff
+
+    // Truncated 3-byte UTF-8 sequence followed by a closing quote.
+    let bad_trunc = std.bytes.Bytes.new()
+    bad_trunc.push_bytes([123, 34, 116, 34, 58, 34, 226, 130, 34, 125])
+    let rejected_trunc: bool = try {
+        let _ = parse_root(bad_trunc.view_of())?
+        false
+    } catch {
+        preet_contract.ParseErr { field, message } => field == "$" && message.contains("utf-8"),
+    }
+    assert rejected_trunc
+
+    let devanagari: bool = try {
+        let root = parse_root(std.bytes.of_str("{\"t\":\"राग भैरव\"}").view_of())?
+        let value = req_str(root, "t")?
+        assert value == "राग भैरव"
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert devanagari
+}
+
+test "crawler rejects truncated response payloads at all layers as ParseErr" {
+    let search_cuts = [
+        r#"{"tracks":[{"videoId":"v1""#,
+        r#"{"tracks":[{"videoId":"v1","title":{"runs":[{"text":"Kes"#,
+        r#"{"contents":[{"id":"t1","title":"Ok"}"#,
+        r#"{"tracks":[{"videoId":"v2","title":"Truncated"#,
+    ]
+    for raw in search_cuts {
+        let rejected: bool = try {
+            let _ = parse_search_tracks(std.bytes.of_str(raw).view_of())?
+            false
+        } catch {
+            preet_contract.ParseErr { .. } => true,
+        }
+        assert rejected
+    }
+
+    let player_cuts = [
+        r#"{"streamingData":{"adaptiveFormats":[{"itag":251"#,
+        r#"{"streamingData":{"adaptiveFormats":[{"itag":251,"url":"https://example.invalid/opus"}],"formats":["#,
+        r#"{"streamingData":{"adaptiveFormats":[{"itag":251,"url":""#,
+    ]
+    for raw in player_cuts {
+        let rejected: bool = try {
+            let _ = parse_player_candidates(std.bytes.of_str(raw).view_of())?
+            false
+        } catch {
+            preet_contract.ParseErr { .. } => true,
+        }
+        assert rejected
+    }
+}
+
+test "crawler field helpers reject wrong JSON types as ParseErr" {
+    let checked: bool = try {
+        let root = parse_root(std.bytes.of_str(r#"{"title":123,"ok":"yes","n":null}"#).view_of())?
+
+        let opt_str_failed: bool = try {
+            let _ = opt_str(root, "title")?
+            false
+        } catch {
+            preet_contract.ParseErr { .. } => true,
+        }
+        assert opt_str_failed
+
+        let req_str_failed: bool = try {
+            let _ = req_str(root, "title")?
+            false
+        } catch {
+            preet_contract.ParseErr { .. } => true,
+        }
+        assert req_str_failed
+
+        let opt_u64_failed: bool = try {
+            let _ = opt_u64(root, "ok")?
+            false
+        } catch {
+            preet_contract.ParseErr { .. } => true,
+        }
+        assert opt_u64_failed
+
+        let u64_or_failed: bool = try {
+            let _ = u64_or(root, "ok", 7)?
+            false
+        } catch {
+            preet_contract.ParseErr { .. } => true,
+        }
+        assert u64_or_failed
+
+        let bool_or_failed: bool = try {
+            let _ = bool_or(root, "ok", false)?
+            false
+        } catch {
+            preet_contract.ParseErr { .. } => true,
+        }
+        assert bool_or_failed
+
+        let req_field_missing: bool = try {
+            let _ = req_field(root, "missing")?
+            false
+        } catch {
+            preet_contract.ParseErr { .. } => true,
+        }
+        assert req_field_missing
+
+        let missing_path = field_path(root, ["nested", "deeper"])?
+        assert missing_path.is_none()
+
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert checked
+}
+
+test "json nesting accepts exactly MAX_JSON_DEPTH and rejects one deeper" {
+    let at_limit_arr = std.bytes.Bytes.new()
+    for _ in 0..128 {
+        at_limit_arr.push_byte(91)
+    }
+    for _ in 0..128 {
+        at_limit_arr.push_byte(93)
+    }
+    let arr_ok: bool = try {
+        let _ = parse_root(at_limit_arr.view_of())?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert arr_ok
+
+    let at_limit_obj = std.bytes.Bytes.new()
+    for _ in 0..128 {
+        at_limit_obj.push_str(r#"{"a":"#)
+    }
+    at_limit_obj.push_str("1")
+    for _ in 0..128 {
+        at_limit_obj.push_byte(125)
+    }
+    let obj_ok: bool = try {
+        let _ = parse_root(at_limit_obj.view_of())?
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert obj_ok
+
+    let over_limit = std.bytes.Bytes.new()
+    for _ in 0..129 {
+        over_limit.push_byte(91)
+    }
+    for _ in 0..129 {
+        over_limit.push_byte(93)
+    }
+    let over_rejected: bool = try {
+        let _ = parse_root(over_limit.view_of())?
+        false
+    } catch {
+        preet_contract.ParseErr { field, message } => field == "$" && message.contains("depth"),
+    }
+    assert over_rejected
+}
+
+test "all client identities expose non-empty hl/gl region defaults and labels" {
+    let clients = [
+        preet_contract.InnerTubeClientId.WebRemix,
+        preet_contract.InnerTubeClientId.Web,
+        preet_contract.InnerTubeClientId.MWeb,
+        preet_contract.InnerTubeClientId.VisionOs,
+        preet_contract.InnerTubeClientId.AndroidVr,
+        preet_contract.InnerTubeClientId.Ios,
+        preet_contract.InnerTubeClientId.TvSimply,
+    ]
+    let seen_labels: Vec<str> = []
+    for id in clients {
+        let ident = client_identity(id)
+        assert ident.id == id
+        assert !ident.hl.is_empty()
+        assert !ident.gl.is_empty()
+        assert ident.hl == "en"
+        assert ident.gl == "US"
+        assert ident.hl.len() == 2
+        assert ident.gl.len() == 2
+        assert !ident.client_version.is_empty()
+        assert !ident.user_agent.is_empty()
+        let label = client_label(id)
+        assert !label.is_empty()
+        assert ident.client_name == label
+        for seen in seen_labels {
+            assert seen != label
+        }
+        seen_labels.push(label)
+    }
+    assert seen_labels.len() == 7
+}
+
+test "envelope preserves client hl/gl and identity fields across auth modes" {
+    let ok: bool = try {
+        let body = r#"{"context":{"client":{"hl":"en","gl":"US"}}}"#
+        let env = build_envelope(.WebRemix, "browse", body, .AnonymousOnly, [])?
+        assert env.identity.id == .WebRemix
+        assert env.identity.hl == "en"
+        assert env.identity.gl == "US"
+        assert env.endpoint == "browse"
+        assert env.body_json == body
+        assert env.requested_auth == .AnonymousOnly
+        let safe = format_envelope_safe(env)
+        assert safe.contains("client=WEB_REMIX")
+        assert safe.contains("endpoint=browse")
+        assert !safe.contains(body)
+
+        let signed_headers = [HttpHeader { name: "Cookie", value: "SAPISID=secret_cookie_en" }]
+        let signed_env = build_envelope(.WebRemix, "player", "{}", .CookiesRequired, signed_headers)?
+        assert signed_env.identity.hl == "en"
+        assert signed_env.identity.gl == "US"
+        assert signed_env.identity.client_name == "WEB_REMIX"
+        assert format_envelope_safe(signed_env).contains("Cookie=[REDACTED]")
+        true
+    } catch {
+        preet_contract.AuthErr { .. } => false,
+    }
+    assert ok
+}
+
+test "crawler ignores brackets inside escaped strings and rejects malformed nested structures" {
+    // 130 opening brackets inside a JSON string must NOT trigger depth limit.
+    let quoted = std.bytes.Bytes.new()
+    quoted.push_str(r#"{"text":""#)
+    for _ in 0..130 {
+        quoted.push_byte(91)
+    }
+    quoted.push_str(r#"\"nested\""#)
+    for _ in 0..130 {
+        quoted.push_byte(123)
+    }
+    quoted.push_str(r#""}"#)
+    let quoted_ok: bool = try {
+        let root = parse_root(quoted.view_of())?
+        let t = req_str(root, "text")?
+        assert t.len() > 260
+        true
+    } catch {
+        preet_contract.ParseErr { .. } => false,
+    }
+    assert quoted_ok
+
+    // Non-array runs and wrong-typed text inside runs fail with ParseErr.
+    let bad_runs = [
+        r#"{"runs":"not-an-array"}"#,
+        r#"{"runs":[{"text":123}]}"#,
+        r#"{"simpleText":42}"#,
+    ]
+    for raw in bad_runs {
+        let failed: bool = try {
+            let root = parse_root(std.bytes.of_str(raw).view_of())?
+            let _ = text_runs(root)?
+            false
+        } catch {
+            preet_contract.ParseErr { .. } => true,
+        }
+        assert failed
+    }
+
+    // Wrong-typed track list and player arrays fail cleanly without trapping.
+    let bad_tracks = [r#"{"tracks":42}"#, r#"{"tracks":[123]}"#, r#"{"tracks":[{"videoId":"","title":"x"}]}"#]
+    for raw in bad_tracks {
+        let failed: bool = try {
+            let _ = parse_search_tracks(std.bytes.of_str(raw).view_of())?
+            false
+        } catch {
+            preet_contract.ParseErr { .. } => true,
+        }
+        assert failed
+    }
+
+    let bad_player = [
+        r#"{"streamingData":{"adaptiveFormats":"nope"}}"#,
+        r#"{"streamingData":{"formats":[42]}}"#,
+        r#"{"streamingData":{"adaptiveFormats":[{"itag":4294967296,"url":"https://example.invalid/bad"}]}}"#,
+    ]
+    for raw in bad_player {
+        let failed: bool = try {
+            let _ = parse_player_candidates(std.bytes.of_str(raw).view_of())?
+            false
+        } catch {
+            preet_contract.ParseErr { .. } => true,
+        }
+        assert failed
+    }
+}
+
+
+test "request body builders emit valid JSON with escaping, context fields, and id validation" {
+    let ctx = ClientContext {
+        hl: "hi",
+        gl: "IN",
+        visitor_data: .Some("VIS_\"123\\abc"),
+        signature_timestamp: .Some(20123),
+        po_token: .Some("POT_TOK\n1"),
+        third_party_embed_url: .Some("https://example.invalid/embed"),
+        utc_offset_minutes: 330,
+    }
+
+    // build_player_body with visitorData, signatureTimestamp, poToken, embedUrl, utcOffsetMinutes.
+    let p_body = build_player_body(.WebRemix, "dQw4w9WgXcQ", ctx)?
+    let p_root = parse_root(std.bytes.of_str(p_body).view_of())?
+    assert str_or(p_root, "videoId", "")? == "dQw4w9WgXcQ"
+    assert bool_or(p_root, "contentCheckOk", false)?
+    assert bool_or(p_root, "racyCheckOk", false)?
+    let p_client = field_path(p_root, ["context", "client"])?
+    assert p_client is .Some(pc)
+        && str_or(pc, "clientName", "")? == "WEB_REMIX"
+        && str_or(pc, "hl", "")? == "hi"
+        && str_or(pc, "gl", "")? == "IN"
+        && str_or(pc, "visitorData", "")? == "VIS_\"123\\abc"
+        && u64_or(pc, "utcOffsetMinutes", 0)? == 330
+    let p_embed = field_path(p_root, ["context", "thirdParty", "embedUrl"])?
+    assert p_embed is .Some(ev) && as_str_opt(ev) == .Some("https://example.invalid/embed")
+    let p_sts = field_path(p_root, ["playbackContext", "contentPlaybackContext", "signatureTimestamp"])?
+    assert p_sts is .Some(sv) && (sv.as_u64() catch { std.json.Bad { .. } => 0 }) == 20123
+    let p_pot = field_path(p_root, ["serviceIntegrityDimensions", "poToken"])?
+    assert p_pot is .Some(pv) && as_str_opt(pv) == .Some("POT_TOK\n1")
+
+    // Invalid videoId rejection on build_player_body and build_target_video_body.
+    let bad_ids = ["short", "too_long_video_id", "bad!char123", ""]
+    for bad in bad_ids {
+        let p_rej: bool = try {
+            let _ = build_player_body(.Ios, bad, default_client_context())?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "videoId",
+        }
+        assert p_rej
+
+        let t_rej: bool = try {
+            let _ = build_target_video_body(.WebRemix, bad, default_client_context())?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "videoId",
+        }
+        assert t_rej
+    }
+
+    // build_search_body query vs continuation and JSON escaping.
+    let s_body = build_search_body(.WebRemix, "a\"b\\c\nd\te", .Some("EgWKAQIIAWoKEAkQBRAKEAMQBA=="), .None, default_client_context())
+    let s_root = parse_root(std.bytes.of_str(s_body).view_of())?
+    assert str_or(s_root, "query", "")? == "a\"b\\c\nd\te"
+    assert str_or(s_root, "params", "")? == "EgWKAQIIAWoKEAkQBRAKEAMQBA=="
+    assert opt_str(s_root, "continuation")?.is_none()
+
+    let s_cont_body = build_search_body(.WebRemix, "ignored", .Some("ignored"), .Some("CONT_SEARCH_1"), default_client_context())
+    let s_cont_root = parse_root(std.bytes.of_str(s_cont_body).view_of())?
+    assert str_or(s_cont_root, "continuation", "")? == "CONT_SEARCH_1"
+    assert opt_str(s_cont_root, "query")?.is_none()
+
+    // build_browse_body browseId vs continuation.
+    let b_body = build_browse_body(.WebRemix, "FEmusic_home", .Some("p1"), .None, default_client_context())
+    let b_root = parse_root(std.bytes.of_str(b_body).view_of())?
+    assert str_or(b_root, "browseId", "")? == "FEmusic_home"
+    assert str_or(b_root, "params", "")? == "p1"
+    let b_cont_body = build_browse_body(.WebRemix, "ignored", .None, .Some("CONT_BROWSE_1"), default_client_context())
+    let b_cont_root = parse_root(std.bytes.of_str(b_cont_body).view_of())?
+    assert str_or(b_cont_root, "continuation", "")? == "CONT_BROWSE_1"
+    assert opt_str(b_cont_root, "browseId")?.is_none()
+
+    // build_next_body normal vs continuation.
+    let n_body = build_next_body(.WebRemix, .Some("dQw4w9WgXcQ"), .Some("RDAMVMdQw4w9WgXcQ"), .Some("wAEB"), .None, default_client_context())
+    let n_root = parse_root(std.bytes.of_str(n_body).view_of())?
+    assert str_or(n_root, "videoId", "")? == "dQw4w9WgXcQ"
+    assert str_or(n_root, "playlistId", "")? == "RDAMVMdQw4w9WgXcQ"
+    assert str_or(n_root, "params", "")? == "wAEB"
+    assert bool_or(n_root, "enablePersistentPlaylistPanel", false)?
+    assert bool_or(n_root, "isAudioOnly", false)?
+    let n_cont_body = build_next_body(.WebRemix, .Some("ignored"), .None, .None, .Some("CONT_NEXT_1"), default_client_context())
+    let n_cont_root = parse_root(std.bytes.of_str(n_cont_body).view_of())?
+    assert str_or(n_cont_root, "continuation", "")? == "CONT_NEXT_1"
+    assert opt_str(n_cont_root, "videoId")?.is_none()
+
+    // build_suggestions_body.
+    let sug_body = build_suggestions_body(.WebRemix, "kesariya \"live\"", default_client_context())
+    let sug_root = parse_root(std.bytes.of_str(sug_body).view_of())?
+    assert str_or(sug_root, "input", "")? == "kesariya \"live\""
+
+    // build_target_video_body valid.
+    let tv_body = build_target_video_body(.WebRemix, "dQw4w9WgXcQ", default_client_context())?
+    let tv_root = parse_root(std.bytes.of_str(tv_body).view_of())?
+    let tv_id = field_path(tv_root, ["target", "videoId"])?
+    assert tv_id is .Some(tv) && as_str_opt(tv) == .Some("dQw4w9WgXcQ")
+
+    // build_subscribe_body valid and empty rejection.
+    let sub_body = build_subscribe_body(.WebRemix, "UC1234567890", default_client_context())?
+    let sub_root = parse_root(std.bytes.of_str(sub_body).view_of())?
+    let ch_arr = req_field(sub_root, "channelIds")?
+    let first_ch = next_elem(mut ch_arr)?
+    assert first_ch is .Some(ch) && as_str_opt(ch) == .Some("UC1234567890")
+    let sub_rej: bool = try {
+        let _ = build_subscribe_body(.WebRemix, "   ", default_client_context())?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "channelId",
+    }
+    assert sub_rej
+
+    // build_playlist_create_body with escaping, privacy fallback, and videoIds.
+    let vids: Vec<str> = ["dQw4w9WgXcQ", "abc123def45"]
+    let pl_body = build_playlist_create_body(.WebRemix, "My \"Mix\"", "line1\nline2", "INVALID", vids.view_of(), default_client_context())
+    let pl_root = parse_root(std.bytes.of_str(pl_body).view_of())?
+    assert str_or(pl_root, "title", "")? == "My \"Mix\""
+    assert str_or(pl_root, "description", "")? == "line1\nline2"
+    assert str_or(pl_root, "privacyStatus", "")? == "PRIVATE"
+    let pl_vids = req_field(pl_root, "videoIds")?
+    let v1 = next_elem(mut pl_vids)?
+    let v2 = next_elem(mut pl_vids)?
+    assert v1 is .Some(a) && as_str_opt(a) == .Some("dQw4w9WgXcQ")
+    assert v2 is .Some(b) && as_str_opt(b) == .Some("abc123def45")
+
+    let pl_pub_body = build_playlist_create_body(.WebRemix, "Public", "", "PUBLIC", [], default_client_context())
+    let pl_pub_root = parse_root(std.bytes.of_str(pl_pub_body).view_of())?
+    assert str_or(pl_pub_root, "privacyStatus", "")? == "PUBLIC"
+    assert opt_field(pl_pub_root, "videoIds")?.is_none()
+}
+
+test "url encoding, query params, n/pot detection, signature cipher parsing and assembly" {
+    assert percent_decode("hello+world%21%2F%3F%26%3D") == "hello world!/?&="
+    assert percent_decode("bad%ZZpct%2") == "bad%ZZpct%2"
+    assert percent_encode("AZaz09-_.~ /?&=+") == "AZaz09-_.~%20%2F%3F%26%3D%2B"
+
+    let url = "https://rr1.example.invalid/videoplayback?itag=251&n=AbCdEf&pot=PoT%2F123%3D&empty=#section"
+    assert extract_query_param(url, "itag") == .Some("251")
+    assert extract_query_param(url, "n") == .Some("AbCdEf")
+    assert extract_query_param(url, "pot") == .Some("PoT/123=")
+    assert extract_query_param(url, "empty") == .Some("")
+    assert extract_query_param(url, "missing") == .None
+    assert extract_query_param(url, "section") == .None
+    assert extract_query_param("https://example.invalid/noquery", "n") == .None
+
+    assert needs_n_solve(url)
+    assert has_pot_param(url)
+    assert !needs_n_solve("https://example.invalid/videoplayback?itag=251&n=")
+    assert !has_pot_param("https://example.invalid/videoplayback?itag=251")
+
+    // parse_signature_cipher valid and default sp.
+    let raw_cipher = "s=sig%3Dabc&sp=sig&url=https%3A%2F%2Fexample.invalid%2Fvideoplayback%3Fitag%3D251"
+    let parsed_opt = parse_signature_cipher(raw_cipher)
+    assert parsed_opt is .Some(_)
+    if parsed_opt is .Some(sc) {
+        assert sc.url == "https://example.invalid/videoplayback?itag=251"
+        assert sc.sig == "sig=abc"
+        assert sc.sp == "sig"
+        let assembled = assemble_signed_url(sc, "SOLVED/+=1")?
+        assert assembled == "https://example.invalid/videoplayback?itag=251&sig=SOLVED%2F%2B%3D1"
+    }
+
+    let raw_default_sp = "s=rawsig&url=https%3A%2F%2Fexample.invalid%2Fplay"
+    let parsed_def = parse_signature_cipher(raw_default_sp)
+    assert parsed_def is .Some(_)
+    if parsed_def is .Some(sc2) {
+        assert sc2.sp == "signature"
+        let assembled2 = assemble_signed_url(sc2, "abc")?
+        assert assembled2 == "https://example.invalid/play?signature=abc"
+    }
+
+    assert parse_signature_cipher("").is_none()
+    assert parse_signature_cipher("s=onlysig").is_none()
+    assert parse_signature_cipher("url=https%3A%2F%2Fexample.invalid%2Fplay").is_none()
+
+    let empty_url_err: bool = try {
+        let _ = assemble_signed_url(SignatureCipher { url: "  ", sig: "s", sp: "sig" }, "ok")?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "url",
+    }
+    assert empty_url_err
+
+    let empty_sig_err: bool = try {
+        let _ = assemble_signed_url(SignatureCipher { url: "https://example.invalid/p", sig: "s", sp: "sig" }, "")?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "sig",
+    }
+    assert empty_sig_err
+}
+
+test "parse_player_response covers playability statuses, details, loudness, captions, manifests, ranges, DRC, codecs" {
+    let statuses = [
+        ("OK", PlayabilityStatus.Ok),
+        ("LOGIN_REQUIRED", PlayabilityStatus.LoginRequired),
+        ("AGE_CHECK_REQUIRED", PlayabilityStatus.AgeCheckRequired),
+        ("UNPLAYABLE", PlayabilityStatus.Unplayable),
+        ("LIVE_STREAM_OFFLINE", PlayabilityStatus.LiveStreamOffline),
+    ]
+    for (raw_status, expected) in statuses {
+        let payload = "{\"playabilityStatus\":{\"status\":\"$raw_status\",\"reason\":\"msg\",\"playableInEmbed\":false}}"
+        let resp = parse_player_response(std.bytes.of_str(payload).view_of())?
+        assert resp.playability.status == expected
+        assert resp.playability.raw_status == raw_status
+        assert resp.playability.reason == "msg"
+        assert !resp.playability.playable_in_embed
+    }
+
+    let full = r#"{
+        "responseContext": {"visitorData": "VIS_DATA_999"},
+        "playabilityStatus": {"status": "OK", "playableInEmbed": true},
+        "videoDetails": {
+            "videoId": "dQw4w9WgXcQ",
+            "title": "Test Song",
+            "author": "Test Artist",
+            "channelId": "UCabc123",
+            "lengthSeconds": "213",
+            "viewCount": "987654",
+            "isLive": false,
+            "isLiveContent": true,
+            "isPrivate": false,
+            "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/small.jpg", "width": 120, "height": 90}]}
+        },
+        "playerConfig": {
+            "audioConfig": {
+                "loudnessDb": -4.25,
+                "perceptualLoudnessDb": -14.5,
+                "enablePerFormatLoudness": true
+            }
+        },
+        "captions": {
+            "playerCaptionsTracklistRenderer": {
+                "captionTracks": [
+                    {
+                        "baseUrl": "https://example.invalid/cap?lang=en",
+                        "languageCode": "en",
+                        "name": {"runs": [{"text": "English (auto)"}]},
+                        "kind": "asr",
+                        "isTranslatable": true
+                    }
+                ]
+            }
+        },
+        "streamingData": {
+            "expiresInSeconds": "21540",
+            "hlsManifestUrl": "https://example.invalid/master.m3u8",
+            "dashManifestUrl": "https://example.invalid/manifest.mpd",
+            "serverAbrStreamingUrl": "https://example.invalid/sabr",
+            "adaptiveFormats": [
+                {
+                    "itag": 251,
+                    "url": "https://example.invalid/opus?n=abc&pot=xyz",
+                    "mimeType": "audio/webm; codecs=\"opus\"",
+                    "bitrate": 160000,
+                    "averageBitrate": 148000,
+                    "contentLength": "3210000",
+                    "initRange": {"start": "0", "end": "255"},
+                    "indexRange": {"start": "256", "end": "511"},
+                    "approxDurationMs": "213000",
+                    "audioSampleRate": "48000",
+                    "audioChannels": 2,
+                    "isDrc": true
+                },
+                {
+                    "itag": 137,
+                    "signatureCipher": "s=sig123&sp=sig&url=https%3A%2F%2Fexample.invalid%2Fvid1080",
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "bitrate": 3500000,
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 30,
+                    "qualityLabel": "1080p"
+                }
+            ],
+            "formats": [
+                {
+                    "itag": 18,
+                    "url": "https://example.invalid/muxed",
+                    "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                    "bitrate": 600000,
+                    "width": 640,
+                    "height": 360,
+                    "fps": 30,
+                    "qualityLabel": "360p"
+                }
+            ]
+        }
+    }"#
+    let pr = parse_player_response(std.bytes.of_str(full).view_of())?
+    assert pr.playability.status == .Ok
+    assert pr.visitor_data == .Some("VIS_DATA_999")
+    assert pr.expires_in_seconds == 21540
+    assert pr.hls_manifest_url == .Some("https://example.invalid/master.m3u8")
+    assert pr.dash_manifest_url == .Some("https://example.invalid/manifest.mpd")
+    assert pr.server_abr_streaming_url == .Some("https://example.invalid/sabr")
+
+    assert pr.video_details is .Some(vd)
+        && vd.video_id == "dQw4w9WgXcQ"
+        && vd.title == "Test Song"
+        && vd.author == "Test Artist"
+        && vd.channel_id == "UCabc123"
+        && vd.length_ms == 213_000
+        && vd.view_count == 987_654
+        && !vd.is_live
+        && vd.is_live_content
+        && !vd.is_private
+        && vd.thumbnails.len() == 1
+
+    assert pr.audio_config is .Some(ac)
+        && ac.loudness_db_x100 == .Some(-425)
+        && ac.perceptual_loudness_db_x100 == .Some(-1450)
+        && ac.enable_per_format_loudness
+
+    assert pr.captions.len() == 1
+    assert pr.captions[0].language_code == "en"
+    assert pr.captions[0].label == "English (auto)"
+    assert pr.captions[0].is_auto_generated
+    assert pr.captions[0].is_translatable
+
+    assert pr.adaptive_formats.len() == 2
+    let opus = pr.adaptive_formats[0]
+    assert opus.itag == 251
+    assert opus.codecs == "opus"
+    assert opus.codec == .Opus
+    assert opus.average_bitrate_bps == 148_000
+    assert opus.content_length == 3_210_000
+    assert opus.init_range == .Some(ByteRange { start: 0, end: 255 })
+    assert opus.index_range == .Some(ByteRange { start: 256, end: 511 })
+    assert opus.approx_duration_ms == 213_000
+    assert opus.audio_sample_rate == 48_000
+    assert opus.audio_channels == 2
+    assert opus.is_audio_only
+    assert opus.is_drc
+    assert opus.has_n_param
+    assert opus.has_pot_param
+
+    let vid = pr.adaptive_formats[1]
+    assert vid.itag == 137
+    assert vid.codecs == "avc1.640028"
+    assert vid.signature_cipher is .Some(sc) && sc.sig == "sig123" && sc.sp == "sig"
+    assert vid.width == 1920
+    assert vid.height == 1080
+    assert vid.fps == 30
+    assert vid.quality_label == "1080p"
+    assert !vid.is_audio_only
+
+    assert pr.formats.len() == 1
+    assert pr.formats[0].itag == 18
+}
+
+priv fn make_stream(
+    itag: u32,
+    url: str,
+    mime_type: str,
+    bitrate_bps: u64,
+    height: u32,
+    is_audio_only: bool,
+    is_drc: bool,
+    codec: AudioCodec,
+) -> StreamCandidate {
+    StreamCandidate {
+        itag,
+        url: url.clone(),
+        signature_cipher: .None,
+        mime_type: mime_type.clone(),
+        codecs: "",
+        bitrate_bps,
+        average_bitrate_bps: bitrate_bps,
+        content_length: 0,
+        init_range: .None,
+        index_range: .None,
+        approx_duration_ms: 0,
+        audio_sample_rate: 48000,
+        audio_channels: 2,
+        width: if height > 0 { 1280 } else { 0 },
+        height,
+        fps: if height > 0 { 30 } else { 0 },
+        quality_label: "",
+        is_audio_only,
+        is_drc,
+        has_n_param: false,
+        has_pot_param: false,
+        codec,
+    }
+}
+
+test "pick_audio_for_quality and pick_video_for_max_height select expected tiers" {
+    let cands: Vec<StreamCandidate> = [
+        make_stream(249, "https://example.invalid/opus50", "audio/webm", 50_000, 0, true, false, .Opus),
+        make_stream(140, "https://example.invalid/aac128", "audio/mp4", 128_000, 0, true, false, .Aac),
+        make_stream(251, "https://example.invalid/opus160", "audio/webm", 160_000, 0, true, false, .Opus),
+        make_stream(999, "https://example.invalid/flac", "audio/flac", 900_000, 0, true, false, .Flac),
+        make_stream(134, "https://example.invalid/v360", "video/mp4", 500_000, 360, false, false, .Other),
+        make_stream(136, "https://example.invalid/v720low", "video/mp4", 1_000_000, 720, false, false, .Other),
+        make_stream(247, "https://example.invalid/v720hi", "video/webm", 1_500_000, 720, false, false, .Other),
+        make_stream(137, "https://example.invalid/v1080", "video/mp4", 3_000_000, 1080, false, false, .Other),
+    ]
+
+    assert pick_audio_for_quality(cands.view_of(), .Low) is .Some(c_low) && c_low.itag == 249
+    assert pick_audio_for_quality(cands.view_of(), .Medium) is .Some(c_med) && c_med.itag == 140
+    assert pick_audio_for_quality(cands.view_of(), .Opus) is .Some(c_opus) && c_opus.itag == 251
+    assert pick_audio_for_quality(cands.view_of(), .Lossless) is .Some(c_flac) && c_flac.itag == 999
+    assert pick_audio_for_quality(cands.view_of(), .High) is .Some(c_high) && c_high.itag == 999
+
+    // Lossless falls back to best available audio when no FLAC exists.
+    let no_flac: Vec<StreamCandidate> = [
+        make_stream(140, "https://example.invalid/aac128", "audio/mp4", 128_000, 0, true, false, .Aac),
+        make_stream(251, "https://example.invalid/opus160", "audio/webm", 160_000, 0, true, false, .Opus),
+    ]
+    assert pick_audio_for_quality(no_flac.view_of(), .Lossless) is .Some(fb) && fb.itag == 251
+
+    assert pick_video_for_max_height(cands.view_of(), 720) is .Some(v720) && v720.itag == 247
+    assert pick_video_for_max_height(cands.view_of(), 1080) is .Some(v1080) && v1080.itag == 137
+    assert pick_video_for_max_height(cands.view_of(), 240).is_none()
+}
+
+test "browse parses real YTM renderers: carousel, two-row, responsive list, next queue, lyrics, suggestions, thumbnails" {
+    let browse_json = r#"{
+        "header": {
+            "musicDetailHeaderRenderer": {
+                "title": {"runs": [{"text": "Home"}]},
+                "subtitle": {"runs": [{"text": "Curated"}]}
+            }
+        },
+        "contents": {
+            "singleColumnBrowseResultsRenderer": {
+                "tabs": [{
+                    "tabRenderer": {
+                        "content": {
+                            "sectionListRenderer": {
+                                "contents": [
+                                    {
+                                        "musicCarouselShelfRenderer": {
+                                            "header": {
+                                                "musicCarouselShelfBasicHeaderRenderer": {
+                                                    "title": {"runs": [{"text": "Quick picks"}]},
+                                                    "moreContentButton": {
+                                                        "buttonRenderer": {
+                                                            "navigationEndpoint": {
+                                                                "browseEndpoint": {"browseId": "FEmusic_explore", "params": "mp1"}
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            "contents": [
+                                                {
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": {"runs": [{"text": "Album One"}]},
+                                                        "subtitle": {"runs": [{"text": "Artist A"}]},
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": {"browseId": "MPREb_123", "params": "ap1"}
+                                                        },
+                                                        "thumbnailRenderer": {
+                                                            "musicThumbnailRenderer": {
+                                                                "thumbnail": {
+                                                                    "thumbnails": [
+                                                                        {"url": "https://img.invalid/120.jpg", "width": 120, "height": 120},
+                                                                        {"url": "https://img.invalid/544.jpg", "width": 544, "height": 544}
+                                                                    ]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "playlistItemData": {"videoId": "vid12345678"},
+                                                        "flexColumns": [
+                                                            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Track One"}]}}},
+                                                            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                                                                {"text": "Artist One", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCartist1"}}},
+                                                                {"text": " • "},
+                                                                {"text": "Album Ref", "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREb_alb1"}}},
+                                                                {"text": " • "},
+                                                                {"text": "3:45"}
+                                                            ]}}}
+                                                        ],
+                                                        "badges": [{"musicInlineBadgeRenderer": {"icon": {"iconType": "MUSIC_EXPLICIT_BADGE"}}}]
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    },
+                                    {
+                                        "continuationItemRenderer": {
+                                            "continuationEndpoint": {
+                                                "continuationCommand": {"token": "PAGE_CONT_TOKEN"}
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }]
+            }
+        }
+    }"#
+    let page = parse_browse_page(std.bytes.of_str(browse_json).view_of())?
+    assert page.header_title == .Some("Home")
+    assert page.header_subtitle == .Some("Curated")
+    assert page.continuation == .Some("PAGE_CONT_TOKEN")
+    assert page.shelves.len() == 1
+    let shelf = page.shelves[0]
+    assert shelf.title == "Quick picks"
+    assert shelf.more_browse_id == .Some("FEmusic_explore")
+    assert shelf.more_params == .Some("mp1")
+    assert shelf.items.len() == 2
+
+    let two_row = shelf.items[0]
+    assert two_row.title == "Album One"
+    assert two_row.browse_id == "MPREb_123"
+    assert two_row.kind == .Album
+    assert two_row.thumbnails.len() == 2
+    assert pick_best_thumbnail(two_row.thumbnails.view_of(), 500) is .Some(t_best) && t_best.width == 544
+    assert pick_best_thumbnail(two_row.thumbnails.view_of(), 600) is .Some(t_fb) && t_fb.width == 544
+    assert pick_best_thumbnail([], 300).is_none()
+
+    let resp_item = shelf.items[1]
+    assert resp_item.id == "vid12345678"
+    assert resp_item.title == "Track One"
+    assert resp_item.kind == .Track
+    assert resp_item.is_explicit
+    assert resp_item.duration_ms == 225_000
+    assert resp_item.artists.len() == 1 && resp_item.artists[0].id == "UCartist1"
+    assert resp_item.album is .Some(a) && a.id == "MPREb_alb1" && a.title == "Album Ref"
+
+    // parse_next_queue with playlistPanelVideoRenderer.
+    let next_json = r#"{
+        "contents": {
+            "singleColumnMusicWatchNextResultsRenderer": {
+                "tabbedRenderer": {
+                    "watchNextTabbedResultsRenderer": {
+                        "tabs": [{
+                            "tabRenderer": {
+                                "content": {
+                                    "musicQueueRenderer": {
+                                        "content": {
+                                            "playlistPanelRenderer": {
+                                                "title": "Up Next",
+                                                "playlistId": "RDAMVM123",
+                                                "currentIndex": 0,
+                                                "contents": [
+                                                    {
+                                                        "playlistPanelVideoRenderer": {
+                                                            "videoId": "qVid1234567",
+                                                            "playlistSetVideoId": "psv1",
+                                                            "title": {"runs": [{"text": "Queue Track"}]},
+                                                            "longBylineText": {"runs": [
+                                                                {"text": "Singer X", "navigationEndpoint": {"browseEndpoint": {"browseId": "UCsinger"}}}
+                                                            ]},
+                                                            "lengthText": {"runs": [{"text": "4:02"}]}
+                                                        }
+                                                    },
+                                                    {
+                                                        "continuationItemRenderer": {
+                                                            "continuationEndpoint": {"continuationCommand": {"token": "QUEUE_CONT"}}
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                }
+            }
+        }
+    }"#
+    let q = parse_next_queue(std.bytes.of_str(next_json).view_of())?
+    assert q.title == .Some("Up Next")
+    assert q.playlist_id == .Some("RDAMVM123")
+    assert q.current_index == .Some(0)
+    assert q.continuation == .Some("QUEUE_CONT")
+    assert q.items.len() == 1
+    assert q.items[0].id == "qVid1234567"
+    assert q.items[0].title == "Queue Track"
+    assert q.items[0].duration_ms == 242_000
+    assert q.items[0].artists.len() == 1 && q.items[0].artists[0].id == "UCsinger"
+
+    // parse_lyrics_browse with musicDescriptionShelfRenderer.
+    let lyrics_json = r#"{
+        "contents": {
+            "sectionListRenderer": {
+                "contents": [{
+                    "musicDescriptionShelfRenderer": {
+                        "description": {"runs": [{"text": "Line 1\nLine 2"}]},
+                        "footer": {"runs": [{"text": "Source: LyricFind"}]}
+                    }
+                }]
+            }
+        }
+    }"#
+    let lyrics = parse_lyrics_browse(std.bytes.of_str(lyrics_json).view_of())?
+    assert lyrics is .Some(l)
+        && l.text == "Line 1\nLine 2"
+        && l.source == .Some("Source: LyricFind")
+        && !l.has_timestamps
+
+    // parse_search_suggestions with regular and history suggestions.
+    let sug_json = r#"{
+        "contents": [{
+            "searchSuggestionsSectionRenderer": {
+                "contents": [
+                    {
+                        "searchSuggestionRenderer": {
+                            "suggestion": {"runs": [{"text": "kesariya"}]},
+                            "navigationEndpoint": {"searchEndpoint": {"query": "kesariya song"}}
+                        }
+                    },
+                    {
+                        "historySuggestionRenderer": {
+                            "suggestion": {"runs": [{"text": "tum hi ho"}]}
+                        }
+                    }
+                ]
+            }
+        }]
+    }"#
+    let sugs = parse_search_suggestions(std.bytes.of_str(sug_json).view_of())?
+    assert sugs.len() == 2
+    assert sugs[0].text == "kesariya" && !sugs[0].is_history && sugs[0].query == "kesariya song"
+    assert sugs[1].text == "tum hi ho" && sugs[1].is_history && sugs[1].query == "tum hi ho"
+}
+
+test "matrix pick_next_for_endpoint prefers Player vs Browse/Search and record_failure_with_kind double-bumps rate limit" {
+    let m = default_matrix()
+    // Browse and Search keep default priority (WebRemix first).
+    assert pick_next_for_endpoint(m, .Browse, 0, false) == .Some(.WebRemix)
+    assert pick_next_for_endpoint(m, .Search, 0, false) == .Some(.WebRemix)
+    // Player prefers Ios first, then AndroidVr.
+    assert pick_next_for_endpoint(m, .Player, 0, false) == .Some(.Ios)
+    // When cookies are required on Player, AnonymousOnly clients are skipped (WebRemix first).
+    assert pick_next_for_endpoint(m, .Player, 0, true) == .Some(.WebRemix)
+
+    // Rate-limit failure double-bumps consecutive_failures (2 on first hit, disables on second).
+    record_failure_with_kind(mut m, .Ios, 1_000, true)
+    assert find_entry(m, .Ios) is .Some(e1)
+        && e1.consecutive_failures == 2
+        && e1.state == .Degraded
+        && e1.cooldown_until_ms == 61_000
+    assert pick_next_for_endpoint(m, .Player, 1_000, false) == .Some(.AndroidVr)
+
+    record_failure_with_kind(mut m, .Ios, 2_000, true)
+    assert find_entry(m, .Ios) is .Some(e2)
+        && e2.consecutive_failures == 4
+        && e2.state == .Disabled
+
+    // Normal failure increments by 1.
+    record_failure_with_kind(mut m, .AndroidVr, 3_000, false)
+    assert find_entry(m, .AndroidVr) is .Some(e3)
+        && e3.consecutive_failures == 1
+        && e3.state == .Degraded
+        && e3.cooldown_until_ms == 33_000
+    assert pick_next_for_endpoint(m, .Player, 3_000, false) == .Some(.VisionOs)
+}

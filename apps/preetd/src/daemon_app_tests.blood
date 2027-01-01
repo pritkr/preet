@@ -401,3 +401,184 @@ test "live runtime shims probe wires updater_lock, audio_rt, vault, PlatformTls,
         cleanup_test_path(lock_path)
     }
 }
+
+
+test "validate_socket_path accepts valid paths and rejects empty, whitespace, overlong, and control-byte paths" {
+    validate_socket_path("/tmp/preetd.sock")?
+    validate_socket_path("/var/run/user/1000/preet.sock")?
+
+    let long_path = ""
+    for _ in 0..105 {
+        long_path.push("a")
+    }
+    assert long_path.len() == 105u64
+
+    let invalid_paths: Vec<str> = [
+        "",
+        "   ",
+        "\t\n",
+        long_path,
+        "/tmp/bad\rsock",
+        "/tmp/bad\nsock",
+        "/tmp/bad\0sock",
+    ]
+    for i in 0..invalid_paths.len() {
+        let rejected = try {
+            validate_socket_path(invalid_paths[i])?
+            false
+        } catch {
+            preet_contract.IpcErr { kind, .. } => kind == .MalformedFrame,
+        }
+        assert rejected
+    }
+}
+
+test "register_proto_client deduplicates ids and enforces max_clients bound" {
+    let list: Vec<u64> = Vec.new()
+    assert register_proto_client(mut list, 7u64, 2u64)
+    assert list.len() == 1u64
+    // Existing id deduplicates even when the table is at capacity.
+    assert register_proto_client(mut list, 7u64, 1u64)
+    assert list.len() == 1u64
+    assert register_proto_client(mut list, 8u64, 2u64)
+    assert list.len() == 2u64
+    // Table full: new ids are rejected and not appended.
+    assert !register_proto_client(mut list, 9u64, 2u64)
+    assert list.len() == 2u64
+    // Existing ids still succeed while full.
+    assert register_proto_client(mut list, 8u64, 2u64)
+    assert list.len() == 2u64
+    assert list[0] == 7u64
+    assert list[1] == 8u64
+}
+
+test "cleanup_stale_socket_if_exists removes stale files and returns false for missing or invalid paths" {
+    provide { std.sys.Host } {
+        let stale_path = "/tmp/preetd_stale_cleanup_test.sock"
+        cleanup_test_path(stale_path)
+        std.sys.write_text(stale_path, "stale")?
+        assert cleanup_stale_socket_if_exists(stale_path)
+        assert !std.sys.Fs.exists(stale_path)?
+        assert !cleanup_stale_socket_if_exists(stale_path)
+        assert !cleanup_stale_socket_if_exists("")
+        assert !cleanup_stale_socket_if_exists("   ")
+        assert !cleanup_stale_socket_if_exists("/tmp/bad\nsock")
+        assert !cleanup_stale_socket_if_exists("/tmp/bad\0sock")
+        let long_path = ""
+        for _ in 0..105 {
+            long_path.push("a")
+        }
+        assert !cleanup_stale_socket_if_exists(long_path)
+    }
+}
+
+test "open_multi_client_uds rejects invalid socket paths without leaking descriptors" {
+    provide {
+        std.sys.Host,
+        std.mem.Arena,
+        preet_daemon_uds_ffi.UdsC,
+        preet_daemon_uds_ffi.UdsPollC,
+    } {
+        let long_path = ""
+        for _ in 0..105 {
+            long_path.push("b")
+        }
+        let invalid_paths: Vec<str> = [
+            "",
+            "   ",
+            long_path,
+            "/tmp/preetd_bad\rsock",
+            "/tmp/preetd_bad\nsock",
+            "/tmp/preetd_bad\0sock",
+        ]
+        let rejected_count: u64 = 0
+        for i in 0..invalid_paths.len() {
+            let rejected = try {
+                let srv = open_multi_client_uds(invalid_paths[i], 1u64)?
+                preet_daemon_uds_ffi.poll_server_destroy(mut srv)
+                false
+            } catch {
+                preet_contract.IpcErr { kind, .. } => kind == .MalformedFrame,
+            }
+            assert rejected
+            rejected_count = rejected_count + 1
+        }
+        assert rejected_count == invalid_paths.len()
+        // A valid server still opens cleanly after repeated invalid attempts.
+        let valid_path = "/tmp/preetd_valid_after_reject.sock"
+        cleanup_test_path(valid_path)
+        let ok_srv = open_multi_client_uds(valid_path, 1u64)?
+        preet_daemon_uds_ffi.poll_server_destroy(mut ok_srv)
+        cleanup_test_path(valid_path)
+    }
+}
+
+test "serve_multi_client_uds unlinks socket file on clean idle teardown" {
+    let sock_path = "/tmp/preetd_clean_teardown_test.sock"
+    provide {
+        std.sys.Host,
+        std.mem.Arena,
+        preet_daemon_uds_ffi.UdsC,
+        preet_daemon_uds_ffi.UdsPollC,
+        preet_storage_sqlite_ffi.SqliteC,
+    } {
+        cleanup_test_path(sock_path)
+        let rt = boot_daemon_in_memory("/tmp/preet-test")?
+        let _ = serve_multi_client_uds(move rt, sock_path, .None, 0u64, 20u64)?
+        assert !std.sys.Fs.exists(sock_path)?
+    }
+}
+
+test "open_multi_client_uds rejects oversize outbound frame without dropping healthy client" {
+    let sock_path = "/tmp/preetd_oversize_send_test.sock"
+    provide {
+        std.sys.Host,
+        std.mem.Arena,
+        preet_daemon_uds_ffi.UdsC,
+        preet_daemon_uds_ffi.UdsPollC,
+    } {
+        cleanup_test_path(sock_path)
+        let srv = open_multi_client_uds(sock_path, 3u64)?
+        let c = preet_daemon_uds_ffi.connect(sock_path)?
+        preet_daemon_uds_ffi.poll_step(srv, 50)?
+        assert preet_daemon_uds_ffi.poll_client_count(srv) == 1u64
+
+        // Send a valid tiny frame first so we can capture the client conn_id.
+        let ping = std.bytes.of_str("status")
+        preet_daemon_uds_ffi.send_frame(c, ping.view_of())?
+        preet_daemon_uds_ffi.poll_step(srv, 50)?
+        let rx: Vec<u8> = Vec.with_capacity(64)
+        for _ in 0..64 {
+            rx.push(0u8)
+        }
+        let popped = preet_daemon_uds_ffi.poll_pop_frame(srv, mut rx.items.slice_mut(0, 64))?
+        let .Some((conn_id, n)) = popped else {
+            assert false
+            return ()
+        }
+        assert n == ping.len()
+
+        // Oversize payload (1 MiB + 1) must be rejected with FrameTooLarge.
+        let huge: Vec<u8> = Vec.filled(preet_daemon_uds_ffi.MAX_FRAME_BYTES + 1u64, 0x41u8)
+        let rejected_kind = try {
+            preet_daemon_uds_ffi.poll_send(srv, conn_id, huge.view_of(), 0u32, 0u64)?
+            preet_contract.IpcErrKind.Disconnected
+        } catch {
+            preet_contract.IpcErr { kind, .. } => kind,
+        }
+        assert rejected_kind == preet_contract.IpcErrKind.FrameTooLarge
+        assert preet_daemon_uds_ffi.poll_client_count(srv) == 1u64
+
+        // Healthy client still receives a normal response frame afterwards.
+        let ok_msg = std.bytes.of_str("ok")
+        preet_daemon_uds_ffi.poll_send(srv, conn_id, ok_msg.view_of(), 0u32, 0u64)?
+        preet_daemon_uds_ffi.poll_step(srv, 50)?
+        let got = preet_daemon_uds_ffi.recv_frame(c, mut rx.items.slice_mut(0, 64))?
+        assert got == ok_msg.len()
+
+        preet_daemon_uds_ffi.close(c)
+        preet_daemon_uds_ffi.poll_server_destroy(mut srv)
+        let _ = cleanup_stale_socket_if_exists(sock_path)
+        assert !std.sys.Fs.exists(sock_path)?
+    }
+}

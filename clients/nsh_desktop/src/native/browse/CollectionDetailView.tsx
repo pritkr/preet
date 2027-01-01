@@ -1,887 +1,315 @@
-import { Canvas, Image, Path2D, Text, View } from "nsh";
+// Preet desktop v1 collection detail — Aeri split hero, action pills, filter/sort, multi-select tracklist.
+// ≥44pt touch targets on pills and row actions; matte token surfaces only (zero blur/glass in the track list).
+import { Image, Scroll, Text, View, effect, signal, type KeyEvent } from "nsh";
 import { parseColorToRgba } from "../../kawarp_shader";
 import type { ResolvedTheme } from "../../themes";
+import type { CollectionDetail, CollectionRef, Track } from "../../model/v1_contracts";
+import type { CollectionDetailViewProps as CollectionDetailViewContract } from "../v1_props";
 import { PreetIcon } from "../icons/PreetIcons";
-
-export type CollectionDetailKind = "album" | "artist" | "playlist";
-
-export interface CollectionTrack {
-  readonly id?: string;
-  readonly videoId?: string;
-  readonly title: string;
-  readonly artist?: string;
-  readonly artistId?: string;
-  readonly album?: string;
-  readonly durationText?: string;
-  readonly durationMs?: number;
-  readonly thumbnailUrl?: string;
-  readonly trackNumber?: number;
-  readonly isExplicit?: boolean;
+import { canMoveTrack } from "../library/playlist_io";
+import { BrowseIcon, BrowseSkeleton, BrowseState, EmptyHint, InlineFilterInput, TrackRow, createBrowseStyles, type BrowseIconName } from "./BrowsePrimitives";
+import {
+  browseBottomClearance, browseInset, cleanText, collectionCountLabel, collectionSubtitle, computeTotalDurationText,
+  filterTracksPure, inferCollectionEyebrow, intersectSelectedIds, isPodcastCollection, isTrack, shuffleTracksPure, sortTracksPure, type CollectionSortMode,
+} from "./browse_helpers";
+export interface CollectionDetailViewProps extends CollectionDetailViewContract {
+  readonly activeTrackId?: string | null; readonly isSaved?: boolean; readonly onToggleSave?: (ref: CollectionRef) => void;
+  readonly onStartRadio?: (tracks: readonly Track[]) => void; readonly onDownload?: (detail: CollectionDetail) => void;
+  readonly onReorderTrack?: (fromIndex: number, toIndex: number) => void; readonly onExportPlaylist?: (format: "m3u8" | "json") => void;
 }
-
-export interface CollectionDetail {
-  readonly id: string;
-  readonly kind: CollectionDetailKind;
-  readonly title: string;
-  readonly subtitle?: string;
-  readonly artistName?: string;
-  readonly artistId?: string;
-  readonly year?: string | number;
-  readonly trackCount?: number;
-  readonly description?: string;
-  readonly thumbnailUrl?: string;
-  readonly tracks: readonly CollectionTrack[];
-}
-
-export interface CollectionDetailViewProps {
-  readonly theme: ResolvedTheme;
-  readonly allowAmbient: boolean;
-  readonly detail: CollectionDetail | null;
-  readonly loading: boolean;
-  readonly error?: string | null;
-  readonly saved?: boolean;
-  readonly activeTrackId?: string | null;
-  readonly onBack: () => void;
-  readonly onOpenCollection?: (id: string, kind: CollectionDetailKind) => void;
-  readonly onPlayAll?: (detail: CollectionDetail) => void;
-  readonly onPlayQueue?: (tracks: readonly CollectionTrack[], startIndex: number) => void;
-  readonly onShuffle?: (detail: CollectionDetail) => void;
-  readonly onToggleSave?: (detail: CollectionDetail, nextSaved: boolean) => void;
-  readonly onToggleLike?: (track: CollectionTrack, index: number) => void;
-  readonly onAddToPlaylist?: (track: CollectionTrack, index: number) => void;
-  readonly onOpenArtist?: (artistName: string, artistId?: string) => void;
-  readonly onPlayTrack: (track: CollectionTrack, index: number) => void;
-  readonly onRetry?: () => void;
-}
-
-function isActiveTrack(track: CollectionTrack, activeTrackId?: string | null): boolean {
-  const active = typeof activeTrackId === "string" ? activeTrackId.trim() : "";
-  if (!active) return false;
-  const videoId = typeof track.videoId === "string" ? track.videoId.trim() : "";
-  const id = typeof track.id === "string" ? track.id.trim() : "";
-  if (videoId || id) {
-    return (videoId.length > 0 && active === videoId) || (id.length > 0 && active === id);
+const SORT_CYCLE: readonly CollectionSortMode[] = ["default", "title", "artist", "duration"];
+const SORT_LABELS: Readonly<Record<CollectionSortMode, string>> = { default: "Sort", title: "Sort: Title", artist: "Sort: Artist", duration: "Sort: Duration" };
+const EMPTY_SET: ReadonlySet<string> = new Set();
+const focusRing = (t: ResolvedTheme, offset = 2) => ({ outlineWidth: 2, outlineColor: t.tokens.focus, outlineStyle: "solid" as const, outlineOffset: offset });
+const detailTracks = (detail: CollectionDetail | null): Track[] => {
+  if (!detail || !Array.isArray(detail.tracks)) return [];
+  const seen = new Set<string>();
+  const out: Track[] = [];
+  for (const tr of detail.tracks) {
+    if (!isTrack(tr)) continue;
+    const id = cleanText(tr.videoId);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(tr);
   }
-  const title = typeof track.title === "string" ? track.title.trim() : "";
-  return title.length > 0 && active === title;
-}
+  return out;
+};
+const trackRowKey = (tr: Track | null | undefined, index: number): string => `${cleanText(tr?.videoId) || cleanText(tr?.title) || "track"}-${index}`;
+const detailTitle = (detail: CollectionDetail | null): string => cleanText(detail?.ref?.title) || "Untitled";
+const detailSubtitle = (detail: CollectionDetail | null): string => detail?.ref ? collectionSubtitle(detail.ref) : "";
+const detailDescription = (detail: CollectionDetail | null): string => cleanText(detail?.description);
+const detailCover = (detail: CollectionDetail | null): string => cleanText(detail?.ref?.artworkUrl);
+const detailBrowseId = (detail: CollectionDetail | null): string => cleanText(detail?.ref?.browseId);
+const detailMetaLine = (detail: CollectionDetail | null): string => [detailSubtitle(detail), collectionCountLabel(detail)].filter((part) => part.length > 0).join(" • ");
+const trackTitle = (tr: Track | null | undefined): string => cleanText(tr?.title) || "track";
+const onActivateKey = (e: KeyEvent | undefined, fn: () => void) => { const m = e?.modifiers; if (!m?.control && !m?.alt && !m?.platform && (e?.key === "Enter" || e?.key === " " || e?.key === "Spacebar")) fn(); };
 
-function formatDurationMs(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return "";
-  const totalSeconds = Math.floor(ms / 1000);
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  if (hours > 0) {
-    return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
-  }
-  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+// ---- ≥44pt action pill (same look as BrowsePrimitives.ActionPill, 44pt hit box) ----
+interface PillProps {
+  readonly theme: ResolvedTheme; readonly allowAmbient: boolean; readonly label: string; readonly icon?: BrowseIconName;
+  readonly variant?: "primary" | "secondary" | "active"; readonly onPress: () => void; readonly testID?: string; readonly disabled?: boolean;
 }
-
-function formatTotalDuration(tracks: readonly CollectionTrack[]): string {
-  const totalMs = tracks.reduce(
-    (sum, track) => sum + (Number.isFinite(track.durationMs) && (track.durationMs ?? 0) > 0 ? (track.durationMs ?? 0) : 0),
-    0,
-  );
-  if (totalMs <= 0) return "";
-  const totalMinutes = Math.round(totalMs / 60000);
-  if (totalMinutes < 1) return "under 1 min";
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-  if (hours > 0) {
-    return minutes > 0 ? `${hours} hr ${minutes} min` : `${hours} hr`;
-  }
-  return `${totalMinutes} min`;
-}
-
-function formatKindLabel(kind: CollectionDetailKind): string {
-  switch (kind) {
-    case "album":
-      return "ALBUM";
-    case "artist":
-      return "ARTIST";
-    case "playlist":
-      return "PLAYLIST";
-  }
-}
-
-function formatTrackCount(count: number, kind: CollectionDetailKind): string {
-  if (kind === "artist") {
-    return count === 1 ? "1 popular song" : `${count} popular songs`;
-  }
-  return count === 1 ? "1 song" : `${count} songs`;
-}
-
-function sanitizeErrorMessage(raw: string | null | undefined): string {
-  const fallback = "We couldn't load this right now. Check your connection and try again.";
-  if (!raw || !raw.trim()) return fallback;
-  const trimmed = raw.trim();
-  const hasJargon = /\b(browseId|InnerTube|innertube|HTTP|403|404|500|502|503|ERR_|TypeError|SyntaxError|stack|exception|JSON|token|SABR|PO token)\b/i.test(
-    trimmed,
-  );
-  if (hasJargon || trimmed.length > 140) return fallback;
-  return trimmed;
-}
-
-function BackChevronIcon(props: { readonly size?: number; readonly color: string }) {
-  const s = props.size ?? 16;
+function Pill(props: PillProps) {
+  const t = props.theme; const isDark = t.polarity === "dark"; const variant = props.variant ?? "secondary";
+  const disabled = props.disabled === true; const isPrimary = variant === "primary"; const isActive = variant === "active";
+  const textColor = isPrimary ? t.tokens.foundation : isActive ? t.tokens.ink_active : t.tokens.ink_near;
+  const backgroundColor = isPrimary ? t.tokens.ink_active : isActive ? parseColorToRgba(t.tokens.accent_vivid, props.allowAmbient ? 0.24 : 0.18) : parseColorToRgba(t.tokens.ink_active, isDark ? 0.09 : 0.06);
+  const borderColor = isPrimary ? parseColorToRgba(t.tokens.ink_active, 0) : isActive ? t.tokens.accent_vivid : parseColorToRgba(t.tokens.ink_active, isDark ? 0.14 : 0.1);
+  const hoverStyle = isPrimary ? { opacity: disabled ? 0.45 : 0.92 } : { backgroundColor: isActive ? parseColorToRgba(t.tokens.accent_vivid, isDark ? 0.3 : 0.22) : parseColorToRgba(t.tokens.ink_active, isDark ? 0.15 : 0.11), opacity: disabled ? 0.45 : 1 };
   return (
-    <Canvas
-      style={{ width: s, height: s, pointerEvents: "none" }}
-      draw={(cx, size) => {
-        if (size.width <= 0 || size.height <= 0) return;
-        cx.save();
-        cx.scale(size.width / 24, size.height / 24);
-        cx.strokeStyle = props.color;
-        cx.lineWidth = 2;
-        cx.lineCap = "round";
-        cx.lineJoin = "round";
-        cx.stroke(new Path2D("M 15 6 L 9 12 L 15 18"));
-        cx.restore();
-      }}
-    />
+    <View role="button" testID={props.testID} accessibilityLabel={props.label} accessibilityState={{ disabled }} onPress={() => { if (!disabled) props.onPress(); }} onKeyDown={(e) => { if (!disabled) onActivateKey(e, () => props.onPress()); }}
+      hoverStyle={hoverStyle} activeStyle={{ opacity: disabled ? 0.45 : 0.84 }} focusVisibleStyle={focusRing(t)}
+      style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, minHeight: 44, borderRadius: 999, borderWidth: isPrimary ? 0 : 1, borderColor, backgroundColor, opacity: disabled ? 0.45 : 1, paddingLeft: isPrimary ? 18 : 15, paddingRight: isPrimary ? 18 : 15, paddingTop: 6, paddingBottom: 6 }}>
+      <If when={Boolean(props.icon)}><BrowseIcon name={props.icon ?? "play"} size={14} color={textColor} /></If>
+      <Text style={{ fontSize: 13, fontWeight: isPrimary ? "700" : "600", color: textColor, numberOfLines: 1 }}>{props.label}</Text>
+    </View>
   );
 }
 
-function HeartIcon(props: { readonly size?: number; readonly color: string; readonly filled?: boolean }) {
-  const s = props.size ?? 16;
-  const filled = props.filled ?? false;
+// ---- ≥44pt row action button (solid token surface, no blur) ----
+interface RowActionProps {
+  readonly theme: ResolvedTheme; readonly icon: BrowseIconName; readonly label: string; readonly testID: string;
+  readonly iconColor?: string; readonly selected?: boolean; readonly onPress: () => void;
+}
+function RowAction(props: RowActionProps) {
+  const t = props.theme; const isDark = t.polarity === "dark";
   return (
-    <Canvas
-      style={{ width: s, height: s, pointerEvents: "none" }}
-      draw={(cx, size) => {
-        if (size.width <= 0 || size.height <= 0) return;
-        cx.save();
-        cx.scale(size.width / 24, size.height / 24);
-        cx.strokeStyle = props.color;
-        cx.fillStyle = props.color;
-        cx.lineWidth = 1.85;
-        cx.lineCap = "round";
-        cx.lineJoin = "round";
-        const heart = new Path2D(
-          "M 12 20.4 L 10.6 19.1 C 5.6 14.6 2.5 11.8 2.5 8.3 C 2.5 5.5 4.7 3.3 7.5 3.3 C 9.1 3.3 10.6 4 12 5.4 C 13.4 4 14.9 3.3 16.5 3.3 C 19.3 3.3 21.5 5.5 21.5 8.3 C 21.5 11.8 18.4 14.6 13.4 19.1 Z",
-        );
-        if (filled) {
-          cx.fill(heart);
-        } else {
-          cx.stroke(heart);
-        }
-        cx.restore();
-      }}
-    />
+    <View role="button" testID={props.testID} accessibilityLabel={props.label} accessibilityState={{ selected: props.selected === true }} onPress={() => props.onPress()} onKeyDown={(e) => onActivateKey(e, () => props.onPress())}
+      hoverStyle={{ backgroundColor: parseColorToRgba(t.tokens.accent_vivid, isDark ? 0.16 : 0.1) }} activeStyle={{ opacity: 0.82 }} focusVisibleStyle={focusRing(t, -2)}
+      style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" }}>
+      <BrowseIcon name={props.icon} size={16} color={props.iconColor ?? t.tokens.ink_middle} />
+    </View>
   );
+}
+
+// ---- ≥44pt reorder button (semantic tokens only, disabled opacity 0.35, zero blur) ----
+interface ReorderButtonProps {
+  readonly theme: ResolvedTheme; readonly direction: "up" | "down"; readonly label: string; readonly testID: string;
+  readonly disabled: boolean; readonly onPress: () => void;
+}
+function ReorderButton(props: ReorderButtonProps) {
+  const t = props.theme; const isDark = t.polarity === "dark"; const disabled = props.disabled;
+  return (
+    <View role="button" testID={props.testID} accessibilityLabel={props.label} accessibilityState={{ disabled }}
+      onPress={() => { if (!disabled) props.onPress(); }} onKeyDown={(e) => { if (!disabled) onActivateKey(e, () => props.onPress()); }}
+      hoverStyle={disabled ? { opacity: 0.35 } : { backgroundColor: parseColorToRgba(t.tokens.accent_vivid, isDark ? 0.16 : 0.1) }}
+      activeStyle={{ opacity: disabled ? 0.35 : 0.82 }} focusVisibleStyle={focusRing(t, -2)}
+      style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", opacity: disabled ? 0.35 : 1 }}>
+      <PreetIcon name={props.direction === "up" ? "chevron_up" : "chevron_down"} size={16} color={disabled ? t.tokens.ink_distant : t.tokens.ink_middle} />
+    </View>
+  );
+}
+
+function RefreshBanner(props: { readonly theme: ResolvedTheme; readonly allowAmbient: boolean; readonly onRetry: () => void; readonly testID: string }) {
+  const t = props.theme;
+  const isDark = t.polarity === "dark";
+  const s = createBrowseStyles(t, props.allowAmbient);
+  return (
+    <View testID={props.testID} style={{ flexDirection: "row", alignItems: "center", gap: 10, borderRadius: 12, borderWidth: 1, borderColor: parseColorToRgba(t.tokens.ink_active, isDark ? 0.1 : 0.08), backgroundColor: parseColorToRgba(t.tokens.ink_active, isDark ? 0.06 : 0.05), paddingLeft: 12, paddingRight: 10, paddingTop: 8, paddingBottom: 8 }}>
+      <Text style={{ flex: 1, fontSize: 13, color: t.tokens.ink_near }}>Couldn't refresh.</Text>
+      <View role="button" accessibilityLabel="Retry" onPress={() => props.onRetry()} onKeyDown={(e) => onActivateKey(e, () => props.onRetry())} {...s.accentButtonStates} focusVisibleStyle={focusRing(t)} style={{ minHeight: 44, justifyContent: "center", borderRadius: 9, backgroundColor: t.tokens.accent_vivid, paddingLeft: 14, paddingRight: 14, paddingTop: 6, paddingBottom: 6 }}>
+        <Text style={{ fontSize: 12, fontWeight: "700", color: t.tokens.on_accent }}>Retry</Text>
+      </View>
+    </View>
+  );
+}
+
+function SkeletonBar(props: { readonly width: number | `${number}%`; readonly height: number; readonly radius: number; readonly theme: ResolvedTheme }) {
+  const isDark = props.theme.polarity === "dark";
+  return <View style={{ width: props.width, height: props.height, borderRadius: props.radius, backgroundColor: parseColorToRgba(props.theme.tokens.ink_active, isDark ? 0.08 : 0.06) }} />;
 }
 
 export function CollectionDetailView(props: CollectionDetailViewProps) {
-  const {
-    theme: t,
-    allowAmbient,
-    detail,
-    loading,
-    error,
-    saved = false,
-    activeTrackId,
-    onBack,
-    onOpenCollection,
-    onPlayAll,
-    onPlayQueue,
-    onShuffle,
-    onToggleSave,
-    onToggleLike,
-    onAddToPlaylist,
-    onOpenArtist,
-    onPlayTrack,
-    onRetry,
-  } = props;
-  void onToggleLike;
-  void onAddToPlaylist;
-
+  const t = props.theme; const allow = props.allowAmbient; const s = createBrowseStyles(t, allow);
   const isDark = t.polarity === "dark";
-  const hasError = Boolean(error && error.trim().length > 0);
-  const isArtist = detail?.kind === "artist";
-  const tracks = detail?.tracks ?? [];
-  const totalCount = detail?.trackCount && detail.trackCount > 0 ? detail.trackCount : tracks.length;
-  const durationLabel = formatTotalDuration(tracks);
-
-  const subtleHoverBg = parseColorToRgba(t.tokens.ink_active, isDark ? 0.07 : 0.05);
-  const activeRowBg = parseColorToRgba(t.tokens.accent_vivid, isDark ? 0.13 : 0.09);
-  const pillSurface = parseColorToRgba(t.tokens.elevated, allowAmbient ? 0.42 : 0.92);
-  const pillHover = parseColorToRgba(t.tokens.elevated, allowAmbient ? 0.62 : 0.98);
-  const artworkShadow = `0 18px 42px ${parseColorToRgba(
-    isDark ? t.tokens.foundation : t.tokens.ink_active,
-    isDark ? 0.54 : 0.18,
-  )}`;
-
-  const backButton = (
-    <View
-      role="button"
-      testID="collection-back-button"
-      accessibilityLabel="Back"
-      onPress={onBack}
-      hoverStyle={{
-        backgroundColor: subtleHoverBg,
-      }}
-      activeStyle={{
-        opacity: 0.78,
-      }}
-      focusVisibleStyle={{
-        borderWidth: 1,
-        borderColor: t.tokens.focus,
-      }}
-      style={{
-        alignSelf: "flex-start",
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 6,
-        height: 32,
-        paddingLeft: 8,
-        paddingRight: 14,
-        borderRadius: 999,
-      }}
-    >
-      <BackChevronIcon size={16} color={t.tokens.ink_middle} />
-      <Text style={{ fontSize: 13, fontWeight: "500", color: t.tokens.ink_middle }}>
-        Back
-      </Text>
-    </View>
-  );
-
-  // Loading state (calm placeholder before data arrives)
-  if (loading && !detail) {
-    return (
-      <View testID="collection-detail-view" style={{ gap: 28, paddingTop: 4, paddingBottom: 32 }}>
-        {backButton}
-        <View style={{ flexDirection: "row", gap: 32, alignItems: "flex-end", flexWrap: "wrap" }}>
-          <View
-            style={{
-              width: 240,
-              height: 240,
-              borderRadius: 16,
-              backgroundColor: parseColorToRgba(t.tokens.surface, allowAmbient ? 0.36 : 0.9),
-            }}
-          />
-          <View style={{ flex: 1, minWidth: 220, gap: 14, paddingBottom: 8 }}>
-            <View
-              style={{
-                width: 68,
-                height: 12,
-                borderRadius: 6,
-                backgroundColor: parseColorToRgba(t.tokens.ink_distant, 0.22),
-              }}
-            />
-            <View
-              style={{
-                width: "72%",
-                height: 34,
-                borderRadius: 8,
-                backgroundColor: parseColorToRgba(t.tokens.ink_middle, 0.18),
-              }}
-            />
-            <View
-              style={{
-                width: "44%",
-                height: 16,
-                borderRadius: 6,
-                backgroundColor: parseColorToRgba(t.tokens.ink_distant, 0.18),
-              }}
-            />
-            <Text style={{ fontSize: 13, color: t.tokens.ink_distant, marginTop: 4 }}>
-              Loading songs…
-            </Text>
-          </View>
-        </View>
-
-        <View style={{ gap: 6 }}>
-          {[0, 1, 2, 3, 4].map(() => (
-            <View
-              style={{
-                height: 44,
-                borderRadius: 10,
-                paddingLeft: 12,
-                paddingRight: 12,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 16,
-                backgroundColor: parseColorToRgba(t.tokens.surface, allowAmbient ? 0.2 : 0.55),
-              }}
-            >
-              <View
-                style={{
-                  width: 18,
-                  height: 12,
-                  borderRadius: 4,
-                  backgroundColor: parseColorToRgba(t.tokens.ink_distant, 0.18),
-                }}
-              />
-              <View
-                style={{
-                  flex: 1,
-                  height: 13,
-                  borderRadius: 5,
-                  backgroundColor: parseColorToRgba(t.tokens.ink_distant, 0.14),
-                }}
-              />
-              <View
-                style={{
-                  width: 36,
-                  height: 12,
-                  borderRadius: 4,
-                  backgroundColor: parseColorToRgba(t.tokens.ink_distant, 0.14),
-                }}
-              />
-            </View>
-          ))}
-        </View>
-      </View>
-    );
-  }
-
-  // Error state (calm human copy, zero dev jargon)
-  if (hasError && !detail) {
-    return (
-      <View testID="collection-detail-view" style={{ gap: 28, paddingTop: 4, paddingBottom: 32 }}>
-        {backButton}
-        <View
-          style={{
-            maxWidth: 460,
-            paddingTop: 32,
-            paddingBottom: 32,
-            gap: 12,
-          }}
-        >
-          <Text style={{ fontSize: 22, fontWeight: "700", color: t.tokens.ink_active }}>
-            Unable to open this page
-          </Text>
-          <Text style={{ fontSize: 14, lineHeight: 21, color: t.tokens.ink_middle }}>
-            {sanitizeErrorMessage(error)}
-          </Text>
-          <View style={{ flexDirection: "row", gap: 10, marginTop: 8 }}>
-            {onRetry ? (
-              <View
-                role="button"
-                testID="collection-retry-button"
-                onPress={onRetry}
-                hoverStyle={{ opacity: 0.92 }}
-                activeStyle={{ opacity: 0.82 }}
-                focusVisibleStyle={{ borderWidth: 2, borderColor: t.tokens.focus }}
-                style={{
-                  height: 38,
-                  paddingLeft: 20,
-                  paddingRight: 20,
-                  borderRadius: 999,
-                  backgroundColor: t.tokens.accent_vivid,
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Text style={{ fontSize: 13, fontWeight: "600", color: t.tokens.on_accent }}>
-                  Try again
-                </Text>
-              </View>
-            ) : null}
-            <View
-              role="button"
-              onPress={onBack}
-              hoverStyle={{ backgroundColor: pillHover }}
-              activeStyle={{ opacity: 0.82 }}
-              focusVisibleStyle={{ borderWidth: 1, borderColor: t.tokens.focus }}
-              style={{
-                height: 38,
-                paddingLeft: 18,
-                paddingRight: 18,
-                borderRadius: 999,
-                borderWidth: 1,
-                borderColor: t.tokens.border,
-                backgroundColor: pillSurface,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <Text style={{ fontSize: 13, fontWeight: "600", color: t.tokens.ink_active }}>
-                Go back
-              </Text>
-            </View>
-          </View>
-        </View>
-      </View>
-    );
-  }
-
-  // Missing / empty detail state
-  if (!detail) {
-    return (
-      <View testID="collection-detail-view" style={{ gap: 28, paddingTop: 4, paddingBottom: 32 }}>
-        {backButton}
-        <View style={{ maxWidth: 420, paddingTop: 32, paddingBottom: 32, gap: 8 }}>
-          <Text style={{ fontSize: 22, fontWeight: "700", color: t.tokens.ink_active }}>
-            Nothing to show here
-          </Text>
-          <Text style={{ fontSize: 14, lineHeight: 21, color: t.tokens.ink_middle }}>
-            This item isn't available anymore. Head back to discover more music.
-          </Text>
-        </View>
-      </View>
-    );
-  }
-
-  const artistLabel = detail.artistName || (detail.kind === "album" ? detail.subtitle : undefined);
-  const metadataParts: string[] = [];
-  if (detail.kind !== "artist" && detail.year) {
-    metadataParts.push(String(detail.year));
-  }
-  if (totalCount > 0) {
-    metadataParts.push(formatTrackCount(totalCount, detail.kind));
-  }
-  if (durationLabel) {
-    metadataParts.push(durationLabel);
-  }
-  const metadataLine = metadataParts.join(" · ");
-  const hasSecondarySubtitle = Boolean(
-    detail.subtitle && detail.subtitle.trim() !== (artistLabel ?? "").trim(),
-  );
-  const safeThumbnailUrl = (detail.thumbnailUrl ?? "").trim();
+  const glassBg = parseColorToRgba(t.tokens.ink_active, isDark ? 0.06 : 0.05);
+  const glassSubtleBg = parseColorToRgba(t.tokens.ink_active, isDark ? 0.04 : 0.03);
+  const glassBorder = parseColorToRgba(t.tokens.ink_active, isDark ? 0.1 : 0.08);
+  const selectMode = signal(false); const selectedIds = signal<string[]>([]); const sortMode = signal<CollectionSortMode>("default");
+  const filterQuery = signal(""); const reorderAnnouncement = signal(""); let lastBrowseId = "";
+  effect(() => { const id = detailBrowseId(props.detail); if (id === lastBrowseId) return; lastBrowseId = id; selectMode.set(false); selectedIds.set([]); sortMode.set("default"); filterQuery.set(""); });
+  let cachedDetailRef: CollectionDetail | null | undefined; let cachedAllTracks: Track[] = [];
+  let cachedLikedRef: readonly string[] | null = null; let cachedLikedSet: ReadonlySet<string> = EMPTY_SET;
+  let cachedVisKey: { all: Track[]; q: string; m: CollectionSortMode } | null = null; let cachedVis: Track[] = [];
+  const allTracks = (): Track[] => { if (props.detail === cachedDetailRef) return cachedAllTracks; cachedDetailRef = props.detail; cachedAllTracks = detailTracks(props.detail); return cachedAllTracks; };
+  const likedSet = (): ReadonlySet<string> => { const r = props.likedIds; if (!Array.isArray(r)) return EMPTY_SET; if (r === cachedLikedRef) return cachedLikedSet; cachedLikedRef = r; cachedLikedSet = new Set(r.filter((id): id is string => typeof id === "string" && id.trim().length > 0)); return cachedLikedSet; };
+  const visibleTracks = (): Track[] => { const all = allTracks(); const q = filterQuery(); const m = sortMode(); if (cachedVisKey && cachedVisKey.all === all && cachedVisKey.q === q && cachedVisKey.m === m) return cachedVis; cachedVisKey = { all, q, m }; cachedVis = sortTracksPure(filterTracksPure(all, q), m); return cachedVis; };
+  const expanded = () => props.mode === "expanded"; const podcast = () => isPodcastCollection(props.detail); const artSize = () => (expanded() ? 196 : 148);
+  const hasTracks = () => allTracks().length > 0; const selected = (): string[] => intersectSelectedIds(selectedIds(), allTracks());
+  const selectedSet = (): ReadonlySet<string> => { const ids = selected(); return ids.length === 0 ? EMPTY_SET : new Set(ids); };
+  const selectedTracks = (): Track[] => { const set = selectedSet(); return set.size === 0 ? [] : allTracks().filter((tr) => set.has(tr.videoId)); };
+  const errorPresent = () => cleanText(props.error).length > 0; const hasDetail = () => Boolean(props.detail) && typeof props.detail === "object";
+  const showLoading = () => props.loading && !hasDetail() && !errorPresent(); const blockingError = () => errorPresent() && !hasDetail();
+  const inlineError = () => errorPresent() && hasDetail(); const showMissing = () => !props.loading && !errorPresent() && !hasDetail(); const hasSelection = () => selected().length > 0;
+  const toggleSelected = (track: Track) => { const id = cleanText(track?.videoId); if (!id) return; const ids = selected(); selectedIds.set(ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]); };
+  const toggleSelectMode = () => { const next = !selectMode(); selectMode.set(next); if (!next) selectedIds.set([]); };
+  const playAll = () => { const tracks = visibleTracks(); if (tracks.length > 0) props.onPlayAll(tracks, 0); };
+  const shufflePlay = () => { const tracks = visibleTracks(); if (tracks.length > 0) props.onPlayAll(shuffleTracksPure(tracks), 0); };
+  const playSelected = () => { const tracks = selectedTracks(); if (tracks.length > 0) props.onPlayAll(tracks, 0); };
+  const queueSelected = () => { for (const tr of selectedTracks()) props.onAddToQueue(tr); };
+  const likeSelected = () => { for (const tr of selectedTracks()) if (!likedSet().has(tr.videoId)) props.onToggleLike(tr); };
+  const selectAll = () => selectedIds.set(visibleTracks().map((tr) => tr.videoId));
+  const clearSelected = () => selectedIds.set([]);
+  const cycleSort = () => { const index = SORT_CYCLE.indexOf(sortMode()); sortMode.set(SORT_CYCLE[(index + 1) % SORT_CYCLE.length] ?? "default"); };
+  const startRadio = () => props.onStartRadio?.(allTracks());
+  const toggleSave = () => { const ref = props.detail?.ref; if (ref) props.onToggleSave?.(ref); };
+  const downloadDetail = () => { if (props.detail) props.onDownload?.(props.detail); };
+  const reorderHandlerPresent = (): boolean => typeof props.onReorderTrack === "function";
+  const reorderActive = (): boolean => reorderHandlerPresent() && sortMode() === "default" && filterQuery().trim().length === 0;
+  const reorderBlocked = (): boolean => reorderHandlerPresent() && (sortMode() !== "default" || filterQuery().trim().length > 0);
+  const playTrack = (tr: Track) => { props.onPlayTrack(tr, visibleTracks()); reorderAnnouncement.set(`Playing ${trackTitle(tr)}`); };
+  const toggleLike = (tr: Track) => { const liked = likedSet().has(tr.videoId); props.onToggleLike(tr); reorderAnnouncement.set(liked ? `Unliked ${trackTitle(tr)}` : `Liked ${trackTitle(tr)}`); }; const playNext = (tr: Track) => { props.onPlayNext(tr); reorderAnnouncement.set(`Playing ${trackTitle(tr)} next`); };
+  const reorderTrack = (from: number, direction: "up" | "down") => {
+    const length = visibleTracks().length;
+    if (!canMoveTrack(from, length, direction)) return;
+    const to = direction === "up" ? from - 1 : from + 1; const moved = visibleTracks()[from];
+    props.onReorderTrack?.(from, to);
+    if (moved) reorderAnnouncement.set(`Moved ${trackTitle(moved)} to position ${to + 1}`);
+  };
 
   return (
-    <View testID="collection-detail-view" style={{ gap: 28, paddingTop: 4, paddingBottom: 36 }}>
-      {backButton}
-
-      {/* Header */}
-      <View
-        testID="collection-header"
-        style={{
-          flexDirection: "row",
-          gap: 32,
-          alignItems: "flex-end",
-          flexWrap: "wrap",
-        }}
-      >
-        {safeThumbnailUrl ? (
-          <Image
-            src={safeThumbnailUrl}
-            accessibilityLabel={detail.title}
-            style={{
-              width: 240,
-              height: 240,
-              borderRadius: isArtist ? 120 : 16,
-              objectFit: "cover",
-              boxShadow: artworkShadow,
-            }}
-          />
-        ) : (
-          <View
-            style={{
-              width: 240,
-              height: 240,
-              borderRadius: isArtist ? 120 : 16,
-              backgroundColor: parseColorToRgba(t.tokens.ambient_primary, 0.36),
-              borderWidth: 1,
-              borderColor: parseColorToRgba(t.tokens.ink_active, isDark ? 0.08 : 0.06),
-              alignItems: "center",
-              justifyContent: "center",
-              boxShadow: artworkShadow,
-            }}
-          >
-            <Text style={{ fontSize: 56, fontWeight: "700", color: t.tokens.ink_active }}>
-              {detail.title.trim().slice(0, 1).toUpperCase() || "♪"}
-            </Text>
-          </View>
-        )}
-
-        <View style={{ flex: 1, minWidth: 260, gap: 10, paddingBottom: 4 }}>
-          <Text
-            style={{
-              fontSize: 11,
-              fontWeight: "700",
-              letterSpacing: 1.4,
-              color: t.tokens.ink_distant,
-            }}
-          >
-            {formatKindLabel(detail.kind)}
-          </Text>
-
-          <Text
-            style={{
-              fontSize: 34,
-              fontWeight: "800",
-              lineHeight: 40,
-              letterSpacing: -0.6,
-              color: t.tokens.ink_active,
-              numberOfLines: 2,
-              textOverflow: "ellipsis",
-            }}
-          >
-            {detail.title}
-          </Text>
-
-          {artistLabel ? (
-            (onOpenArtist || onOpenCollection) && !isArtist ? (
-              <View
-                role="button"
-                testID="collection-artist-link"
-                onPress={() => {
-                  if (onOpenArtist) {
-                    onOpenArtist(artistLabel, detail.artistId);
-                  } else if (onOpenCollection && detail.artistId) {
-                    onOpenCollection(detail.artistId, "artist");
-                  }
-                }}
-                hoverStyle={{ opacity: 0.78 }}
-                activeStyle={{ opacity: 0.64 }}
-                focusVisibleStyle={{ borderWidth: 1, borderColor: t.tokens.focus, borderRadius: 4 }}
-                style={{ alignSelf: "flex-start" }}
-              >
-                <Text style={{ fontSize: 17, fontWeight: "600", color: t.tokens.accent_vivid }}>
-                  {artistLabel}
-                </Text>
-              </View>
-            ) : (
-              <Text style={{ fontSize: 17, fontWeight: "600", color: t.tokens.ink_near }}>
-                {artistLabel}
-              </Text>
-            )
-          ) : null}
-
-          {metadataLine || hasSecondarySubtitle ? (
-            <Text
-              style={{
-                fontSize: 13,
-                fontWeight: "500",
-                color: t.tokens.ink_middle,
-                numberOfLines: 1,
-                textOverflow: "ellipsis",
-              }}
-            >
-              {hasSecondarySubtitle && metadataLine
-                ? `${detail.subtitle} · ${metadataLine}`
-                : metadataLine || detail.subtitle}
-            </Text>
-          ) : null}
-
-          {detail.description && detail.description.trim().length > 0 ? (
-            <Text
-              style={{
-                fontSize: 13,
-                lineHeight: 19,
-                color: t.tokens.ink_distant,
-                maxWidth: 560,
-                numberOfLines: 2,
-                textOverflow: "ellipsis",
-              }}
-            >
-              {detail.description.trim()}
-            </Text>
-          ) : null}
-
-          {/* Action Row */}
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 10,
-              marginTop: 8,
-              flexWrap: "wrap",
-            }}
-          >
-            <View
-              role="button"
-              testID="collection-play-button"
-              onPress={() => {
-                if (tracks.length === 0) return;
-                if (onPlayAll) {
-                  onPlayAll(detail);
-                } else if (onPlayQueue) {
-                  onPlayQueue(tracks, 0);
-                } else {
-                  onPlayTrack(tracks[0], 0);
-                }
-              }}
-              hoverStyle={tracks.length > 0 ? { opacity: 0.9 } : undefined}
-              activeStyle={tracks.length > 0 ? { opacity: 0.8 } : undefined}
-              focusVisibleStyle={{ borderWidth: 2, borderColor: t.tokens.focus }}
-              style={{
-                height: 40,
-                paddingLeft: 20,
-                paddingRight: 22,
-                borderRadius: 999,
-                backgroundColor: t.tokens.accent_vivid,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 8,
-                opacity: tracks.length > 0 ? 1 : 0.45,
-              }}
-            >
-              <PreetIcon name="play" size={16} color={t.tokens.on_accent} filled />
-              <Text style={{ fontSize: 14, fontWeight: "700", color: t.tokens.on_accent }}>
-                Play
-              </Text>
-            </View>
-
-            {onShuffle ? (
-              <View
-                role="button"
-                testID="collection-shuffle-button"
-                onPress={() => {
-                  if (tracks.length === 0) return;
-                  onShuffle(detail);
-                }}
-                hoverStyle={tracks.length > 0 ? { backgroundColor: pillHover } : undefined}
-                activeStyle={tracks.length > 0 ? { opacity: 0.82 } : undefined}
-                focusVisibleStyle={{ borderWidth: 1, borderColor: t.tokens.focus }}
-                style={{
-                  height: 40,
-                  paddingLeft: 16,
-                  paddingRight: 18,
-                  borderRadius: 999,
-                  borderWidth: 1,
-                  borderColor: parseColorToRgba(t.tokens.ink_active, isDark ? 0.14 : 0.12),
-                  backgroundColor: pillSurface,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 8,
-                  opacity: tracks.length > 0 ? 1 : 0.45,
-                }}
-              >
-                <PreetIcon name="shuffle" size={15} color={t.tokens.ink_active} />
-                <Text style={{ fontSize: 13, fontWeight: "600", color: t.tokens.ink_active }}>
-                  Shuffle
-                </Text>
-              </View>
-            ) : null}
-
-            {onToggleSave ? (
-              <View
-                role="button"
-                testID="collection-save-button"
-                accessibilityLabel={saved ? "Saved to library" : "Save to library"}
-                onPress={() => onToggleSave(detail, !saved)}
-                hoverStyle={{
-                  backgroundColor: saved
-                    ? parseColorToRgba(t.tokens.accent_vivid, isDark ? 0.22 : 0.15)
-                    : pillHover,
-                }}
-                activeStyle={{ opacity: 0.8 }}
-                focusVisibleStyle={{ borderWidth: 1, borderColor: t.tokens.focus }}
-                style={{
-                  height: 40,
-                  paddingLeft: 16,
-                  paddingRight: 18,
-                  borderRadius: 999,
-                  borderWidth: 1,
-                  borderColor: saved
-                    ? parseColorToRgba(t.tokens.accent_vivid, 0.48)
-                    : parseColorToRgba(t.tokens.ink_active, isDark ? 0.14 : 0.12),
-                  backgroundColor: saved
-                    ? parseColorToRgba(t.tokens.accent_vivid, isDark ? 0.16 : 0.10)
-                    : pillSurface,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 7,
-                }}
-              >
-                {saved ? (
-                  <PreetIcon name="check" size={15} color={t.tokens.accent_vivid} />
-                ) : (
-                  <HeartIcon size={15} color={t.tokens.ink_active} />
-                )}
-                <Text
-                  style={{
-                    fontSize: 13,
-                    fontWeight: "600",
-                    color: saved ? t.tokens.accent_vivid : t.tokens.ink_active,
-                  }}
-                >
-                  {saved ? "Saved" : "Save"}
-                </Text>
-              </View>
-            ) : null}
-          </View>
+    <Scroll testID="collection-view" style={{ flex: 1, backgroundColor: "transparent" }}>
+      <View style={{ paddingLeft: browseInset(props.mode), paddingRight: browseInset(props.mode), paddingTop: 14, paddingBottom: Math.max(browseBottomClearance(props.mode), props.mode === "compact" ? 216 : 188), gap: 14 }}>
+        <View role="button" testID="collection-back" accessibilityLabel="Back" onPress={() => props.onBack()} onKeyDown={(e) => onActivateKey(e, () => props.onBack())} {...s.interactiveStates} focusVisibleStyle={focusRing(t)}
+          style={{ alignSelf: "flex-start", minHeight: 44, flexDirection: "row", alignItems: "center", gap: 6, borderRadius: 999, borderWidth: 1, borderColor: glassBorder, backgroundColor: glassBg, paddingLeft: 12, paddingRight: 16, paddingTop: 8, paddingBottom: 8 }}>
+          <BrowseIcon name="back" size={14} color={t.tokens.ink_middle} />
+          <Text style={{ fontSize: 13, fontWeight: "600", color: t.tokens.ink_near, numberOfLines: 1 }}>Back</Text>
         </View>
-      </View>
 
-      {/* Non-blocking inline error banner if a refresh failed while showing cached detail */}
-      {hasError ? (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 12,
-            borderRadius: 12,
-            paddingLeft: 14,
-            paddingRight: 14,
-            paddingTop: 10,
-            paddingBottom: 10,
-            backgroundColor: parseColorToRgba(t.tokens.destructive, isDark ? 0.14 : 0.08),
-          }}
-        >
-          <Text style={{ flex: 1, fontSize: 13, color: t.tokens.destructive }}>
-            {sanitizeErrorMessage(error)}
-          </Text>
-          {onRetry ? (
-            <View
-              role="button"
-              onPress={onRetry}
-              hoverStyle={{ opacity: 0.8 }}
-              activeStyle={{ opacity: 0.65 }}
-              style={{
-                paddingLeft: 10,
-                paddingRight: 10,
-                paddingTop: 4,
-                paddingBottom: 4,
-                borderRadius: 8,
-              }}
-            >
-              <Text style={{ fontSize: 12, fontWeight: "600", color: t.tokens.ink_active }}>
-                Retry
-              </Text>
+        <If when={showLoading()}>
+          <View testID="collection-skeleton" style={{ gap: 16 }}>
+            <View style={{ flexDirection: "row", gap: 24, alignItems: "flex-start" }}>
+              <View style={{ width: artSize(), height: artSize(), borderRadius: 16, backgroundColor: glassBg }} />
+              <View style={{ flex: 1, gap: 10, paddingTop: 8 }}>
+                <SkeletonBar theme={t} width="40%" height={12} radius={6} /><SkeletonBar theme={t} width="70%" height={30} radius={8} />
+                <SkeletonBar theme={t} width="40%" height={14} radius={6} /><SkeletonBar theme={t} width="24%" height={12} radius={6} />
+              </View>
             </View>
-          ) : null}
-        </View>
-      ) : null}
-
-      {/* Tracklist (zero blur inside rows) */}
-      <View testID="collection-tracklist" style={{ gap: 2 }}>
-        {isArtist && tracks.length > 0 ? (
-          <Text
-            style={{
-              fontSize: 18,
-              fontWeight: "700",
-              color: t.tokens.ink_active,
-              marginBottom: 8,
-              paddingLeft: 12,
-            }}
-          >
-            Top songs
-          </Text>
-        ) : null}
-
-        {tracks.length === 0 ? (
-          <View
-            style={{
-              paddingTop: 28,
-              paddingBottom: 28,
-              paddingLeft: 12,
-              paddingRight: 12,
-              gap: 6,
-            }}
-          >
-            <Text style={{ fontSize: 15, fontWeight: "600", color: t.tokens.ink_near }}>
-              No songs listed yet
-            </Text>
-            <Text style={{ fontSize: 13, color: t.tokens.ink_distant }}>
-              Songs will appear here as soon as they're available.
-            </Text>
+            <BrowseSkeleton theme={t} allowAmbient={allow} rows={5} />
           </View>
-        ) : (
-          tracks.map((track, index) => {
-            const isCurrent = isActiveTrack(track, activeTrackId);
-            const trackNum = track.trackNumber && track.trackNumber > 0 ? track.trackNumber : index + 1;
-            const durationText =
-              track.durationText && track.durationText.trim().length > 0
-                ? track.durationText.trim()
-                : formatDurationMs(track.durationMs ?? 0);
-            const showSubtitle =
-              detail.kind === "playlist" ||
-              detail.kind === "artist" ||
-              Boolean(track.artist && artistLabel && track.artist.trim() !== artistLabel.trim());
+        </If>
 
-            return (
-              <View
-                role="button"
-                testID={`collection-track-row-${index}`}
-                accessibilityLabel={
-                  track.artist ? `Play ${track.title} by ${track.artist}` : `Play ${track.title}`
-                }
-                onPress={() => onPlayTrack(track, index)}
-                hoverStyle={{
-                  backgroundColor: isCurrent ? activeRowBg : subtleHoverBg,
-                }}
-                activeStyle={{
-                  opacity: 0.82,
-                }}
-                focusVisibleStyle={{
-                  borderWidth: 1,
-                  borderColor: t.tokens.focus,
-                }}
-                style={{
-                  minHeight: 44,
-                  borderRadius: 10,
-                  paddingLeft: 12,
-                  paddingRight: 14,
-                  paddingTop: 8,
-                  paddingBottom: 8,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 14,
-                  backgroundColor: isCurrent ? activeRowBg : "transparent",
-                }}
-              >
-                <View
-                  style={{
-                    width: 28,
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  {isCurrent ? (
-                    <PreetIcon name="play" size={13} color={t.tokens.accent_vivid} filled />
-                  ) : (
-                    <Text
-                      style={{
-                        fontSize: 13,
-                        fontWeight: "500",
-                        color: t.tokens.ink_distant,
-                      }}
-                    >
-                      {trackNum}
-                    </Text>
-                  )}
+        <If when={blockingError()}>
+          <BrowseState theme={t} allowAmbient={allow} kind="error" title="Couldn't refresh." message="Check your connection and try again." actionLabel="Retry" onAction={props.onRetry} testID="collection-error-state" />
+        </If>
+        <If when={showMissing()}>
+          <BrowseState theme={t} allowAmbient={allow} kind="empty" title="Nothing here yet" message="Go back and choose a collection to open." actionLabel="Back" onAction={props.onBack} testID="collection-empty-state" />
+        </If>
+        <If when={inlineError()}>
+          <RefreshBanner theme={t} allowAmbient={allow} onRetry={props.onRetry} testID="collection-refresh-error" />
+        </If>
+
+        <If when={hasDetail()}>
+          <View testID="collection-detail" style={{ gap: 16 }}>
+            <View style={{ flexDirection: "row", gap: 20, alignItems: "flex-start" }}>
+              <If when={Boolean(detailCover(props.detail))} else={
+                <View style={{ width: artSize(), height: artSize(), borderRadius: 16, borderWidth: 1, borderColor: glassBorder, backgroundColor: glassBg, alignItems: "center", justifyContent: "center" }}>
+                  <PreetIcon name="library" size={expanded() ? 46 : 36} color={t.tokens.ink_distant} />
+                </View>
+              }>
+                <Image src={detailCover(props.detail)} accessibilityLabel={detailTitle(props.detail)}
+                  style={{ width: artSize(), height: artSize(), borderRadius: 16, borderWidth: 1, borderColor: glassBorder, objectFit: "cover", backgroundColor: glassSubtleBg }} />
+              </If>
+
+              <View style={{ flex: 1, minWidth: 0, gap: 4, paddingTop: 4 }}>
+                <Text style={{ fontSize: 11, fontWeight: "700", letterSpacing: 1.2, color: t.tokens.ink_distant, numberOfLines: 1 }}>{inferCollectionEyebrow(props.detail)}</Text>
+                <Text style={{ fontSize: expanded() ? 32 : 24, lineHeight: expanded() ? 38 : 30, fontWeight: "800", letterSpacing: -0.6, color: t.tokens.ink_active, numberOfLines: 2, textOverflow: "ellipsis" }}>{detailTitle(props.detail)}</Text>
+                <If when={Boolean(detailMetaLine(props.detail))}><Text style={{ fontSize: 14, color: t.tokens.ink_middle, fontVariant: ["tabular-nums"], numberOfLines: 1, textOverflow: "ellipsis" }}>{detailMetaLine(props.detail)}</Text></If>
+                <If when={Boolean(computeTotalDurationText(allTracks()))}><Text style={{ fontSize: 13, color: t.tokens.ink_distant, fontVariant: ["tabular-nums"], numberOfLines: 1 }}>{computeTotalDurationText(allTracks())}</Text></If>
+                <If when={Boolean(detailDescription(props.detail))}><Text style={{ fontSize: 13, color: t.tokens.ink_distant, numberOfLines: 3, textOverflow: "ellipsis" }}>{detailDescription(props.detail)}</Text></If>
+
+                <View testID="collection-actions" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 6 }}>
+                  <Pill theme={t} allowAmbient={allow} label="Play" icon="play" variant="primary" testID="collection-play-all" disabled={visibleTracks().length === 0} onPress={playAll} />
+                  <Pill theme={t} allowAmbient={allow} label="Shuffle" icon="shuffle" testID="collection-shuffle" disabled={visibleTracks().length === 0} onPress={shufflePlay} />
+                  <Pill theme={t} allowAmbient={allow} label={selectMode() ? "Done" : "Select"} icon="select" variant={selectMode() ? "active" : "secondary"} testID="collection-select-toggle" onPress={toggleSelectMode} />
+                  <If when={typeof props.onStartRadio === "function"}>
+                    <Pill theme={t} allowAmbient={allow} label="Radio" icon="radio" testID="collection-radio" onPress={startRadio} />
+                  </If>
+                  <If when={typeof props.onToggleSave === "function"}>
+                    <Pill theme={t} allowAmbient={allow} label={props.isSaved ? "Remove from library" : "Save to library"} icon={props.isSaved ? "bookmark_filled" : "bookmark"} variant={props.isSaved ? "active" : "secondary"} testID="collection-save-toggle" onPress={toggleSave} />
+                  </If>
+                  <If when={typeof props.onDownload === "function"}>
+                    <Pill theme={t} allowAmbient={allow} label="Download" icon="download" testID="collection-download" onPress={downloadDetail} />
+                  </If>
+                  <If when={typeof props.onExportPlaylist === "function"}><Pill theme={t} allowAmbient={allow} label="Export M3U8" icon="download" testID="collection-export-m3u8" onPress={() => props.onExportPlaylist?.("m3u8")} />
+                    <Pill theme={t} allowAmbient={allow} label="Export JSON" icon="download" testID="collection-export-json" onPress={() => props.onExportPlaylist?.("json")} />
+                  </If>
                 </View>
 
-                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                  <Text
-                    style={{
-                      fontSize: 14,
-                      fontWeight: isCurrent ? "700" : "500",
-                      color: isCurrent ? t.tokens.accent_vivid : t.tokens.ink_active,
-                      numberOfLines: 1,
-                      textOverflow: "ellipsis",
-                    }}
-                  >
-                    {track.title}
-                  </Text>
-                  {showSubtitle && (track.artist || track.album) ? (
-                    <Text
-                      style={{
-                        fontSize: 12,
-                        color: t.tokens.ink_middle,
-                        numberOfLines: 1,
-                        textOverflow: "ellipsis",
-                      }}
-                    >
-                      {[track.artist, detail.kind === "playlist" ? track.album : undefined]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </Text>
-                  ) : null}
-                </View>
+                <If when={selectMode()}>
+                  <View testID="collection-batch-bar" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, borderRadius: 12, borderWidth: 1, borderColor: glassBorder, backgroundColor: glassBg, paddingLeft: 12, paddingRight: 12, paddingTop: 10, paddingBottom: 10, marginTop: 4 }}>
+                    <Text style={{ fontSize: 13, fontWeight: "700", color: t.tokens.ink_active, fontVariant: ["tabular-nums"], numberOfLines: 1 }}>{`${selected().length} selected`}</Text>
+                    <Pill theme={t} allowAmbient={allow} label="Play selected" icon="play" testID="collection-batch-play" disabled={!hasSelection()} onPress={playSelected} />
+                    <Pill theme={t} allowAmbient={allow} label="Add to queue" icon="queue" testID="collection-batch-queue" disabled={!hasSelection()} onPress={queueSelected} />
+                    <Pill theme={t} allowAmbient={allow} label="Like selected" icon="heart" testID="collection-batch-like" disabled={!hasSelection()} onPress={likeSelected} />
+                    <Pill theme={t} allowAmbient={allow} label="Select all" icon="check" testID="collection-batch-select-all" onPress={selectAll} />
+                    <Pill theme={t} allowAmbient={allow} label="Clear" icon="close" testID="collection-batch-clear" onPress={clearSelected} />
+                  </View>
+                </If>
 
-                {durationText ? (
-                  <Text
-                    style={{
-                      fontSize: 12,
-                      fontWeight: "500",
-                      color: isCurrent ? t.tokens.accent_vivid : t.tokens.ink_distant,
-                    }}
-                  >
-                    {durationText}
-                  </Text>
-                ) : null}
+                <If when={hasTracks()}>
+                  <View testID="collection-toolbar" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 2 }}>
+                    <Pill theme={t} allowAmbient={allow} label={SORT_LABELS[sortMode()] ?? "Sort"} icon="sort" testID="collection-sort" onPress={cycleSort} />
+                    <InlineFilterInput theme={t} allowAmbient={allow} value={filterQuery()} placeholder="Find in this list" onChange={(value) => filterQuery.set(value)} onClear={() => filterQuery.set("")} testID="collection-filter" />
+                  </View>
+                </If>
               </View>
-            );
-          })
-        )}
+            </View>
+
+            <View testID="collection-divider" style={{ height: 1, backgroundColor: glassBorder }} />
+            <View testID="collection-tracklist" style={{ gap: 4 }}>
+              <If when={hasTracks() && reorderBlocked()}><Text testID="collection-reorder-hint" style={{ fontSize: 12, color: t.tokens.ink_distant, paddingBottom: 4 }}>Clear sort and filter to reorder tracks.</Text></If>
+              <If when={reorderAnnouncement().length > 0}><Text testID="collection-reorder-announcement" accessibilityLiveRegion="polite" style={{ fontSize: 12, color: t.tokens.ink_distant }}>{reorderAnnouncement()}</Text></If>
+              <If when={hasTracks()} else={<EmptyHint theme={t} text="No tracks here." />}>
+                <If when={visibleTracks().length > 0} else={
+                  <View testID="collection-no-matches" style={{ alignItems: "flex-start", gap: 10, paddingTop: 8 }}>
+                    <Text style={{ fontSize: 13, color: t.tokens.ink_distant }}>No matching tracks</Text>
+                    <Pill theme={t} allowAmbient={allow} label="Clear filter" icon="close" testID="collection-clear-filter" onPress={() => filterQuery.set("")} />
+                  </View>
+                }>
+                  <Each of={visibleTracks()} key={trackRowKey}>
+                    {(track, index) => {
+                      const isCurrentRow = () => Boolean(props.activeTrackId) && props.activeTrackId === track().videoId;
+                      const clearBg = parseColorToRgba(t.tokens.foundation, 0);
+                      return (
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 2, borderRadius: 12, paddingRight: 4, borderWidth: 1, borderColor: isCurrentRow() ? parseColorToRgba(t.tokens.accent_vivid, s.isDark ? 0.34 : 0.26) : clearBg, borderLeftWidth: 3, borderLeftColor: isCurrentRow() ? t.tokens.accent_vivid : clearBg, backgroundColor: isCurrentRow() ? s.rowCurrentBg : clearBg }}>
+                        <If when={reorderActive()}>
+                          <View testID={`track-row-reorder-handle-${track().videoId}`} accessibilityLabel={`Reorder ${trackTitle(track())}`}
+                            onKeyDown={(e: { key?: string; altKey?: boolean; preventDefault?: () => void }) => { if (!e?.altKey) return; if (e.key === "ArrowUp") { e.preventDefault?.(); reorderTrack(index(), "up"); } else if (e.key === "ArrowDown") { e.preventDefault?.(); reorderTrack(index(), "down"); } }}
+                            style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}>
+                            <PreetIcon name="sliders" size={14} color={t.tokens.ink_distant} />
+                          </View>
+                          <ReorderButton theme={t} direction="up" testID={`track-row-move-up-${track().videoId}`} label={`Move ${trackTitle(track())} up`}
+                            disabled={!canMoveTrack(index(), visibleTracks().length, "up")} onPress={() => reorderTrack(index(), "up")} />
+                          <ReorderButton theme={t} direction="down" testID={`track-row-move-down-${track().videoId}`} label={`Move ${trackTitle(track())} down`}
+                            disabled={!canMoveTrack(index(), visibleTracks().length, "down")} onPress={() => reorderTrack(index(), "down")} />
+                        </If>
+                        <If when={selectMode()}>
+                          <RowAction theme={t} testID={`track-row-select-${track().videoId}`} icon={selectedSet().has(track().videoId) ? "check" : "select"}
+                            iconColor={selectedSet().has(track().videoId) ? t.tokens.accent_vivid : t.tokens.ink_middle}
+                            label={selectedSet().has(track().videoId) ? `Deselect ${trackTitle(track())}` : `Select ${trackTitle(track())}`}
+                            selected={selectedSet().has(track().videoId)} onPress={() => toggleSelected(track())} />
+                        </If>
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <TrackRow theme={t} allowAmbient={allow} track={track()} showAlbumColumn={expanded() && !podcast()} showIndex={index() + 1}
+                            selected={selectedSet().has(track().videoId)} isCurrent={isCurrentRow()}
+                            isLiked={likedSet().has(track().videoId)} onPlay={(picked) => playTrack(picked)} />
+                        </View>
+                        <RowAction theme={t} testID={`track-row-like-${track().videoId}`} icon={likedSet().has(track().videoId) ? "heart_filled" : "heart"}
+                          iconColor={likedSet().has(track().videoId) ? t.tokens.accent_vivid : t.tokens.ink_middle}
+                          label={likedSet().has(track().videoId) ? `Unlike ${trackTitle(track())}` : `Like ${trackTitle(track())}`}
+                          selected={likedSet().has(track().videoId)} onPress={() => toggleLike(track())} />
+                        <RowAction theme={t} testID={`track-row-queue-${track().videoId}`} icon="queue" label={`Add ${trackTitle(track())} to queue`} onPress={() => playNext(track())} />
+                      </View>
+                      );
+                    }}
+                  </Each>
+                </If>
+              </If>
+            </View>
+          </View>
+        </If>
       </View>
-    </View>
+    </Scroll>
   );
 }

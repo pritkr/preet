@@ -1,21 +1,45 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   ONE_MIB_BYTES,
+  PERSONALIZED_FEED_BROWSE_IDS,
   authGatedMessage,
+  clearPersonalizedCaches,
   fetchExploreYouTubeMusic,
+  fetchLibraryPlaylistsRaw,
+  fetchLikedSongsRaw,
+  fetchPersonalizedHome,
+  fetchSearchSuggestions,
   fetchStreamInfo,
+  fetchSubscriptionsFeed,
   fetchSyncedLyrics,
   fetchUpNextQueue,
+  fetchWatchHistory,
+  fetchWatchLater,
+  getActiveOnBehalfOfUser,
+  getInnerTubeTransport,
+  getPersonalizedFeedCache,
+  getPersonalizedFeedStatus,
   isOneMibGateError,
+  mergeExploreSectionsWithLocal,
+  mergePlaylistsWithLocal,
+  mergeTracksWithLocal,
   parseLrcToLines,
   redactSensitive,
   searchYouTubeMusic,
+  setActiveOnBehalfOfUser,
+  setInnerTubeTransport,
+  setRemoteLikeStatus,
+  syncPersonalizedFeeds,
 } from "./ytmusic_live";
+import type { InnerTubeTransport } from "./ytmusic_live";
 
 const originalFetch = globalThis.fetch;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  setInnerTubeTransport(null);
+  setActiveOnBehalfOfUser(null);
+  clearPersonalizedCaches();
 });
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -1010,5 +1034,1275 @@ describe("DS-8 audit regressions", () => {
     expect(res.error).toContain("IOS: UNPLAYABLE");
     expect(res.error).toContain("Video unavailable");
     expect(res.error).not.toContain("VISIONOS: no playable audio URL");
+  });
+});
+
+describe("injectable InnerTube transport", () => {
+  const likedSongsFixture = {
+    contents: {
+      twoColumnBrowseResultsRenderer: {
+        tabs: [
+          {
+            tabRenderer: {
+              content: {
+                sectionListRenderer: {
+                  contents: [
+                    {
+                      musicShelfRenderer: {
+                        contents: [
+                          {
+                            musicResponsiveListItemRenderer: {
+                              playlistItemData: { videoId: "BddP6PYo2gs" },
+                              flexColumns: [
+                                {
+                                  musicResponsiveListItemFlexColumnRenderer: {
+                                    text: { runs: [{ text: "Kesariya" }] },
+                                  },
+                                },
+                                {
+                                  musicResponsiveListItemFlexColumnRenderer: {
+                                    text: { runs: [{ text: "Arijit Singh • 4:28" }] },
+                                  },
+                                },
+                              ],
+                              thumbnail: {
+                                thumbnails: [
+                                  { url: "https://img/60.jpg", width: 60, height: 60 },
+                                ],
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+  };
+
+  const playlistsFixture = {
+    contents: {
+      twoColumnBrowseResultsRenderer: {
+        tabs: [
+          {
+            tabRenderer: {
+              content: {
+                sectionListRenderer: {
+                  contents: [
+                    {
+                      musicShelfRenderer: {
+                        contents: [
+                          {
+                            musicTwoRowItemRenderer: {
+                              title: { runs: [{ text: "Road Trip" }] },
+                              subtitle: { runs: [{ text: "Playlist" }] },
+                              navigationEndpoint: {
+                                browseEndpoint: { browseId: "VLPL1234567890" },
+                              },
+                              thumbnailRenderer: {
+                                musicThumbnailRenderer: {
+                                  thumbnail: {
+                                    thumbnails: [
+                                      { url: "https://img/pl.jpg", width: 544, height: 544 },
+                                    ],
+                                  },
+                                },
+                              },
+                            },
+                          },
+                          {
+                            musicTwoRowItemRenderer: {
+                              title: { runs: [{ text: "Pritam" }] },
+                              subtitle: { runs: [{ text: "Artist" }] },
+                              navigationEndpoint: {
+                                browseEndpoint: { browseId: "UCabcdefghijklmnopqrstuv" },
+                              },
+                              thumbnailRenderer: {
+                                musicThumbnailRenderer: {
+                                  thumbnail: {
+                                    thumbnails: [
+                                      { url: "https://img/ar.jpg", width: 544, height: 544 },
+                                    ],
+                                  },
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+      },
+    },
+  };
+
+  test("routes read and write endpoints through the injected transport", async () => {
+    const calls: Array<{ endpoint: string; body: Record<string, unknown> }> = [];
+    setInnerTubeTransport(async (endpoint, body) => {
+      calls.push({ endpoint, body });
+      return {};
+    });
+    expect(getInnerTubeTransport()).not.toBeNull();
+
+    await fetchLikedSongsRaw();
+    await searchYouTubeMusic("Kesariya");
+    await fetchUpNextQueue("dQw4w9WgXcQ");
+    await fetchSearchSuggestions("kes");
+    await setRemoteLikeStatus("dQw4w9WgXcQ", true);
+    await setRemoteLikeStatus("dQw4w9WgXcQ", false);
+
+    expect(calls.map((c) => c.endpoint)).toEqual([
+      "browse",
+      "search",
+      "next",
+      "music/get_search_suggestions",
+      "like/like",
+      "like/removelike",
+    ]);
+    expect(calls[0].body.browseId).toBe("FEmusic_liked_videos");
+    expect(calls[1].body.query).toBe("Kesariya");
+    expect(calls[2].body.videoId).toBe("dQw4w9WgXcQ");
+    expect(calls[3].body.input).toBe("kes");
+    expect(calls[4].body.target).toEqual({ videoId: "dQw4w9WgXcQ" });
+    expect(calls[5].body.target).toEqual({ videoId: "dQw4w9WgXcQ" });
+  });
+
+  test("falls back to anonymous fetch for 401/expired read endpoints", async () => {
+    const anonymousCalls: string[] = [];
+    globalThis.fetch = (async (input) => {
+      anonymousCalls.push(String(input));
+      return jsonResponse({
+        contents: {
+          sectionListRenderer: {
+            contents: [
+              {
+                musicShelfRenderer: {
+                  contents: [
+                    {
+                      musicResponsiveListItemRenderer: {
+                        playlistItemData: { videoId: "BddP6PYo2gs" },
+                        flexColumns: [
+                          {
+                            musicResponsiveListItemFlexColumnRenderer: {
+                              text: { runs: [{ text: "Kesariya" }] },
+                            },
+                          },
+                          {
+                            musicResponsiveListItemFlexColumnRenderer: {
+                              text: { runs: [{ text: "Arijit Singh • 4:28" }] },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      });
+    }) as typeof fetch;
+
+    for (const message of ["InnerTube browse failed: HTTP 401", "token expired"]) {
+      anonymousCalls.length = 0;
+      setInnerTubeTransport(async () => {
+        throw new Error(message);
+      });
+
+      const browseSongs = await fetchLikedSongsRaw();
+      expect(browseSongs.map((t) => t.videoId)).toEqual(["BddP6PYo2gs"]);
+      expect(anonymousCalls).toEqual(["https://music.youtube.com/youtubei/v1/browse"]);
+
+      const searchSongs = await searchYouTubeMusic("Kesariya");
+      expect(searchSongs.map((t) => t.videoId)).toEqual(["BddP6PYo2gs"]);
+      expect(anonymousCalls).toEqual([
+        "https://music.youtube.com/youtubei/v1/browse",
+        "https://music.youtube.com/youtubei/v1/search",
+      ]);
+    }
+  });
+
+  test("rethrows sanitized non-auth errors on read endpoints without anonymous fallback", async () => {
+    let fetchCalled = false;
+    globalThis.fetch = (async () => {
+      fetchCalled = true;
+      return jsonResponse({});
+    }) as typeof fetch;
+    setInnerTubeTransport(async () => {
+      throw new Error("upstream broke po_token=SECRET123");
+    });
+
+    let caught: unknown;
+    try {
+      await searchYouTubeMusic("Kesariya");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).not.toContain("SECRET123");
+    expect(fetchCalled).toBe(false);
+  });
+
+  test("never falls back to anonymous fetch for like/like on 401", async () => {
+    let fetchCalled = false;
+    globalThis.fetch = (async () => {
+      fetchCalled = true;
+      return jsonResponse({});
+    }) as typeof fetch;
+    setInnerTubeTransport(async () => {
+      throw new Error("InnerTube like/like failed: HTTP 401");
+    });
+
+    let caught: unknown;
+    try {
+      await setRemoteLikeStatus("dQw4w9WgXcQ", true);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toContain("HTTP 401");
+    expect(fetchCalled).toBe(false);
+  });
+
+  test("fetchSearchSuggestions parses, deduplicates case-insensitively, caps at 10, and falls back to []", async () => {
+    setInnerTubeTransport(async () => {
+      throw new Error("InnerTube music/get_search_suggestions returned non-object JSON");
+    });
+    expect(await fetchSearchSuggestions("kes")).toEqual([]);
+
+    let called = false;
+    globalThis.fetch = (async () => {
+      called = true;
+      return jsonResponse({});
+    }) as typeof fetch;
+    expect(await fetchSearchSuggestions("   ")).toEqual([]);
+    expect(called).toBe(false);
+
+    setInnerTubeTransport(async (endpoint, body) => {
+      expect(endpoint).toBe("music/get_search_suggestions");
+      expect(body.input).toBe("kes");
+      const suggestions = Array.from({ length: 12 }, (_, i) => ({
+        searchSuggestionRenderer: {
+          suggestion: { runs: [{ text: `kesariya ${i + 1}` }] },
+        },
+      }));
+      suggestions.push({
+        searchSuggestionRenderer: { suggestion: { runs: [{ text: "KESARIYA 1" }] } },
+      } as (typeof suggestions)[number]);
+      return {
+        contents: [
+          { searchSuggestionsSectionRenderer: { contents: suggestions } },
+          {
+            searchSuggestionsSectionRenderer: {
+              contents: [
+                {
+                  historySuggestionRenderer: {
+                    suggestion: { runs: [{ text: "kesariya history" }] },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const result = await fetchSearchSuggestions("  kes  ");
+    expect(result).toHaveLength(10);
+    expect(result[0]).toBe("kesariya 1");
+    expect(result).toContain("kesariya 10");
+  });
+
+  test("fetchLikedSongsRaw and fetchLibraryPlaylistsRaw parse browse responses", async () => {
+    setInnerTubeTransport(async (endpoint, body) => {
+      if (endpoint !== "browse") throw new Error("unexpected endpoint");
+      return body.browseId === "FEmusic_liked_videos" ? likedSongsFixture : playlistsFixture;
+    });
+
+    const songs = await fetchLikedSongsRaw();
+    expect(songs).toHaveLength(1);
+    expect(songs[0]).toMatchObject({
+      videoId: "BddP6PYo2gs",
+      title: "Kesariya",
+      artist: "Arijit Singh",
+      durationText: "4:28",
+      durationMs: 268_000,
+    });
+
+    const playlists = await fetchLibraryPlaylistsRaw();
+    expect(playlists).toEqual([
+      {
+        browseId: "VLPL1234567890",
+        kind: "playlist",
+        title: "Road Trip",
+        subtitle: "Playlist",
+        artworkUrl: "https://img/pl.jpg",
+      },
+    ]);
+  });
+
+  test("setRemoteLikeStatus is disabled without a transport and rejects invalid ids", async () => {
+    let fetchCalled = false;
+    globalThis.fetch = (async () => {
+      fetchCalled = true;
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    expect(await setRemoteLikeStatus("dQw4w9WgXcQ", true)).toBe(false);
+    expect(fetchCalled).toBe(false);
+
+    let transportCalled = false;
+    setInnerTubeTransport(async () => {
+      transportCalled = true;
+      return {};
+    });
+    expect(await setRemoteLikeStatus("not-valid", true)).toBe(false);
+    expect(await setRemoteLikeStatus("", true)).toBe(false);
+    expect(transportCalled).toBe(false);
+    expect(await setRemoteLikeStatus("dQw4w9WgXcQ", true)).toBe(true);
+    expect(transportCalled).toBe(true);
+  });
+});
+
+describe("Wave 2 lane 4: brand account propagation and shelf fetchers", () => {
+  const responsiveSong = (videoId: string, title: string, byline: string) => ({
+    musicResponsiveListItemRenderer: {
+      playlistItemData: { videoId },
+      flexColumns: [
+        { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: title }] } } },
+        { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: byline }] } } },
+      ],
+      thumbnail: { thumbnails: [{ url: `https://img/${videoId}.jpg`, width: 60, height: 60 }] },
+    },
+  });
+
+  const videoItem = (videoId: string, title: string, channel: string, length: string) => ({
+    videoRenderer: {
+      videoId,
+      title: { runs: [{ text: title }] },
+      ownerText: { runs: [{ text: channel }] },
+      lengthText: { simpleText: length },
+      thumbnail: {
+        thumbnails: [{ url: `https://img/${videoId}.jpg`, width: 336, height: 188 }],
+      },
+    },
+  });
+
+  const twoRowItem = (browseId: string, title: string, subtitle: string) => ({
+    musicTwoRowItemRenderer: {
+      title: { runs: [{ text: title }] },
+      subtitle: { runs: [{ text: subtitle }] },
+      navigationEndpoint: { browseEndpoint: { browseId } },
+      thumbnailRenderer: {
+        musicThumbnailRenderer: {
+          thumbnail: { thumbnails: [{ url: "https://img/pl.jpg", width: 544, height: 544 }] },
+        },
+      },
+    },
+  });
+
+  test("fetchPersonalizedHome browses FEmusic_home and collects explore sections", async () => {
+    const browseIds: string[] = [];
+    setInnerTubeTransport(async (endpoint, body) => {
+      expect(endpoint).toBe("browse");
+      browseIds.push(String(body.browseId));
+      return {
+        contents: {
+          sectionListRenderer: {
+            contents: [
+              {
+                musicCarouselShelfRenderer: {
+                  header: {
+                    musicCarouselShelfBasicHeaderRenderer: {
+                      title: { runs: [{ text: "Quick picks" }] },
+                    },
+                  },
+                  contents: [twoRowItem("VLPL1234567890", "Road Trip", "Playlist")],
+                },
+              },
+            ],
+          },
+        },
+      };
+    });
+
+    const sections = await fetchPersonalizedHome();
+    expect(browseIds).toEqual(["FEmusic_home"]);
+    expect(sections).toHaveLength(1);
+    expect(sections[0].title).toBe("Quick picks");
+    expect(sections[0].items).toEqual([
+      {
+        id: "VLPL1234567890",
+        browseId: "VLPL1234567890",
+        videoId: undefined,
+        title: "Road Trip",
+        subtitle: "Playlist",
+        thumbnailUrl: "https://img/pl.jpg",
+        kind: "playlist",
+      },
+    ]);
+  });
+
+  test("fetchWatchHistory browses FEhistory, tolerates both renderers, and dedupes by videoId", async () => {
+    const browseIds: string[] = [];
+    setInnerTubeTransport(async (endpoint, body) => {
+      expect(endpoint).toBe("browse");
+      browseIds.push(String(body.browseId));
+      return {
+        contents: {
+          sectionListRenderer: {
+            contents: [
+              {
+                musicShelfRenderer: {
+                  contents: [
+                    responsiveSong("BddP6PYo2gs", "Kesariya", "Arijit Singh • 4:28"),
+                    videoItem("dQw4w9WgXcQ", "Never Gonna", "Rick Astley", "3:33"),
+                    videoItem("dQw4w9WgXcQ", "Never Gonna duplicate", "Rick Astley", "3:33"),
+                    responsiveSong("BddP6PYo2gs", "Kesariya duplicate", "Arijit Singh • 4:28"),
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      };
+    });
+
+    const tracks = await fetchWatchHistory();
+    expect(browseIds).toEqual(["FEhistory"]);
+    expect(tracks).toHaveLength(2);
+    expect(tracks[0]).toMatchObject({
+      videoId: "BddP6PYo2gs",
+      title: "Kesariya",
+      artist: "Arijit Singh",
+      durationText: "4:28",
+      durationMs: 268_000,
+    });
+    expect(tracks[1]).toEqual({
+      videoId: "dQw4w9WgXcQ",
+      title: "Never Gonna",
+      artist: "Rick Astley",
+      album: "",
+      durationText: "3:33",
+      durationMs: 213_000,
+      thumbnailUrl: "https://img/dQw4w9WgXcQ.jpg",
+    });
+  });
+
+  test("fetchSubscriptionsFeed browses FEsubscriptions and tolerates carousel/grid/itemSection/richGrid/videoRenderer", async () => {
+    const browseIds: string[] = [];
+    setInnerTubeTransport(async (endpoint, body) => {
+      expect(endpoint).toBe("browse");
+      browseIds.push(String(body.browseId));
+      return {
+        contents: {
+          sectionListRenderer: {
+            contents: [
+              {
+                musicCarouselShelfRenderer: {
+                  header: {
+                    musicCarouselShelfBasicHeaderRenderer: {
+                      title: { runs: [{ text: "Subscriptions" }] },
+                    },
+                  },
+                  contents: [videoItem("aaaaaaaaaaa", "A", "Chan A", "2:00")],
+                },
+              },
+              {
+                gridRenderer: {
+                  header: {
+                    gridHeaderRenderer: { title: { runs: [{ text: "Latest" }] } },
+                  },
+                  items: [videoItem("bbbbbbbbbbb", "B", "Chan B", "1:00")],
+                },
+              },
+              {
+                itemSectionRenderer: {
+                  header: {
+                    itemSectionHeaderRenderer: { title: { runs: [{ text: "Wrapped" }] } },
+                  },
+                  contents: [videoItem("ccccccccccc", "C", "Chan C", "4:00")],
+                },
+              },
+              {
+                richGridRenderer: {
+                  header: {
+                    richGridHeaderRenderer: { title: { runs: [{ text: "Rich" }] } },
+                  },
+                  contents: [
+                    {
+                      richItemRenderer: {
+                        content: videoItem("ddddddddddd", "D", "Chan D", "5:00"),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      };
+    });
+
+    const sections = await fetchSubscriptionsFeed();
+    expect(browseIds).toEqual(["FEsubscriptions"]);
+    expect(sections.map((s) => s.title)).toEqual(["Subscriptions", "Latest", "Wrapped", "Rich"]);
+    expect(sections.map((s) => s.items.length)).toEqual([1, 1, 1, 1]);
+    expect(sections[0].items[0]).toEqual({
+      id: "aaaaaaaaaaa",
+      videoId: "aaaaaaaaaaa",
+      title: "A",
+      subtitle: "Chan A • 2:00",
+      thumbnailUrl: "https://img/aaaaaaaaaaa.jpg",
+      kind: "video",
+    });
+    expect(sections[3].items[0].id).toBe("ddddddddddd");
+  });
+
+  test("fetchWatchLater browses VLWL and collects tracks", async () => {
+    const browseIds: string[] = [];
+    setInnerTubeTransport(async (endpoint, body) => {
+      expect(endpoint).toBe("browse");
+      browseIds.push(String(body.browseId));
+      return {
+        contents: {
+          sectionListRenderer: {
+            contents: [
+              {
+                musicShelfRenderer: {
+                  contents: [
+                    responsiveSong("BddP6PYo2gs", "Kesariya", "Arijit Singh • 4:28"),
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      };
+    });
+
+    const tracks = await fetchWatchLater();
+    expect(browseIds).toEqual(["VLWL"]);
+    expect(tracks).toHaveLength(1);
+    expect(tracks[0]).toMatchObject({
+      videoId: "BddP6PYo2gs",
+      title: "Kesariya",
+      artist: "Arijit Singh",
+      durationText: "4:28",
+      durationMs: 268_000,
+    });
+  });
+
+  test("fetchLikedSongsRaw and fetchLibraryPlaylistsRaw keep their FEmusic browse IDs intact", async () => {
+    const browseIds: string[] = [];
+    setInnerTubeTransport(async (endpoint, body) => {
+      expect(endpoint).toBe("browse");
+      const browseId = String(body.browseId);
+      browseIds.push(browseId);
+      if (browseId === "FEmusic_liked_videos") {
+        return {
+          contents: {
+            sectionListRenderer: {
+              contents: [
+                {
+                  musicShelfRenderer: {
+                    contents: [
+                      responsiveSong("BddP6PYo2gs", "Kesariya", "Arijit Singh • 4:28"),
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (browseId === "FEmusic_liked_playlists") {
+        return {
+          contents: {
+            sectionListRenderer: {
+              contents: [
+                {
+                  musicShelfRenderer: {
+                    contents: [twoRowItem("VLPL1234567890", "Road Trip", "Playlist")],
+                  },
+                },
+              ],
+            },
+          },
+        };
+      }
+      throw new Error("unexpected browseId");
+    });
+
+    const songs = await fetchLikedSongsRaw();
+    const playlists = await fetchLibraryPlaylistsRaw();
+    expect(browseIds).toEqual(["FEmusic_liked_videos", "FEmusic_liked_playlists"]);
+    expect(songs).toHaveLength(1);
+    expect(songs[0].videoId).toBe("BddP6PYo2gs");
+    expect(playlists).toEqual([
+      {
+        browseId: "VLPL1234567890",
+        kind: "playlist",
+        title: "Road Trip",
+        subtitle: "Playlist",
+        artworkUrl: "https://img/pl.jpg",
+      },
+    ]);
+  });
+
+  test("setActiveOnBehalfOfUser trims, rejects control chars/overlong/secrets, and resets to null", () => {
+    expect(getActiveOnBehalfOfUser()).toBeNull();
+
+    setActiveOnBehalfOfUser("  brand-page-123  ");
+    expect(getActiveOnBehalfOfUser()).toBe("brand-page-123");
+
+    setActiveOnBehalfOfUser("bad\nvalue");
+    expect(getActiveOnBehalfOfUser()).toBeNull();
+
+    setActiveOnBehalfOfUser("bad\u0000value");
+    expect(getActiveOnBehalfOfUser()).toBeNull();
+
+    setActiveOnBehalfOfUser("bad\u007fvalue");
+    expect(getActiveOnBehalfOfUser()).toBeNull();
+
+    setActiveOnBehalfOfUser("   ");
+    expect(getActiveOnBehalfOfUser()).toBeNull();
+
+    setActiveOnBehalfOfUser("x".repeat(256));
+    expect(getActiveOnBehalfOfUser()).toBe("x".repeat(256));
+
+    setActiveOnBehalfOfUser("x".repeat(257));
+    expect(getActiveOnBehalfOfUser()).toBeNull();
+
+    setActiveOnBehalfOfUser("SAPISID=RAW_COOKIE_SECRET");
+    expect(getActiveOnBehalfOfUser()).toBeNull();
+
+    setActiveOnBehalfOfUser("Cookie: __Secure-3PAPISID=SECRET");
+    expect(getActiveOnBehalfOfUser()).toBeNull();
+
+    setActiveOnBehalfOfUser("brand-page-123");
+    setActiveOnBehalfOfUser(null);
+    expect(getActiveOnBehalfOfUser()).toBeNull();
+  });
+
+  test("active brand account injects context.user.onBehalfOfUser and X-Goog-PageId on auth-routed calls", async () => {
+    const calls: Array<{
+      endpoint: string;
+      body: Record<string, unknown>;
+      headers?: Record<string, string>;
+    }> = [];
+    setInnerTubeTransport(async (endpoint, body, _signal, headers) => {
+      calls.push({ endpoint, body, headers });
+      return {};
+    });
+    setActiveOnBehalfOfUser("brand-page-123");
+
+    await fetchLikedSongsRaw();
+    await setRemoteLikeStatus("dQw4w9WgXcQ", true);
+
+    expect(calls.map((c) => c.endpoint)).toEqual(["browse", "like/like"]);
+    for (const call of calls) {
+      const context = call.body.context as {
+        client: { clientName: string };
+        user?: { onBehalfOfUser?: string };
+      };
+      expect(context.client.clientName).toBe("WEB_REMIX");
+      expect(context.user?.onBehalfOfUser).toBe("brand-page-123");
+      expect(call.headers?.["X-Goog-PageId"]).toBe("brand-page-123");
+      const pageIdKeys = Object.keys(call.headers ?? {}).filter(
+        (key) => key.toLowerCase() === "x-goog-pageid"
+      );
+      expect(pageIdKeys).toEqual(["X-Goog-PageId"]);
+    }
+
+    calls.length = 0;
+    setActiveOnBehalfOfUser(null);
+    await fetchLikedSongsRaw();
+    expect(calls[0].body.context).toEqual({
+      client: expect.objectContaining({ clientName: "WEB_REMIX" }),
+    });
+    expect(calls[0].headers).toBeUndefined();
+  });
+
+  test("anonymous fallback fetch never receives onBehalfOfUser or X-Goog-PageId", async () => {
+    const anonymousCalls: Array<{ url: string; init?: RequestInit }> = [];
+    globalThis.fetch = (async (input, init) => {
+      anonymousCalls.push({ url: String(input), init });
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    let transportBody: Record<string, unknown> | undefined;
+    setInnerTubeTransport(async (_endpoint, body) => {
+      transportBody = body;
+      throw new Error("InnerTube browse failed: HTTP 401");
+    });
+    setActiveOnBehalfOfUser("brand-page-123");
+
+    await fetchLikedSongsRaw();
+
+    const transportContext = transportBody?.context as
+      | { user?: { onBehalfOfUser?: string } }
+      | undefined;
+    expect(transportContext?.user?.onBehalfOfUser).toBe("brand-page-123");
+
+    expect(anonymousCalls).toHaveLength(1);
+    expect(anonymousCalls[0].url).toBe("https://music.youtube.com/youtubei/v1/browse");
+    const rawBody = String(anonymousCalls[0].init?.body ?? "{}");
+    expect(rawBody).not.toContain("brand-page-123");
+    expect(rawBody).not.toContain("onBehalfOfUser");
+    const body = JSON.parse(rawBody) as { context: { user?: unknown } };
+    expect(body.context.user).toBeUndefined();
+    const headers = (anonymousCalls[0].init?.headers ?? {}) as Record<string, string>;
+    expect(
+      Object.keys(headers).some((key) => key.toLowerCase() === "x-goog-pageid")
+    ).toBe(false);
+    expect(JSON.stringify(headers)).not.toContain("brand-page-123");
+  });
+
+  test("transport errors on auth-routed writes are sanitized while brand account is active", async () => {
+    let fetchCalled = false;
+    globalThis.fetch = (async () => {
+      fetchCalled = true;
+      return jsonResponse({});
+    }) as typeof fetch;
+    setInnerTubeTransport(async () => {
+      throw new Error("upstream failed SAPISID=RAWSECRET Cookie: __Secure-3PAPISID=COOKIESECRET");
+    });
+    setActiveOnBehalfOfUser("brand-page-123");
+
+    let caught: unknown;
+    try {
+      await setRemoteLikeStatus("dQw4w9WgXcQ", true);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    expect(message).not.toContain("RAWSECRET");
+    expect(message).not.toContain("COOKIESECRET");
+    expect(fetchCalled).toBe(false);
+  });
+});
+
+describe("Wave 3 lane 4: personalized merge, dedup, and channel-scoped caches", () => {
+  const responsiveSong = (videoId: string, title: string, meta: string) => ({
+    musicResponsiveListItemRenderer: {
+      playlistItemData: { videoId },
+      flexColumns: [
+        {
+          musicResponsiveListItemFlexColumnRenderer: {
+            text: { runs: [{ text: title }] },
+          },
+        },
+        {
+          musicResponsiveListItemFlexColumnRenderer: {
+            text: { runs: [{ text: meta }] },
+          },
+        },
+      ],
+    },
+  });
+
+  const twoRowItem = (browseId: string, title: string, subtitle: string) => ({
+    musicTwoRowItemRenderer: {
+      title: { runs: [{ text: title }] },
+      subtitle: { runs: [{ text: subtitle }] },
+      navigationEndpoint: { browseEndpoint: { browseId } },
+      thumbnailRenderer: {
+        musicThumbnailRenderer: {
+          thumbnail: {
+            thumbnails: [{ url: "https://img/pl.jpg", width: 544, height: 544 }],
+          },
+        },
+      },
+    },
+  });
+
+  test("mergeTracksWithLocal tags source youtube|local, dedupes by videoId, and backfills missing metadata", () => {
+    const merged = mergeTracksWithLocal(
+      [
+        {
+          videoId: "BddP6PYo2gs",
+          title: "Kesariya",
+          artist: "",
+          album: "",
+          durationText: "",
+          durationMs: 0,
+          thumbnailUrl: "",
+        },
+        {
+          videoId: "BddP6PYo2gs",
+          title: "Duplicate remote",
+          artist: "Other",
+          album: "",
+          durationText: "4:00",
+          durationMs: 240_000,
+          thumbnailUrl: "",
+        },
+      ],
+      [
+        {
+          videoId: "BddP6PYo2gs",
+          title: "Kesariya Local",
+          artist: "Arijit Singh",
+          album: "Brahmastra",
+          durationText: "4:28",
+          durationMs: 268_000,
+          thumbnailUrl: "https://img/local.jpg",
+        },
+        {
+          videoId: "NJAv_7lHUIU",
+          title: "Local Only",
+          artist: "Artist B",
+          album: "",
+          durationText: "3:12",
+          durationMs: 192_000,
+          thumbnailUrl: "",
+        },
+        {
+          videoId: "NJAv_7lHUIU",
+          title: "Local Duplicate",
+          artist: "Artist B",
+          album: "",
+          durationText: "3:12",
+          durationMs: 192_000,
+          thumbnailUrl: "",
+        },
+      ]
+    );
+
+    expect(merged).toEqual([
+      {
+        videoId: "BddP6PYo2gs",
+        title: "Kesariya",
+        artist: "Arijit Singh",
+        album: "Brahmastra",
+        durationText: "4:28",
+        durationMs: 268_000,
+        thumbnailUrl: "https://img/local.jpg",
+        source: "youtube",
+      },
+      {
+        videoId: "NJAv_7lHUIU",
+        title: "Local Only",
+        artist: "Artist B",
+        album: "",
+        durationText: "3:12",
+        durationMs: 192_000,
+        thumbnailUrl: "",
+        source: "local",
+      },
+    ]);
+  });
+
+  test("mergePlaylistsWithLocal normalizes VL prefix and dedupes by playlistId", () => {
+    const merged = mergePlaylistsWithLocal(
+      [
+        {
+          browseId: "VLPL1234567890",
+          kind: "playlist",
+          title: "Road Trip",
+          subtitle: "",
+          artworkUrl: "",
+        },
+      ],
+      [
+        {
+          browseId: "PL1234567890",
+          playlistId: "PL1234567890",
+          kind: "playlist",
+          title: "Road Trip Local",
+          subtitle: "Saved locally",
+          artworkUrl: "https://img/road.jpg",
+        },
+        {
+          browseId: "PLLOCAL00001",
+          kind: "playlist",
+          title: "Offline Mix",
+          subtitle: "Local playlist",
+          artworkUrl: "",
+        },
+      ]
+    );
+
+    expect(merged).toEqual([
+      {
+        browseId: "VLPL1234567890",
+        playlistId: "PL1234567890",
+        kind: "playlist",
+        title: "Road Trip",
+        subtitle: "Saved locally",
+        artworkUrl: "https://img/road.jpg",
+        source: "youtube",
+      },
+      {
+        browseId: "PLLOCAL00001",
+        playlistId: "PLLOCAL00001",
+        kind: "playlist",
+        title: "Offline Mix",
+        subtitle: "Local playlist",
+        artworkUrl: "",
+        source: "local",
+      },
+    ]);
+  });
+
+  test("mergeExploreSectionsWithLocal merges matching titles case-insensitively and preserves local items", () => {
+    const merged = mergeExploreSectionsWithLocal(
+      [
+        {
+          title: "Quick Picks",
+          items: [
+            {
+              id: "BddP6PYo2gs",
+              videoId: "BddP6PYo2gs",
+              title: "Kesariya",
+              subtitle: "",
+              thumbnailUrl: "",
+              kind: "song",
+            },
+          ],
+        },
+      ],
+      [
+        {
+          title: "quick picks",
+          items: [
+            {
+              id: "BddP6PYo2gs",
+              videoId: "BddP6PYo2gs",
+              title: "Kesariya Local",
+              subtitle: "Arijit Singh",
+              thumbnailUrl: "https://img/k.jpg",
+              kind: "song",
+            },
+            {
+              id: "NJAv_7lHUIU",
+              videoId: "NJAv_7lHUIU",
+              title: "Local Pick",
+              subtitle: "Singer",
+              thumbnailUrl: "",
+              kind: "song",
+            },
+          ],
+        },
+        {
+          title: "Offline Vault",
+          items: [
+            {
+              id: "PLLOCAL999",
+              browseId: "PLLOCAL999",
+              title: "Local Vault",
+              subtitle: "Playlist",
+              thumbnailUrl: "",
+              kind: "playlist",
+            },
+          ],
+        },
+      ]
+    );
+
+    expect(merged).toEqual([
+      {
+        title: "Quick Picks",
+        items: [
+          {
+            id: "BddP6PYo2gs",
+            videoId: "BddP6PYo2gs",
+            title: "Kesariya",
+            subtitle: "Arijit Singh",
+            thumbnailUrl: "https://img/k.jpg",
+            kind: "song",
+            source: "youtube",
+          },
+          {
+            id: "NJAv_7lHUIU",
+            videoId: "NJAv_7lHUIU",
+            title: "Local Pick",
+            subtitle: "Singer",
+            thumbnailUrl: "",
+            kind: "song",
+            source: "local",
+          },
+        ],
+      },
+      {
+        title: "Offline Vault",
+        items: [
+          {
+            id: "PLLOCAL999",
+            browseId: "PLLOCAL999",
+            title: "Local Vault",
+            subtitle: "Playlist",
+            thumbnailUrl: "",
+            kind: "playlist",
+            source: "local",
+          },
+        ],
+      },
+    ]);
+  });
+
+  test("syncPersonalizedFeeds fetches all 6 browse IDs, merges with local SQLite rows, and redacts partial errors", async () => {
+    const browseIds: string[] = [];
+    setActiveOnBehalfOfUser("brand-alpha");
+    setInnerTubeTransport(async (endpoint, body) => {
+      expect(endpoint).toBe("browse");
+      const browseId = String(body.browseId);
+      browseIds.push(browseId);
+
+      if (browseId === PERSONALIZED_FEED_BROWSE_IDS.home) {
+        return {
+          contents: {
+            sectionListRenderer: {
+              contents: [
+                {
+                  musicCarouselShelfRenderer: {
+                    header: {
+                      musicCarouselShelfBasicHeaderRenderer: {
+                        title: { runs: [{ text: "Listen again" }] },
+                      },
+                    },
+                    contents: [twoRowItem("VLPLHOME1", "Home Mix", "Playlist")],
+                  },
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (browseId === PERSONALIZED_FEED_BROWSE_IDS.subscriptions) {
+        throw new Error("subs failed SAPISID=SUPERSECRET Cookie: __Secure-3PAPISID=LEAKED");
+      }
+      if (browseId === PERSONALIZED_FEED_BROWSE_IDS.history) {
+        return {
+          contents: {
+            sectionListRenderer: {
+              contents: [
+                {
+                  musicShelfRenderer: {
+                    contents: [responsiveSong("BddP6PYo2gs", "Kesariya", "Arijit Singh • 4:28")],
+                  },
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (browseId === PERSONALIZED_FEED_BROWSE_IDS.likes) {
+        return {
+          contents: {
+            sectionListRenderer: {
+              contents: [
+                {
+                  musicShelfRenderer: {
+                    contents: [responsiveSong("dQw4w9WgXcQ", "Never Gonna", "Rick Astley • 3:33")],
+                  },
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (browseId === PERSONALIZED_FEED_BROWSE_IDS.watch_later) {
+        return {
+          contents: {
+            sectionListRenderer: {
+              contents: [
+                {
+                  musicShelfRenderer: {
+                    contents: [responsiveSong("NJAv_7lHUIU", "Watch Later Song", "Artist • 3:12")],
+                  },
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (browseId === PERSONALIZED_FEED_BROWSE_IDS.playlists) {
+        return {
+          contents: {
+            sectionListRenderer: {
+              contents: [
+                {
+                  musicShelfRenderer: {
+                    contents: [twoRowItem("VLPL1234567890", "Road Trip", "Playlist")],
+                  },
+                },
+              ],
+            },
+          },
+        };
+      }
+      return {};
+    });
+
+    const bundle = await syncPersonalizedFeeds({
+      local: {
+        home: [
+          {
+            title: "Listen again",
+            items: [
+              {
+                id: "PLHOME1",
+                browseId: "PLHOME1",
+                title: "Home Mix Local",
+                subtitle: "Local",
+                thumbnailUrl: "",
+                kind: "playlist",
+              },
+              {
+                id: "PLLOCALHOME",
+                browseId: "PLLOCALHOME",
+                title: "Local Home Item",
+                subtitle: "Local",
+                thumbnailUrl: "",
+                kind: "playlist",
+              },
+            ],
+          },
+        ],
+        history: [
+          {
+            videoId: "BddP6PYo2gs",
+            title: "Kesariya Local",
+            artist: "Arijit Singh",
+            album: "Brahmastra",
+            durationText: "4:28",
+            durationMs: 268_000,
+            thumbnailUrl: "",
+          },
+          {
+            videoId: "LOCALHIST01",
+            title: "Local History",
+            artist: "Local Artist",
+            album: "",
+            durationText: "2:00",
+            durationMs: 120_000,
+            thumbnailUrl: "",
+          },
+        ],
+        playlists: [
+          {
+            browseId: "PL1234567890",
+            kind: "playlist",
+            title: "Road Trip Dup",
+            subtitle: "",
+            artworkUrl: "",
+          },
+          {
+            browseId: "PLLOCAL99",
+            kind: "playlist",
+            title: "Local Saved",
+            subtitle: "Offline",
+            artworkUrl: "",
+          },
+        ],
+      },
+    });
+
+    expect(browseIds).toEqual([
+      "FEmusic_home",
+      "FEsubscriptions",
+      "FEhistory",
+      "FEmusic_liked_videos",
+      "VLWL",
+      "FEmusic_liked_playlists",
+    ]);
+    expect(bundle.home[0].items.map((i) => i.source)).toEqual(["youtube", "local"]);
+    expect(bundle.history.map((t) => [t.videoId, t.source])).toEqual([
+      ["BddP6PYo2gs", "youtube"],
+      ["LOCALHIST01", "local"],
+    ]);
+    expect(bundle.likes.map((t) => [t.videoId, t.source])).toEqual([["dQw4w9WgXcQ", "youtube"]]);
+    expect(bundle.watch_later.map((t) => [t.videoId, t.source])).toEqual([["NJAv_7lHUIU", "youtube"]]);
+    expect(bundle.playlists.map((p) => [p.playlistId, p.source])).toEqual([
+      ["PL1234567890", "youtube"],
+      ["PLLOCAL99", "local"],
+    ]);
+
+    expect(bundle.status.channelId).toBe("brand-alpha");
+    expect(bundle.status.feeds.home.live).toBe(true);
+    expect(bundle.status.feeds.history.live).toBe(true);
+    expect(bundle.status.feeds.likes.live).toBe(true);
+    expect(bundle.status.feeds.watch_later.live).toBe(true);
+    expect(bundle.status.feeds.playlists.live).toBe(true);
+    expect(bundle.status.feeds.subscriptions.live).toBe(false);
+    expect(bundle.status.feeds.subscriptions.error).toBeDefined();
+    expect(bundle.status.feeds.subscriptions.error).not.toContain("SUPERSECRET");
+    expect(bundle.status.feeds.subscriptions.error).not.toContain("LEAKED");
+  });
+
+  test("switching Brand Account clears stale personalized caches and ignores in-flight stale responses", async () => {
+    let resolveAlpha!: (value: Record<string, unknown>) => void;
+    setActiveOnBehalfOfUser("brand-alpha");
+    setInnerTubeTransport(async () => ({
+      contents: {
+        sectionListRenderer: {
+          contents: [
+            {
+              musicShelfRenderer: {
+                contents: [responsiveSong("BddP6PYo2gs", "Alpha Like", "Artist • 3:00")],
+              },
+            },
+          ],
+        },
+      },
+    }));
+
+    await fetchLikedSongsRaw();
+    expect(getPersonalizedFeedCache("likes")).toHaveLength(1);
+    expect(getPersonalizedFeedStatus().feeds.likes.live).toBe(true);
+
+    // Switching Brand Account A -> B wipes caches immediately.
+    setActiveOnBehalfOfUser("brand-beta");
+    expect(getPersonalizedFeedCache("likes")).toBeUndefined();
+    expect(getPersonalizedFeedStatus().channelId).toBe("brand-beta");
+    expect(getPersonalizedFeedStatus().lastSyncMs).toBeNull();
+    expect(getPersonalizedFeedStatus().feeds.likes).toEqual({
+      key: "likes",
+      live: false,
+      lastSyncMs: null,
+      itemCount: 0,
+    });
+
+    // Simulate in-flight request from brand-beta that resolves after switching to brand-gamma.
+    setInnerTubeTransport(
+      async () =>
+        new Promise<Record<string, unknown>>((resolve) => {
+          resolveAlpha = resolve;
+        })
+    );
+    const stalePromise = fetchWatchLater();
+    setActiveOnBehalfOfUser("brand-gamma");
+    resolveAlpha({
+      contents: {
+        sectionListRenderer: {
+          contents: [
+            {
+              musicShelfRenderer: {
+                contents: [responsiveSong("dQw4w9WgXcQ", "Stale Beta", "Artist • 3:33")],
+              },
+            },
+          ],
+        },
+      },
+    });
+    await stalePromise;
+
+    expect(getPersonalizedFeedCache("watch_later")).toBeUndefined();
+    expect(getPersonalizedFeedStatus().feeds.watch_later.live).toBe(false);
+    expect(getPersonalizedFeedStatus().channelId).toBe("brand-gamma");
   });
 });

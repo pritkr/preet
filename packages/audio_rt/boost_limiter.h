@@ -5,6 +5,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef __cplusplus
+#include <stdatomic.h>
+#define PREET_ATOMIC_U32 _Atomic uint32_t
+#else
+#define PREET_ATOMIC_U32 uint32_t
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -14,7 +21,7 @@ extern "C" {
 #define PREET_LIMITER_UNITY_BOOST        1.0f
 #define PREET_LIMITER_MAX_BOOST          2.0f
 #define PREET_LIMITER_CEILING_DBTP       (-1.0f)
-#define PREET_LIMITER_CEILING_LINEAR     0.89125094f
+#define PREET_LIMITER_CEILING_LINEAR     0.8912505f
 
 #define PREET_LIMITER_LOOKAHEAD_MS       5.0f
 #define PREET_LIMITER_BOOST_SMOOTH_MS    30.0f
@@ -24,6 +31,30 @@ extern "C" {
 #define PREET_LIMITER_TAPS_PER_PHASE     8
 #define PREET_LIMITER_MAX_LOOKAHEAD_FRAMES 1024u
 #define PREET_LIMITER_DEQUE_CAP          1024u /* >= MAX_LOOKAHEAD_FRAMES, power of 2 */
+
+#define PREET_EQ_BAND_COUNT              10
+#define PREET_EQ_MIN_GAIN_DB             (-12.0f)
+#define PREET_EQ_MAX_GAIN_DB             12.0f
+#define PREET_EQ_Q                       1.41f
+
+typedef struct PreetEqBandCoeffs {
+    float b0;
+    float b1;
+    float b2;
+    float a1;
+    float a2;
+} PreetEqBandCoeffs;
+
+typedef struct PreetEqBandState {
+    float z1;
+    float z2;
+} PreetEqBandState;
+
+typedef struct PreetEqSnapshot {
+    PreetEqBandCoeffs bands[PREET_EQ_BAND_COUNT];
+    float gains_db[PREET_EQ_BAND_COUNT];
+    bool enabled;
+} PreetEqSnapshot;
 
 typedef struct PreetDequeEntry {
     uint64_t index;
@@ -63,6 +94,12 @@ typedef struct PreetBoostLimiter {
     uint32_t deque_head;
     uint32_t deque_count;
 
+    /* Pre-allocated lock-free double-buffered 10-band stereo peaking biquad EQ. */
+    PreetEqSnapshot eq_slots[2];
+    PREET_ATOMIC_U32 eq_active_slot;
+    PreetEqBandState eq_state_l[PREET_EQ_BAND_COUNT];
+    PreetEqBandState eq_state_r[PREET_EQ_BAND_COUNT];
+
     uint64_t sample_index;
 } PreetBoostLimiter;
 
@@ -83,6 +120,9 @@ void preet_limiter_set_boost(PreetBoostLimiter *lim, float boost);
  * When muted is true: outputs silence and clamps boost to unity (1.0f).
  */
 void preet_limiter_set_muted_clamp(PreetBoostLimiter *lim, bool muted);
+
+/* Lock-free atomic snapshot update (clamped [-12.0, +12.0] dB); 0 alloc, 0 lock in RT callback. */
+void preet_limiter_set_eq_bands(PreetBoostLimiter *lim, const float gains_db[PREET_EQ_BAND_COUNT]);
 
 /*
  * Process `frames` stereo interleaved float32 samples in-place.

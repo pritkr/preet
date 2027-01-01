@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
+  ALL_THEMES,
+  EDITORIAL_PALETTES,
+  resolveRenderTier,
+  resolveTheme,
+  type BgMode,
+  type RenderTier,
+} from "./themes";
+import {
   KAWARP_WGSL,
   buildAmbientGradientCss,
   parseColorToRgba,
@@ -186,5 +194,246 @@ describe("KAWARP_WGSL dark/light luminance contract (static)", () => {
     expect(order).toEqual(["vec4f", "vec4f", "vec4f", "vec4f", "vec4f", "f32", "f32", "vec2f"]);
     expect(aligned).toEqual([0, 16, 32, 48, 64, 80, 84, 88]);
     expect(offset).toBe(96);
+  });
+});
+
+describe("KAWARP_WGSL uniform bounds contract", () => {
+  const structMatch = /struct\s+Uniforms\s*\{([\s\S]*?)\};/.exec(KAWARP_WGSL);
+  const structBody = structMatch ? structMatch[1] : "";
+  const fields = structBody
+    .split(",")
+    .map((field) => field.trim())
+    .filter(Boolean)
+    .map((field) => {
+      const [name, type] = field.split(":").map((part) => part.trim());
+      return { name, type };
+    });
+
+  test("every uniforms.<name> reference is declared exactly once in the Uniforms struct", () => {
+    const declaredNames = fields.map((field) => field.name);
+    expect(new Set(declaredNames).size).toBe(declaredNames.length);
+    expect(declaredNames).toEqual([
+      "c0",
+      "c1",
+      "c2",
+      "c3",
+      "foundation",
+      "intensity",
+      "speed",
+      "_pad",
+    ]);
+
+    const referenced = new Set(
+      [...KAWARP_WGSL.matchAll(/uniforms\.([A-Za-z_][A-Za-z0-9_]*)/g)].map((match) => match[1]),
+    );
+    expect(referenced.size).toBeGreaterThan(0);
+    for (const name of referenced) {
+      expect(declaredNames, name).toContain(name);
+    }
+  });
+
+  test("uniform fields fit a 16-byte-aligned 96-byte bound with expected WGSL offsets", () => {
+    const sizes: Record<string, number> = { vec4f: 16, vec2f: 8, f32: 4 };
+    let offset = 0;
+    const offsets: Record<string, number> = {};
+    for (const field of fields) {
+      const size = sizes[field.type];
+      expect(size, field.type).toBeGreaterThan(0);
+      offset = Math.ceil(offset / size) * size;
+      expect(offset, field.name).toBeGreaterThanOrEqual(0);
+      expect(offset, field.name).toBeLessThan(96);
+      offsets[field.name] = offset;
+      offset += size;
+    }
+
+    expect(offsets).toEqual({
+      c0: 0,
+      c1: 16,
+      c2: 32,
+      c3: 48,
+      foundation: 64,
+      intensity: 80,
+      speed: 84,
+      _pad: 88,
+    });
+    expect(offset).toBe(96);
+    expect(offset % 16).toBe(0);
+    expect(offset).toBeLessThanOrEqual(128);
+  });
+
+  test("uniform-driven shader values stay clamped within 0..1 and alpha is fixed opaque", () => {
+    expect(KAWARP_WGSL).toContain(
+      "let energy = clamp(plume * radialMask * uniforms.intensity, 0.0, 0.94);",
+    );
+    expect(KAWARP_WGSL).toContain(
+      "let radialMask = clamp(1.0 - radialDist * 0.48, 0.42, 1.0);",
+    );
+    expect(KAWARP_WGSL).toContain(
+      "let color = clamp(mix(uniforms.foundation.rgb, mesh, energy) + vec3f(dither), vec3f(0.0), vec3f(1.0));",
+    );
+    expect(KAWARP_WGSL).toContain("return vec4f(color, 1.0);");
+  });
+});
+
+describe("reduced-motion render tier fallback", () => {
+  const ALL_TIERS: readonly RenderTier[] = [
+    "TierA:KawarpMesh",
+    "TierB:FieldTexture",
+    "TierC:StaticArtwork",
+    "TierD:AnalyticalGradient",
+    "TierE:SolidFoundation",
+  ];
+
+  test("resolveRenderTier downgrades Kawarp and FieldTexture to TierC under reduced motion", () => {
+    for (const tier of ALL_TIERS) {
+      expect(resolveRenderTier(tier, "Kawarp", false)).toBe(tier);
+      const expected =
+        tier === "TierA:KawarpMesh" || tier === "TierB:FieldTexture"
+          ? "TierC:StaticArtwork"
+          : tier;
+      expect(resolveRenderTier(tier, "Kawarp", true)).toBe(expected);
+    }
+  });
+
+  test("Solid and AccentGradient bypass shader tiers regardless of reduced motion", () => {
+    for (const tier of ALL_TIERS) {
+      expect(resolveRenderTier(tier, "Solid", false)).toBe("TierE:SolidFoundation");
+      expect(resolveRenderTier(tier, "Solid", true)).toBe("TierE:SolidFoundation");
+      expect(resolveRenderTier(tier, "AccentGradient", false)).toBe("TierD:AnalyticalGradient");
+      expect(resolveRenderTier(tier, "AccentGradient", true)).toBe("TierD:AnalyticalGradient");
+    }
+  });
+
+  test("CoverStatic and CoverFullbleed clamp shader tiers to TierC while preserving D and E", () => {
+    const modes: readonly BgMode[] = ["CoverStatic", "CoverFullbleed"];
+    for (const mode of modes) {
+      for (const reduced of [false, true]) {
+        expect(resolveRenderTier("TierA:KawarpMesh", mode, reduced)).toBe("TierC:StaticArtwork");
+        expect(resolveRenderTier("TierB:FieldTexture", mode, reduced)).toBe("TierC:StaticArtwork");
+        expect(resolveRenderTier("TierC:StaticArtwork", mode, reduced)).toBe("TierC:StaticArtwork");
+        expect(resolveRenderTier("TierD:AnalyticalGradient", mode, reduced)).toBe(
+          "TierD:AnalyticalGradient",
+        );
+        expect(resolveRenderTier("TierE:SolidFoundation", mode, reduced)).toBe(
+          "TierE:SolidFoundation",
+        );
+      }
+    }
+  });
+
+  test("reduced-motion themes resolve to TierC and never keep Kawarp or FieldTexture tiers", () => {
+    for (const theme of ALL_THEMES) {
+      const appearance = theme.hasDark ? "dark" : "light";
+      for (const tier of ["TierA:KawarpMesh", "TierB:FieldTexture"] as const) {
+        const resolved = resolveTheme({
+          themeId: theme.id,
+          appearanceMode: appearance,
+          systemPolarity: appearance,
+          customizer: {
+            ...theme.preset,
+            appearance,
+            browse: { ...theme.preset.browse, bg_mode: "Kawarp" },
+            immersive: { ...theme.preset.immersive, bg_mode: "Kawarp" },
+          },
+          artworkPaletteId: null,
+          preferredRenderTier: tier,
+          opaqueFallback: false,
+          reducedMotion: true,
+        });
+        expect(resolved.renderTier, theme.id).toBe("TierC:StaticArtwork");
+        expect(resolved.reducedMotion, theme.id).toBe(true);
+      }
+    }
+  });
+
+  test("tier E solid and tier C/D backdrops stay static with no animation or shader markup", () => {
+    for (const theme of ALL_THEMES) {
+      const appearance = theme.hasDark ? "dark" : "light";
+      const solid = resolveTheme({
+        themeId: theme.id,
+        appearanceMode: appearance,
+        systemPolarity: appearance,
+        customizer: {
+          ...theme.preset,
+          appearance,
+          browse: { ...theme.preset.browse, bg_mode: "Solid" },
+          immersive: { ...theme.preset.immersive, bg_mode: "Solid" },
+        },
+        artworkPaletteId: null,
+        preferredRenderTier: "TierA:KawarpMesh",
+        opaqueFallback: false,
+        reducedMotion: false,
+      });
+      expect(solid.renderTier, theme.id).toBe("TierE:SolidFoundation");
+      expect(solid.ambientBackdrop, theme.id).toBe(solid.tokens.foundation);
+      expect(solid.immersiveBackdrop, theme.id).toBe(solid.tokens.foundation);
+
+      const reduced = resolveTheme({
+        themeId: theme.id,
+        appearanceMode: appearance,
+        systemPolarity: appearance,
+        customizer: {
+          ...theme.preset,
+          appearance,
+          browse: { ...theme.preset.browse, bg_mode: "AccentGradient" },
+          immersive: { ...theme.preset.immersive, bg_mode: "Kawarp" },
+        },
+        artworkPaletteId: null,
+        preferredRenderTier: "TierA:KawarpMesh",
+        opaqueFallback: false,
+        reducedMotion: true,
+      });
+      expect(reduced.renderTier, theme.id).toBe("TierC:StaticArtwork");
+      for (const css of [reduced.ambientBackdrop, reduced.immersiveBackdrop]) {
+        expect(css.length, theme.id).toBeGreaterThan(0);
+        expect(css, theme.id).not.toMatch(/animation|@keyframes|transition/i);
+        expect(css, theme.id).not.toMatch(/NaN|Infinity/);
+      }
+    }
+  });
+});
+
+describe("tier C/D/E ambient gradient CSS fallback", () => {
+  const PALETTE_IDS = Object.keys(EDITORIAL_PALETTES) as (keyof typeof EDITORIAL_PALETTES)[];
+
+  test("emits a static linear-gradient with three clamped stops for every palette and polarity", () => {
+    for (const paletteId of PALETTE_IDS) {
+      for (const polarity of ["dark", "light"] as const) {
+        const scheme = EDITORIAL_PALETTES[paletteId][polarity];
+        const css = buildAmbientGradientCss(
+          scheme.ambient_primary,
+          scheme.ambient_secondary,
+          scheme.foundation,
+        );
+        const label = `${paletteId}:${polarity}`;
+        expect(css.startsWith("linear-gradient(135deg, "), label).toBe(true);
+        expect(css.endsWith(" 100%)"), label).toBe(true);
+        expect(css, label).not.toContain("radial-gradient(");
+        expect(css, label).not.toMatch(/animation|@keyframes|transition/i);
+        expect(css, label).not.toContain("url(");
+        expect(css, label).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+        expect(css, label).not.toMatch(/NaN|Infinity/);
+        expect(css, label).toBe(
+          buildAmbientGradientCss(
+            scheme.ambient_primary,
+            scheme.ambient_secondary,
+            scheme.foundation,
+          ),
+        );
+
+        const tuples = parseRgbaMatches(css);
+        expect(tuples.length, label).toBe(3);
+        for (const [r, g, b, a] of tuples) {
+          expect(Number.isFinite(r) && r >= 0 && r <= 255, label).toBe(true);
+          expect(Number.isFinite(g) && g >= 0 && g <= 255, label).toBe(true);
+          expect(Number.isFinite(b) && b >= 0 && b <= 255, label).toBe(true);
+          expect(Number.isFinite(a) && a >= 0 && a <= 1, label).toBe(true);
+        }
+        expect(tuples[0][3], label).toBeCloseTo(0.42, 4);
+        expect(tuples[1][3], label).toBeCloseTo(0.94, 4);
+        expect(tuples[2][3], label).toBeCloseTo(0.36, 4);
+        expect(css, label).toContain(parseColorToRgba(scheme.foundation, 0.94));
+      }
+    }
   });
 });

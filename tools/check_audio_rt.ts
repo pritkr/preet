@@ -4,7 +4,11 @@ import { join } from "node:path";
 
 export const AUDIO_RT_SOURCE_FILES = [
   "packages/audio_rt/boost_limiter.c",
+  "packages/audio_rt/boost_limiter.h",
+  "packages/audio_rt/crossfade.c",
+  "packages/audio_rt/crossfade.h",
   "packages/audio_rt/miniaudio_out.c",
+  "packages/audio_rt/spsc_ring.h",
 ] as const;
 
 export type AudioRtViolationKind = "alloc" | "lock" | "log" | "io" | "ipc";

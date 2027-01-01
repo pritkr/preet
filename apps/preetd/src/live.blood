@@ -8,6 +8,8 @@ namespace preetd_app;
 
 pub const SETTING_KEY_THEME: str = "theme.id"
 pub const UDS_LISTEN_BACKLOG: i32 = 4
+pub const MAX_PROTO_CLIENTS: u64 = 64
+pub const MAX_SOCKET_PATH_BYTES: u64 = 104
 
 pub struct LiveConfig {
     pub db_path: Option<str>,
@@ -328,6 +330,48 @@ priv fn try_send_error_frame(client_fd: i32, msg: str) -> () needs { preet_daemo
     }
 }
 
+/// Validates a Unix domain socket path without echoing raw path bytes in errors.
+/// Rejects empty/whitespace-only paths, paths longer than the portable POSIX
+/// `sun_path` limit, and paths containing CR, LF, or NUL control bytes.
+pub fn validate_socket_path(socket_path: str) -> () fails { preet_contract.IpcErr } {
+    if socket_path.trim().is_empty() {
+        fail preet_contract.IpcErr {
+            kind: .MalformedFrame,
+            message: "socket path must not be empty",
+        }
+    }
+    if socket_path.len() > MAX_SOCKET_PATH_BYTES {
+        fail preet_contract.IpcErr {
+            kind: .MalformedFrame,
+            message: "socket path exceeds maximum length",
+        }
+    }
+    for i in 0..socket_path.len() {
+        let b = socket_path.byte(i)
+        if b == 13u8 || b == 10u8 || b == 0u8 {
+            fail preet_contract.IpcErr {
+                kind: .MalformedFrame,
+                message: "socket path contains forbidden control byte",
+            }
+        }
+    }
+}
+
+/// Registers a protocol client id in a bounded session table. Existing ids are
+/// deduplicated; new ids are rejected once `max_clients` is reached.
+pub fn register_proto_client(mut list: Vec<u64>, conn_id: u64, max_clients: u64) -> bool {
+    for i in 0..list.len() {
+        if list[i] == conn_id {
+            return true
+        }
+    }
+    if list.len() >= max_clients {
+        return false
+    }
+    list.push(conn_id)
+    true
+}
+
 /// Accepts one verified same-UID peer on `listen_fd`, reads one frame into a fixed
 /// 1 MiB buffer, dispatches it through `handle_command`, writes the response frame,
 /// and ALWAYS closes the client fd on completion or error (preventing stream desync).
@@ -378,15 +422,13 @@ pub fn serve_one_uds_client(
 pub fn serve_one_uds_request(
     move rt: DaemonRuntime,
     socket_path: str,
-) -> (DaemonRuntime, bool) needs { preet_daemon_uds_ffi.UdsC, std.mem.Arena } fails { preet_contract.IpcErr } {
-    if socket_path.is_empty() {
-        fail preet_contract.IpcErr {
-            kind: .MalformedFrame,
-            message: "socket path must not be empty",
-        }
-    }
+) -> (DaemonRuntime, bool) needs { preet_daemon_uds_ffi.UdsC, std.sys.Fs, std.mem.Arena } fails { preet_contract.IpcErr } {
+    validate_socket_path(socket_path)?
     let listen_fd = preet_daemon_uds_ffi.listen(socket_path, UDS_LISTEN_BACKLOG)?
-    defer { preet_daemon_uds_ffi.close(listen_fd) }
+    defer {
+        preet_daemon_uds_ffi.close(listen_fd)
+        let _ = cleanup_stale_socket_if_exists(socket_path)
+    }
     serve_one_uds_client(move rt, listen_fd)?
 }
 
@@ -448,12 +490,7 @@ pub fn open_multi_client_uds(
     preet_daemon_uds_ffi.UdsPollC,
     std.mem.Arena,
 } fails { preet_contract.IpcErr } {
-    if socket_path.is_empty() {
-        fail preet_contract.IpcErr {
-            kind: .MalformedFrame,
-            message: "socket path must not be empty",
-        }
-    }
+    validate_socket_path(socket_path)?
     let listen_fd = preet_daemon_uds_ffi.listen(socket_path, 16)?
     try {
         preet_daemon_uds_ffi.poll_server_create(listen_fd, daemon_epoch)?
@@ -462,6 +499,31 @@ pub fn open_multi_client_uds(
             preet_daemon_uds_ffi.close(listen_fd)
             fail err
         },
+    }
+}
+
+/// Removes a stale Unix domain socket path when it exists, returning `true` only
+/// if a stale filesystem entry was successfully unlinked. Callers must ensure no
+/// live daemon currently owns the socket; this helper never runs automatically.
+pub fn cleanup_stale_socket_if_exists(socket_path: str) -> bool needs { std.sys.Fs } {
+    let valid = try {
+        validate_socket_path(socket_path)?
+        true
+    } catch {
+        preet_contract.IpcErr { .. } => false,
+    }
+    if !valid {
+        return false
+    }
+    try {
+        if std.sys.Fs.exists(socket_path)? {
+            std.sys.Fs.remove(socket_path)?
+            true
+        } else {
+            false
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
     }
 }
 
@@ -662,12 +724,7 @@ pub fn checkpoint_sqlite_on_shutdown(db_path: str) -> () needs { preet_storage_s
 }
 
 priv fn add_unique_conn(mut list: Vec<u64>, conn_id: u64) {
-    for i in 0..list.len() {
-        if list[i] == conn_id {
-            return
-        }
-    }
-    list.push(conn_id)
+    let _ = register_proto_client(mut list, conn_id, MAX_PROTO_CLIENTS)
 }
 
 priv fn send_to_proto_clients(
@@ -799,10 +856,14 @@ pub fn serve_multi_client_uds(
     preet_daemon_uds_ffi.UdsC,
     preet_daemon_uds_ffi.UdsPollC,
     preet_storage_sqlite_ffi.SqliteC,
+    std.sys.Fs,
     std.mem.Arena,
 } fails { preet_contract.IpcErr } {
     let srv = open_multi_client_uds(socket_path, rt.host.cursor.epoch)?
-    defer { preet_daemon_uds_ffi.poll_server_destroy(mut srv) }
+    defer {
+        preet_daemon_uds_ffi.poll_server_destroy(mut srv)
+        let _ = cleanup_stale_socket_if_exists(socket_path)
+    }
 
     let cur_rt = rt
     let recv_buf = make_frame_buf()
@@ -913,7 +974,21 @@ pub fn serve_multi_client_uds(
             }
             match hello_opt {
                 .Some(req) => {
-                    add_unique_conn(mut proto_clients, conn_id)
+                    let registered = register_proto_client(mut proto_clients, conn_id, MAX_PROTO_CLIENTS)
+                    if !registered {
+                        // Reject excess sessions without sending ReadyResponse or growing the table.
+                        let _ = try {
+                            preet_daemon_uds_ffi.poll_disconnect(srv, conn_id)?
+                            true
+                        } catch {
+                            preet_contract.IpcErr { .. } => false,
+                        }
+                        processed = processed + 1
+                        if max_requests > 0 && processed >= max_requests {
+                            running = false
+                        }
+                        continue
+                    }
                     let resync = req.known_epoch != 0u64 && req.known_epoch != cur_rt.host.cursor.epoch
                     let ready = build_ready_bytes(cur_rt, resync)
                     let _ = try {

@@ -129,6 +129,16 @@ priv fn is_ascii_ws(b: u8) -> bool {
     b == 32 || b == 9 || b == 13 || b == 10
 }
 
+// Sidecar `.lrc` files written by Windows tools often start with a UTF-8 BOM.
+// Strip it before looking for the leading `[` timestamp so those files still parse.
+priv fn utf8_bom_len(s: str) -> u64 {
+    if s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191 {
+        3
+    } else {
+        0
+    }
+}
+
 priv fn is_ascii_digit(b: u8) -> bool {
     b >= 48 && b <= 57
 }
@@ -284,7 +294,9 @@ pub fn parse_lrc(raw: str, document_revision: u64, source: LyricsSource) -> Prep
     let seq: u64 = 0
 
     for line_idx in 0..raw_lines.len() {
-        let trimmed = raw_lines[line_idx].trim()
+        let line_trimmed = raw_lines[line_idx].trim()
+        let bom_len = utf8_bom_len(line_trimmed)
+        let trimmed = line_trimmed[bom_len..line_trimmed.len()]
         if trimmed.is_empty() {
             continue
         }
@@ -940,4 +952,130 @@ test "parse_lrc handles near-u64 timestamp gaps without overflow traps" {
     assert cur.active_word <= 2
     assert cur.lit_words <= 3
     assert cur.line_progress > 0.0 && cur.line_progress < 1.0
+}
+
+test "parse_lrc strips UTF-8 BOM and sorts out-of-order and duplicate timestamps deterministically" {
+    let sample = "\u{FEFF}[00:05.00]late\n[00:01.00]early a\n[00:05.00]late b\n[00:03.000]middle"
+    let doc = parse_lrc(sample, 61, .SidecarLrc) catch {
+        preet_contract.ParseErr { .. } => {
+            assert false
+            return
+        }
+    }
+    assert doc.document_revision == 61
+    assert doc.source == .SidecarLrc
+    assert doc.is_synced
+    assert doc.lines.len() == 4
+
+    assert doc.lines[0].start_ms == 1000 && doc.lines[0].end_ms == 3000
+    assert doc.lines[0].text == "early a"
+    assert doc.lines[0].words.len() == 2
+
+    assert doc.lines[1].start_ms == 3000 && doc.lines[1].end_ms == 5000
+    assert doc.lines[1].text == "middle"
+    assert doc.lines[1].words.len() == 1
+
+    // Duplicate timestamps keep source order and each falls back to the default line duration.
+    assert doc.lines[2].start_ms == 5000 && doc.lines[2].end_ms == 9000
+    assert doc.lines[2].text == "late"
+    assert doc.lines[3].start_ms == 5000 && doc.lines[3].end_ms == 9000
+    assert doc.lines[3].text == "late b"
+
+    let at_dup = cursor_at(doc, 5000, 1, 0)
+    assert at_dup.active_line == 3
+    assert at_dup.active_word == 0
+    assert at_dup.lit_words == 1
+}
+
+test "parse_lrc splits only ASCII whitespace and keeps Indic clusters, nuktas, and combining marks whole" {
+    let sample = "[00:00.00]  क्\u{200D}ष  क़लम\tश्रोता  \n[00:03.00]e\u{0301} a\u{0308} नमस्ते।"
+    let doc = parse_lrc(sample, 62, .Ytm) catch {
+        preet_contract.ParseErr { .. } => {
+            assert false
+            return
+        }
+    }
+    assert doc.lines.len() == 2
+
+    assert doc.lines[0].text == "क्\u{200D}ष  क़लम\tश्रोता"
+    assert doc.lines[0].words.len() == 3
+    assert doc.lines[0].words[0].text == "क्\u{200D}ष"
+    assert doc.lines[0].words[1].text == "क़लम"
+    assert doc.lines[0].words[2].text == "श्रोता"
+    assert doc.lines[0].words[0].start_ms == 0 && doc.lines[0].words[0].end_ms == 1000
+    assert doc.lines[0].words[1].start_ms == 1000 && doc.lines[0].words[1].end_ms == 2000
+    assert doc.lines[0].words[2].start_ms == 2000 && doc.lines[0].words[2].end_ms == 3000
+
+    assert doc.lines[1].words.len() == 3
+    assert doc.lines[1].words[0].text == "e\u{0301}"
+    assert doc.lines[1].words[1].text == "a\u{0308}"
+    assert doc.lines[1].words[2].text == "नमस्ते।"
+
+    for li in 0..doc.lines.len() {
+        for wi in 0..doc.lines[li].words.len() {
+            let w = doc.lines[li].words[wi].text
+            assert !w.is_empty()
+            assert !w.contains(" ")
+            assert !w.contains("\t")
+        }
+    }
+
+    let cur = cursor_at(doc, 2500, 1, 0)
+    assert cur.active_line == 0
+    assert cur.active_word == 2
+    assert cur.lit_words == 3
+}
+
+test "build_words distributes uneven remainder milliseconds and cursor_at clamps boundaries" {
+    let sample = "[00:00.00]a b c\n[00:01.00]d"
+    let doc = parse_lrc(sample, 63, .BetterLyrics) catch {
+        preet_contract.ParseErr { .. } => {
+            assert false
+            return
+        }
+    }
+    assert doc.lines.len() == 2
+    assert doc.lines[0].words.len() == 3
+    assert doc.lines[0].words[0].start_ms == 0
+    assert doc.lines[0].words[0].end_ms == 333
+    assert doc.lines[0].words[1].start_ms == 333
+    assert doc.lines[0].words[1].end_ms == 666
+    assert doc.lines[0].words[2].start_ms == 666
+    assert doc.lines[0].words[2].end_ms == 1000
+
+    let at_word0 = cursor_at(doc, 0, 1, 0)
+    assert at_word0.active_line == 0
+    assert at_word0.active_word == 0
+    assert at_word0.lit_words == 1
+    assert at_word0.line_progress == 0.0
+
+    let just_before_word1 = cursor_at(doc, 332, 1, 0)
+    assert just_before_word1.active_word == 0
+    assert just_before_word1.lit_words == 1
+
+    let at_word1 = cursor_at(doc, 333, 1, 0)
+    assert at_word1.active_word == 1
+    assert at_word1.lit_words == 2
+
+    let at_word2 = cursor_at(doc, 666, 1, 0)
+    assert at_word2.active_word == 2
+    assert at_word2.lit_words == 3
+
+    let at_next_line = cursor_at(doc, 1000, 1, 0)
+    assert at_next_line.active_line == 1
+    assert at_next_line.active_word == 0
+    assert at_next_line.lit_words == 1
+    assert at_next_line.line_progress == 0.0
+
+    let at_end = cursor_at(doc, 5000, 1, 0)
+    assert at_end.active_line == 1
+    assert at_end.active_word == 0
+    assert at_end.lit_words == 1
+    assert at_end.line_progress == 1.0
+
+    let clamped = cursor_at(doc, std.u64.MAX, 1, 0)
+    assert clamped.active_line == 1
+    assert clamped.active_word == 0
+    assert clamped.lit_words == 1
+    assert clamped.line_progress == 1.0
 }

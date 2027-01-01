@@ -537,6 +537,38 @@ Java_dev_preet_music_core_PreetDspAudioProcessor_nativeProcessInterleavedF32(
     preet_limiter_process_interleaved(lim, (float *)addr, (size_t)frames);
 }
 
+/*
+ * Lock-free EQ snapshot update: zero alloc, zero lock, zero log, zero IPC.
+ * Copies PREET_EQ_BAND_COUNT floats into a stack buffer and publishes them via
+ * the limiter's atomic EQ snapshot. Fails closed on invalid handle, null/short
+ * array, or pending JNI exception.
+ */
+JNIEXPORT void JNICALL
+Java_dev_preet_music_core_PreetDspAudioProcessor_nativeSetEqBands(
+    JNIEnv      *env,
+    jobject      thiz,
+    jlong        handle,
+    jfloatArray  gains_db
+) {
+    (void)thiz;
+    if (handle == 0L || gains_db == NULL) {
+        return;
+    }
+    if ((*env)->GetArrayLength(env, gains_db) < PREET_EQ_BAND_COUNT) {
+        return;
+    }
+    jfloat buf[PREET_EQ_BAND_COUNT];
+    (*env)->GetFloatArrayRegion(env, gains_db, 0, PREET_EQ_BAND_COUNT, buf);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return;
+    }
+    preet_limiter_set_eq_bands(
+        (PreetBoostLimiter *)(uintptr_t)handle,
+        (const float *)buf
+    );
+}
+
 JNIEXPORT void JNICALL
 Java_dev_preet_music_core_PreetDspAudioProcessor_nativeReset(
     JNIEnv  *env,

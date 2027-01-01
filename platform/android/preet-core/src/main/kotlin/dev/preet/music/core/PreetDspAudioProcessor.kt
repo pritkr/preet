@@ -4,6 +4,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicIntegerArray
 
 /**
  * Minimal Media3-style `AudioProcessor` for Preet's 0–200% (`0.0–2.0`)
@@ -40,12 +41,30 @@ class PreetDspAudioProcessor(
         const val MIN_SAMPLE_RATE_HZ: Int = 8_000
         const val MAX_SAMPLE_RATE_HZ: Int = 192_000
 
+        const val EQ_BAND_COUNT: Int = 10
+        const val MIN_EQ_GAIN_DB: Float = -12.0f
+        const val MAX_EQ_GAIN_DB: Float = 12.0f
+
         private const val DEFAULT_SCRATCH_FRAMES: Int = 2048
         private const val BYTES_PER_FLOAT: Int = 4
     }
 
     // Lock-free IEEE-754 float bits for the requested DSP pre-gain (0.0..2.0).
     private val targetBoostBits = AtomicInteger(java.lang.Float.floatToRawIntBits(UNITY_GAIN))
+
+    // Lock-free IEEE-754 float bits per EQ band gain in dB ([-12.0, +12.0]).
+    private val eqGainBits = AtomicIntegerArray(EQ_BAND_COUNT).also { bits ->
+        val zeroBits = java.lang.Float.floatToRawIntBits(0.0f)
+        for (i in 0 until EQ_BAND_COUNT) {
+            bits.set(i, zeroBits)
+        }
+    }
+
+    // Signals queueInput/onConfigure to publish the latest EQ snapshot to native.
+    private val eqDirty = AtomicBoolean(false)
+
+    // Pre-allocated EQ snapshot scratch; only touched under lifecycleLock.
+    private val eqScratch = FloatArray(EQ_BAND_COUNT)
 
     // Terminal release latch so destroyed processors cannot resurrect a native handle.
     private val released = AtomicBoolean(false)
@@ -78,6 +97,41 @@ class PreetDspAudioProcessor(
     fun getBoostGain(): Float {
         val raw = java.lang.Float.intBitsToFloat(targetBoostBits.get())
         return if (raw.isFinite()) raw.coerceIn(MIN_BOOST_GAIN, MAX_BOOST_GAIN) else UNITY_GAIN
+    }
+
+    /**
+     * Sets the 10-band EQ curve in dB. Each band is clamped to [-12.0, +12.0];
+     * non-finite values and missing indices become 0.0f. Lock-free and
+     * allocation-free; the audio thread applies the snapshot on its next block.
+     */
+    fun setEqBands(gainsDb: FloatArray) {
+        for (i in 0 until EQ_BAND_COUNT) {
+            val raw = if (i < gainsDb.size) gainsDb[i] else 0.0f
+            val clamped = if (raw.isFinite()) {
+                raw.coerceIn(MIN_EQ_GAIN_DB, MAX_EQ_GAIN_DB)
+            } else {
+                0.0f
+            }
+            eqGainBits.set(i, java.lang.Float.floatToRawIntBits(clamped))
+        }
+        eqDirty.set(true)
+    }
+
+    /**
+     * Copies the current EQ curve (decoded finite clamped dB values) into [out]
+     * up to minOf(out.size, EQ_BAND_COUNT) and returns [out].
+     */
+    fun getEqBands(out: FloatArray = FloatArray(EQ_BAND_COUNT)): FloatArray {
+        val count = minOf(out.size, EQ_BAND_COUNT)
+        for (i in 0 until count) {
+            val raw = java.lang.Float.intBitsToFloat(eqGainBits.get(i))
+            out[i] = if (raw.isFinite()) {
+                raw.coerceIn(MIN_EQ_GAIN_DB, MAX_EQ_GAIN_DB)
+            } else {
+                0.0f
+            }
+        }
+        return out
     }
 
     /**
@@ -128,6 +182,9 @@ class PreetDspAudioProcessor(
         activeFormat = inputFormat
         outputBuffer = emptyBuffer
         inputEnded = false
+        // Push the current EQ curve so it survives sample-rate reconfiguration.
+        eqDirty.set(false)
+        syncEqToNativeLocked(nativeLimiterHandle)
         return inputFormat
     }
 
@@ -174,6 +231,9 @@ class PreetDspAudioProcessor(
         val frames = copyBytes / frameBytes
         val gain = getBoostGain()
         if (frames > 0) {
+            if (eqDirty.compareAndSet(true, false)) {
+                syncEqToNativeLocked(handle)
+            }
             nativeProcessInterleavedF32(
                 handle = handle,
                 buffer = scratchBuffer,
@@ -243,6 +303,22 @@ class PreetDspAudioProcessor(
         }
     }
 
+    /** Copies eqGainBits into the pre-allocated scratch and publishes it to native. Zero allocation. */
+    private fun syncEqToNativeLocked(handle: Long) {
+        if (handle == 0L) {
+            return
+        }
+        for (i in 0 until EQ_BAND_COUNT) {
+            val raw = java.lang.Float.intBitsToFloat(eqGainBits.get(i))
+            eqScratch[i] = if (raw.isFinite()) {
+                raw.coerceIn(MIN_EQ_GAIN_DB, MAX_EQ_GAIN_DB)
+            } else {
+                0.0f
+            }
+        }
+        nativeSetEqBands(handle, eqScratch)
+    }
+
     // Thin JNI bindings to packages/audio_rt/boost_limiter.c.
     private external fun nativeCreate(sampleRateHz: Int): Long
 
@@ -253,6 +329,8 @@ class PreetDspAudioProcessor(
         channels: Int,
         preGain: Float,
     )
+
+    private external fun nativeSetEqBands(handle: Long, gainsDb: FloatArray)
 
     private external fun nativeReset(handle: Long)
     private external fun nativeDestroy(handle: Long)

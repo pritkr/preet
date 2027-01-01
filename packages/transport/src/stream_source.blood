@@ -166,6 +166,9 @@ pub fn stream_session_seek(
     if s.total_bytes == 0 || target_offset >= s.total_bytes {
         fail transport_err(.RangeRejected, 416, "seek offset out of range")
     }
+    if s.discontinuity_id == std.u64.MAX {
+        fail transport_err(.IoFailed, 0, "stream discontinuity counter overflow")
+    }
     StreamSessionState {
         kind: s.kind,
         total_bytes: s.total_bytes,
@@ -257,8 +260,15 @@ pub fn stream_session_next_chunk(
     if s.eof {
         fail transport_err(.RangeRejected, 416, "stream already at eof")
     }
+    if s.chunks_fetched == std.u64.MAX {
+        fail transport_err(.IoFailed, 0, "stream chunk counter overflow")
+    }
     let range = plan_range_request(s.byte_offset, s.total_bytes, requested_chunk_bytes)?
-    let next_offset = range.end_inclusive + 1
+    let next_offset: u64 = if range.end_inclusive == std.u64.MAX {
+        std.u64.MAX
+    } else {
+        range.end_inclusive + 1
+    }
     let next = StreamSessionState {
         kind: s.kind,
         total_bytes: s.total_bytes,
@@ -272,3 +282,88 @@ pub fn stream_session_next_chunk(
     (next, range)
 }
 
+
+/// Marks a stream session as expired after an auth/URL rejection (401/403/410).
+pub fn stream_session_mark_expired(s: StreamSessionState) -> StreamSessionState {
+    StreamSessionState {
+        kind: s.kind,
+        total_bytes: s.total_bytes,
+        byte_offset: s.byte_offset,
+        discontinuity_id: s.discontinuity_id,
+        chunks_fetched: s.chunks_fetched,
+        cancelled: s.cancelled,
+        session_expired: true,
+        eof: s.eof,
+    }
+}
+
+/// Refreshes a stream session after its signed URL expires. Preserves the current
+/// byte offset when still within the refreshed length, otherwise restarts at zero.
+pub fn stream_session_refresh_url(
+    s: StreamSessionState,
+    new_total_bytes: u64,
+) -> StreamSessionState fails { TransportErr } {
+    if s.cancelled {
+        fail transport_err(.Forbidden, 0, "stream session cancelled")
+    }
+    if new_total_bytes == 0 {
+        fail transport_err(.RangeRejected, 416, "refreshed stream total length must be positive")
+    }
+    if s.discontinuity_id == std.u64.MAX {
+        fail transport_err(.IoFailed, 0, "stream discontinuity counter overflow")
+    }
+    let next_offset: u64 = if s.byte_offset < new_total_bytes {
+        s.byte_offset
+    } else {
+        0
+    }
+    StreamSessionState {
+        kind: s.kind,
+        total_bytes: new_total_bytes,
+        byte_offset: next_offset,
+        discontinuity_id: s.discontinuity_id + 1,
+        chunks_fetched: s.chunks_fetched,
+        cancelled: false,
+        session_expired: false,
+        eof: false,
+    }
+}
+
+/// Records received chunk bytes into a stream session. Rejects zero-length chunks
+/// unless the stream has already reached EOF, and clamps progress to `total_bytes`.
+pub fn stream_session_record_chunk(
+    s: StreamSessionState,
+    bytes_received: u64,
+) -> StreamSessionState fails { TransportErr } {
+    if s.cancelled {
+        fail transport_err(.Forbidden, 0, "stream session cancelled")
+    }
+    if s.session_expired {
+        fail transport_err(.Forbidden, 401, "stream session expired")
+    }
+    if bytes_received == 0 && !s.eof {
+        fail transport_err(.IoFailed, 0, "zero-length stream chunk")
+    }
+    if s.byte_offset > std.u64.MAX - bytes_received {
+        fail transport_err(.IoFailed, 0, "stream byte offset overflow")
+    }
+    if s.chunks_fetched == std.u64.MAX {
+        fail transport_err(.IoFailed, 0, "stream chunk counter overflow")
+    }
+    let advanced: u64 = s.byte_offset + bytes_received
+    let clamped: u64 = if advanced > s.total_bytes {
+        s.total_bytes
+    } else {
+        advanced
+    }
+    StreamSessionState {
+        kind: s.kind,
+        total_bytes: s.total_bytes,
+        byte_offset: clamped,
+        discontinuity_id: s.discontinuity_id,
+        chunks_fetched: s.chunks_fetched + 1,
+        cancelled: false,
+        session_expired: false,
+        eof: clamped >= s.total_bytes || s.eof,
+    }
+}

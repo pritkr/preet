@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LARGE_PAYLOAD_BYTES 65536u
@@ -110,6 +111,20 @@ static void *malformed_server(void *arg) {
     write_raw_all(c3, hdr, 4);
     write_raw_all(c3, (const uint8_t *)"part", 4);
     preet_uds_close(c3);
+
+    /* Conn 4: all-ones u32 length never wraps; rejected as too large. */
+    int c4 = -1;
+    assert(preet_uds_accept(ctx->listen_fd, &c4) == PREET_UDS_OK);
+    write_u32_le(hdr, 0xFFFFFFFFu);
+    write_raw_all(c4, hdr, 4);
+    preet_uds_close(c4);
+
+    /* Conn 5: legal declared size that exceeds the caller buffer. */
+    int c5 = -1;
+    assert(preet_uds_accept(ctx->listen_fd, &c5) == PREET_UDS_OK);
+    write_u32_le(hdr, 1024u);
+    write_raw_all(c5, hdr, 4);
+    preet_uds_close(c5);
 
     ctx->rc = PREET_UDS_OK;
     return NULL;
@@ -216,6 +231,21 @@ static void test_malformed_frames(const char *sock_path) {
     assert(preet_uds_connect(sock_path, &c3) == PREET_UDS_OK);
     assert(preet_uds_recv_frame(c3, buf, sizeof(buf), &rx_len) == PREET_UDS_ERR_EOF);
     preet_uds_close(c3);
+
+    /* Conn 4: all-ones declared length is oversize, not wrapped. */
+    int c4 = -1;
+    assert(preet_uds_connect(sock_path, &c4) == PREET_UDS_OK);
+    assert(preet_uds_recv_frame(c4, buf, sizeof(buf), &rx_len) ==
+           PREET_UDS_ERR_FRAME_TOO_LARGE);
+    preet_uds_close(c4);
+
+    /* Conn 5: declared size larger than caller capacity. */
+    int c5 = -1;
+    assert(preet_uds_connect(sock_path, &c5) == PREET_UDS_OK);
+    uint8_t tiny[16];
+    assert(preet_uds_recv_frame(c5, tiny, sizeof(tiny), &rx_len) ==
+           PREET_UDS_ERR_BUFFER_TOO_SMALL);
+    preet_uds_close(c5);
 
     assert(pthread_join(th, NULL) == 0);
     assert(ctx.rc == PREET_UDS_OK);
@@ -369,6 +399,209 @@ static void test_stale_socket_recovery_and_live_guard(const char *sock_path) {
     assert(unlink(sock_path) == 0);
 }
 
+#define PARTIAL_READ_PAYLOAD 4096u
+#define PARTIAL_WRITE_PAYLOAD 131072u
+
+typedef struct disconnect_ctx {
+    int listen_fd;
+    int second_recv_rc;
+    int echo_rc;
+    int first_rc;
+} disconnect_ctx_t;
+
+static void sleep_ms(long ms) {
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+    }
+}
+
+static void *partial_read_server(void *arg) {
+    server_ctx_t *ctx = (server_ctx_t *)arg;
+    int conn_fd = -1;
+    int rc = preet_uds_accept(ctx->listen_fd, &conn_fd);
+    assert(rc == PREET_UDS_OK);
+
+    uint8_t buf[PARTIAL_READ_PAYLOAD];
+    size_t got = 0;
+    rc = preet_uds_recv_frame(conn_fd, buf, sizeof(buf), &got);
+    assert(rc == PREET_UDS_OK);
+    assert(got == PARTIAL_READ_PAYLOAD);
+    for (size_t i = 0; i < got; i++) {
+        assert(buf[i] == (uint8_t)((i * 7u + 3u) & 0xFFu));
+    }
+    assert(preet_uds_send_frame(conn_fd, buf, got) == PREET_UDS_OK);
+
+    preet_uds_close(conn_fd);
+    ctx->rc = PREET_UDS_OK;
+    return NULL;
+}
+
+static void test_partial_read_recovery(const char *sock_path) {
+    int listen_fd = -1;
+    assert(preet_uds_listen(sock_path, 4, &listen_fd) == PREET_UDS_OK);
+
+    server_ctx_t ctx = { .listen_fd = listen_fd, .rc = -999 };
+    pthread_t th;
+    assert(pthread_create(&th, NULL, partial_read_server, &ctx) == 0);
+
+    int fd = -1;
+    assert(preet_uds_connect(sock_path, &fd) == PREET_UDS_OK);
+
+    uint8_t payload[PARTIAL_READ_PAYLOAD];
+    for (size_t i = 0; i < PARTIAL_READ_PAYLOAD; i++) {
+        payload[i] = (uint8_t)((i * 7u + 3u) & 0xFFu);
+    }
+    uint8_t header[4];
+    write_u32_le(header, PARTIAL_READ_PAYLOAD);
+
+    /* Split the 4-byte header into two writes, then dribble the payload. */
+    assert(write(fd, header, 2) == 2);
+    sleep_ms(2);
+    assert(write(fd, header + 2, 2) == 2);
+    sleep_ms(2);
+    size_t off = 0;
+    while (off < PARTIAL_READ_PAYLOAD) {
+        size_t chunk = PARTIAL_READ_PAYLOAD - off;
+        if (chunk > 53u) {
+            chunk = 53u;
+        }
+        ssize_t n = write(fd, payload + off, chunk);
+        assert(n > 0);
+        off += (size_t)n;
+        sleep_ms(1);
+    }
+
+    uint8_t echo[PARTIAL_READ_PAYLOAD];
+    size_t echo_len = 0;
+    assert(preet_uds_recv_frame(fd, echo, sizeof(echo), &echo_len) == PREET_UDS_OK);
+    assert(echo_len == PARTIAL_READ_PAYLOAD);
+    assert(memcmp(echo, payload, PARTIAL_READ_PAYLOAD) == 0);
+
+    preet_uds_close(fd);
+    assert(pthread_join(th, NULL) == 0);
+    assert(ctx.rc == PREET_UDS_OK);
+    preet_uds_close(listen_fd);
+    assert(unlink(sock_path) == 0);
+}
+
+typedef struct drain_ctx {
+    int fd;
+    uint8_t *out;
+    size_t want;
+} drain_ctx_t;
+
+static void *slow_drain_reader(void *arg) {
+    drain_ctx_t *ctx = (drain_ctx_t *)arg;
+    size_t have = 0;
+    while (have < ctx->want) {
+        uint8_t chunk[1024];
+        size_t step = ctx->want - have;
+        if (step > sizeof(chunk)) {
+            step = sizeof(chunk);
+        }
+        ssize_t n = read(ctx->fd, chunk, step);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        assert(n > 0);
+        memcpy(ctx->out + have, chunk, (size_t)n);
+        have += (size_t)n;
+        sleep_ms(1);
+    }
+    return NULL;
+}
+
+static void test_partial_write_recovery(void) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+    /* Shrink the send buffer so send() must complete across many partial writes. */
+    int small = 4096;
+    assert(setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &small, (socklen_t)sizeof(small)) == 0);
+
+    uint8_t *payload = (uint8_t *)malloc(PARTIAL_WRITE_PAYLOAD);
+    uint8_t *received = (uint8_t *)malloc(PARTIAL_WRITE_PAYLOAD + 4u);
+    assert(payload != NULL && received != NULL);
+    for (size_t i = 0; i < PARTIAL_WRITE_PAYLOAD; i++) {
+        payload[i] = (uint8_t)((i * 13u + 11u) & 0xFFu);
+    }
+
+    drain_ctx_t dctx = { .fd = sv[1], .out = received, .want = PARTIAL_WRITE_PAYLOAD + 4u };
+    pthread_t th;
+    assert(pthread_create(&th, NULL, slow_drain_reader, &dctx) == 0);
+
+    assert(preet_uds_send_frame(sv[0], payload, PARTIAL_WRITE_PAYLOAD) == PREET_UDS_OK);
+    assert(pthread_join(th, NULL) == 0);
+
+    uint8_t hdr[4];
+    write_u32_le(hdr, PARTIAL_WRITE_PAYLOAD);
+    assert(memcmp(received, hdr, 4) == 0);
+    assert(memcmp(received + 4, payload, PARTIAL_WRITE_PAYLOAD) == 0);
+
+    free(payload);
+    free(received);
+    preet_uds_close(sv[0]);
+    preet_uds_close(sv[1]);
+}
+
+static void *clean_disconnect_server(void *arg) {
+    disconnect_ctx_t *ctx = (disconnect_ctx_t *)arg;
+    int conn_fd = -1;
+    int rc = preet_uds_accept(ctx->listen_fd, &conn_fd);
+    assert(rc == PREET_UDS_OK);
+
+    uint8_t buf[32];
+    size_t got = 0;
+    ctx->first_rc = preet_uds_recv_frame(conn_fd, buf, sizeof(buf), &got);
+    if (ctx->first_rc == PREET_UDS_OK) {
+        ctx->echo_rc = preet_uds_send_frame(conn_fd, buf, got);
+    }
+    /* Client half-closes after the echoed frame; server must see clean EOF. */
+    ctx->second_recv_rc = preet_uds_recv_frame(conn_fd, buf, sizeof(buf), &got);
+    preet_uds_close(conn_fd);
+    return NULL;
+}
+
+static void test_clean_peer_disconnect(const char *sock_path) {
+    int listen_fd = -1;
+    assert(preet_uds_listen(sock_path, 4, &listen_fd) == PREET_UDS_OK);
+
+    disconnect_ctx_t dctx;
+    memset(&dctx, 0, sizeof(dctx));
+    dctx.listen_fd = listen_fd;
+    dctx.first_rc = -999;
+    dctx.echo_rc = -999;
+    dctx.second_recv_rc = -999;
+    pthread_t th;
+    assert(pthread_create(&th, NULL, clean_disconnect_server, &dctx) == 0);
+
+    int fd = -1;
+    assert(preet_uds_connect(sock_path, &fd) == PREET_UDS_OK);
+    assert(preet_uds_send_frame(fd, (const uint8_t *)"bye", 3) == PREET_UDS_OK);
+    uint8_t echo[16];
+    size_t echo_len = 0;
+    assert(preet_uds_recv_frame(fd, echo, sizeof(echo), &echo_len) == PREET_UDS_OK);
+    assert(echo_len == 3 && memcmp(echo, "bye", 3) == 0);
+
+    /* Clean half-close: peer sees EOF, not a system error. */
+    assert(shutdown(fd, SHUT_WR) == 0);
+    assert(pthread_join(th, NULL) == 0);
+    assert(dctx.first_rc == PREET_UDS_OK);
+    assert(dctx.echo_rc == PREET_UDS_OK);
+    assert(dctx.second_recv_rc == PREET_UDS_ERR_EOF);
+
+    /* Server closed after EOF; client read observes the same clean EOF twice. */
+    size_t got = 0;
+    assert(preet_uds_recv_frame(fd, echo, sizeof(echo), &got) == PREET_UDS_ERR_EOF);
+    assert(preet_uds_recv_frame(fd, echo, sizeof(echo), &got) == PREET_UDS_ERR_EOF);
+
+    preet_uds_close(fd);
+    preet_uds_close(listen_fd);
+    assert(unlink(sock_path) == 0);
+}
+
 int main(void) {
     char dir_tmpl[] = "/tmp/preet_uds_XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
@@ -383,6 +616,9 @@ int main(void) {
     test_malformed_frames(sock_path);
     test_sigpipe_on_peer_disconnect(sock_path);
     test_stale_socket_recovery_and_live_guard(sock_path);
+    test_partial_read_recovery(sock_path);
+    test_partial_write_recovery();
+    test_clean_peer_disconnect(sock_path);
 
     /* Ensure temp socket and directory are fully removed. */
     struct stat st;

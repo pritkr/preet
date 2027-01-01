@@ -4,17 +4,114 @@ namespace preet_innertube;
 pub enum AudioCodec {
     Opus,
     Aac,
+    Flac,
     Other,
+}
+
+@derive(Copy, Eq)
+pub enum QualityTier {
+    Low,
+    Medium,
+    High,
+    Opus,
+    Lossless,
+}
+
+@derive(Copy, Eq)
+pub enum PlayabilityStatus {
+    Ok,
+    Unplayable,
+    LoginRequired,
+    AgeCheckRequired,
+    LiveStreamOffline,
+    ContentCheckRequired,
+    Error,
+}
+
+pub struct PlayabilityInfo {
+    pub status: PlayabilityStatus,
+    pub raw_status: str,
+    pub reason: str,
+    pub playable_in_embed: bool,
+}
+
+@derive(Copy, Eq)
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct SignatureCipher {
+    pub url: str,
+    pub sig: str,
+    pub sp: str,
+}
+
+pub struct CaptionTrackInfo {
+    pub base_url: str,
+    pub language_code: str,
+    pub label: str,
+    pub is_auto_generated: bool,
+    pub is_translatable: bool,
+}
+
+@derive(Copy)
+pub struct AudioConfig {
+    pub loudness_db_x100: Option<i64>,
+    pub perceptual_loudness_db_x100: Option<i64>,
+    pub enable_per_format_loudness: bool,
+}
+
+pub struct VideoDetails {
+    pub video_id: str,
+    pub title: str,
+    pub author: str,
+    pub channel_id: str,
+    pub length_ms: u64,
+    pub view_count: u64,
+    pub is_live: bool,
+    pub is_live_content: bool,
+    pub is_private: bool,
+    pub thumbnails: Vec<Thumbnail>,
 }
 
 pub struct StreamCandidate {
     pub itag: u32,
     pub url: str,
+    pub signature_cipher: Option<SignatureCipher>,
     pub mime_type: str,
+    pub codecs: str,
     pub bitrate_bps: u64,
+    pub average_bitrate_bps: u64,
     pub content_length: u64,
+    pub init_range: Option<ByteRange>,
+    pub index_range: Option<ByteRange>,
+    pub approx_duration_ms: u64,
+    pub audio_sample_rate: u32,
+    pub audio_channels: u8,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u16,
+    pub quality_label: str,
     pub is_audio_only: bool,
+    pub is_drc: bool,
+    pub has_n_param: bool,
+    pub has_pot_param: bool,
     pub codec: AudioCodec,
+}
+
+pub struct PlayerResponse {
+    pub playability: PlayabilityInfo,
+    pub video_details: Option<VideoDetails>,
+    pub audio_config: Option<AudioConfig>,
+    pub expires_in_seconds: u64,
+    pub hls_manifest_url: Option<str>,
+    pub dash_manifest_url: Option<str>,
+    pub server_abr_streaming_url: Option<str>,
+    pub adaptive_formats: Vec<StreamCandidate>,
+    pub formats: Vec<StreamCandidate>,
+    pub captions: Vec<CaptionTrackInfo>,
+    pub visitor_data: Option<str>,
 }
 
 pub struct InnerTubeResponse {
@@ -22,54 +119,281 @@ pub struct InnerTubeResponse {
     pub body: str,
 }
 
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 {
+        .Some(b - 48)
+    } else if b >= 65 && b <= 70 {
+        .Some(b - 55)
+    } else if b >= 97 && b <= 102 {
+        .Some(b - 87)
+    } else {
+        .None
+    }
+}
+
+pub fn percent_decode(raw: str) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == 43 {
+            out.push_byte(32)
+            i = i + 1
+        } else if b == 37 && i + 2 < n {
+            match (hex_val(raw.byte(i + 1)), hex_val(raw.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi << 4) | lo)
+                    i = i + 3
+                },
+                _ => {
+                    out.push_byte(b)
+                    i = i + 1
+                },
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn is_unreserved(b: u8) -> bool {
+    (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57)
+        || b == 45
+        || b == 95
+        || b == 46
+        || b == 126
+}
+
+pub fn percent_encode(raw: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if is_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            out.push_byte(hex.byte(((b >> 4) & 15).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+pub fn extract_query_param(url: str, target_key: str) -> Option<str> {
+    let q_idx: u64 = try {
+        url.find("?")? + 1
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let end: u64 = try {
+        url.find_from("#", q_idx)?
+    } catch {
+        std.NotFound { .. } => url.len(),
+    }
+    let pos = q_idx
+    while pos < end {
+        let found_amp: u64 = try {
+            url.find_from("&", pos)?
+        } catch {
+            std.NotFound { .. } => end,
+        }
+        let amp = if found_amp < end { found_amp } else { end }
+        let eq: Option<u64> = try {
+            let i = url.find_from("=", pos)?
+            if i < amp { .Some(i) } else { .None }
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if eq is .Some(eq_pos) {
+            let k = url[pos..eq_pos]
+            if k == target_key {
+                let val_owned = url[eq_pos + 1..amp].clone()
+                return .Some(percent_decode(val_owned))
+            }
+        }
+        pos = amp + 1
+    }
+    .None
+}
+
+pub fn needs_n_solve(url: str) -> bool {
+    match extract_query_param(url, "n") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+}
+
+pub fn has_pot_param(url: str) -> bool {
+    match extract_query_param(url, "pot") {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+}
+
+pub fn parse_signature_cipher(raw: str) -> Option<SignatureCipher> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let url = match extract_query_param("?$trimmed", "url") {
+        .Some(u) if !u.trim().is_empty() => u,
+        _ => return .None,
+    }
+    let sig = extract_query_param("?$trimmed", "s") ?? ""
+    if sig.is_empty() {
+        return .None
+    }
+    let sp = extract_query_param("?$trimmed", "sp") ?? "signature"
+    let clean_sp = if sp.trim().is_empty() { "signature" } else { sp }
+    .Some(SignatureCipher {
+        url,
+        sig,
+        sp: clean_sp,
+    })
+}
+
+pub fn assemble_signed_url(cipher: SignatureCipher, solved_sig: str) -> str fails { preet_contract.ParseErr } {
+    if cipher.url.trim().is_empty() {
+        fail preet_contract.ParseErr {
+            field: "url",
+            message: "signature cipher url must be non-empty",
+        }
+    }
+    if solved_sig.is_empty() {
+        fail preet_contract.ParseErr {
+            field: "sig",
+            message: "solved signature must be non-empty",
+        }
+    }
+    let sp_name = if cipher.sp.trim().is_empty() { "signature" } else { cipher.sp }
+    let sep = if cipher.url.contains("?") { "&" } else { "?" }
+    let encoded = percent_encode(solved_sig)
+    "${cipher.url}$sep$sp_name=$encoded"
+}
+
 pub fn classify_codec(itag: u32, mime_type: str) -> AudioCodec {
-    if itag == 251 || itag == 250 || itag == 249 || mime_type.contains("opus") {
+    if itag == 251 || itag == 250 || itag == 249 || itag == 774 || mime_type.contains("opus") {
         .Opus
-    } else if itag == 140 || itag == 141 || itag == 139 || mime_type.contains("mp4a") || mime_type.contains("aac") {
+    } else if itag == 140 || itag == 141 || itag == 139 || itag == 774 || mime_type.contains("mp4a") || mime_type.contains("aac") {
         .Aac
+    } else if mime_type.contains("flac") || mime_type.contains("alac") {
+        .Flac
     } else {
         .Other
     }
 }
 
+priv fn extract_codecs_from_mime(mime_type: str) -> str {
+    let marker = "codecs=\""
+    let start: u64 = try {
+        mime_type.find(marker)? + marker.len()
+    } catch {
+        std.NotFound { .. } => return "",
+    }
+    let end: u64 = try {
+        mime_type.find_from("\"", start)?
+    } catch {
+        std.NotFound { .. } => return "",
+    }
+    mime_type[start..end].clone()
+}
+
+priv fn parse_u64_tolerant(c: std.json.Cursor, key: str) -> u64 fails { preet_contract.ParseErr } {
+    let f = match opt_field(c, key)? {
+        .Some(node) => node,
+        .None => return 0,
+    }
+    if as_u64_opt(f) is .Some(v) {
+        return v
+    }
+    if as_str_opt(f) is .Some(s) {
+        return std.num.parse_u64(s.trim()) catch {
+            std.Malformed { .. } => 0,
+            std.Overflow { .. } => 0,
+        }
+    }
+    0
+}
+
+priv fn parse_byte_range(c: std.json.Cursor, key: str) -> Option<ByteRange> fails { preet_contract.ParseErr } {
+    let obj = match opt_field(c, key)? {
+        .Some(o) => o,
+        .None => return .None,
+    }
+    let start = parse_u64_tolerant(obj, "start")?
+    let end = parse_u64_tolerant(obj, "end")?
+    if end < start {
+        return .None
+    }
+    .Some(ByteRange { start, end })
+}
+
 pub fn score_candidate(c: StreamCandidate) -> u64 {
-    if c.url.trim().is_empty() {
+    if c.url.trim().is_empty() && c.signature_cipher.is_none() {
         return 0
     }
     let audio_tier: u64 = if c.is_audio_only { 1_000_000_000 } else { 100_000_000 }
     let codec_tier: u64 = match c.codec {
+        .Flac => 400_000_000,
         .Opus => 300_000_000,
         .Aac => 200_000_000,
         .Other => 100_000_000,
     }
-    let bitrate_part: u64 = if c.bitrate_bps > 99_999_999 {
-        99_999_999
+    let direct_bonus: u64 = if !c.url.trim().is_empty() { 100_000_000 } else { 0 }
+    let drc_penalty: u64 = if c.is_drc { 0 } else { 5_000_000 }
+    let bitrate_part: u64 = if c.bitrate_bps > 4_999_999 {
+        4_999_999
     } else {
         c.bitrate_bps
     }
-    audio_tier + codec_tier + bitrate_part
+    audio_tier + codec_tier + direct_bonus + drc_penalty + bitrate_part
+}
+
+priv fn clone_cipher(cipher: Option<SignatureCipher>) -> Option<SignatureCipher> {
+    match cipher {
+        .Some(sc) => .Some(SignatureCipher {
+            url: sc.url.clone(),
+            sig: sc.sig.clone(),
+            sp: sc.sp.clone(),
+        }),
+        .None => .None,
+    }
 }
 
 priv fn clone_candidate(c: StreamCandidate) -> StreamCandidate {
     StreamCandidate {
         itag: c.itag,
         url: c.url.clone(),
+        signature_cipher: clone_cipher(c.signature_cipher),
         mime_type: c.mime_type.clone(),
+        codecs: c.codecs.clone(),
         bitrate_bps: c.bitrate_bps,
+        average_bitrate_bps: c.average_bitrate_bps,
         content_length: c.content_length,
+        init_range: c.init_range,
+        index_range: c.index_range,
+        approx_duration_ms: c.approx_duration_ms,
+        audio_sample_rate: c.audio_sample_rate,
+        audio_channels: c.audio_channels,
+        width: c.width,
+        height: c.height,
+        fps: c.fps,
+        quality_label: c.quality_label.clone(),
         is_audio_only: c.is_audio_only,
+        is_drc: c.is_drc,
+        has_n_param: c.has_n_param,
+        has_pot_param: c.has_pot_param,
         codec: c.codec,
     }
 }
 
-// Filters out empty URLs and returns candidates sorted highest score first.
-pub fn rank_candidates(candidates: [StreamCandidate]) -> Vec<StreamCandidate> {
-    let ranked: Vec<StreamCandidate> = []
-    for c in candidates {
-        if !c.url.trim().is_empty() {
-            ranked.push(clone_candidate(c))
-        }
-    }
+priv fn sort_by_score_desc(mut ranked: Vec<StreamCandidate>) {
     ranked.sort_by { a, b =>
         let sa = score_candidate(a)
         let sb = score_candidate(b)
@@ -81,6 +405,17 @@ pub fn rank_candidates(candidates: [StreamCandidate]) -> Vec<StreamCandidate> {
             .Equal
         }
     }
+}
+
+// Filters out unusable entries (neither direct url nor signatureCipher) and sorts highest score first.
+pub fn rank_candidates(candidates: [StreamCandidate]) -> Vec<StreamCandidate> {
+    let ranked: Vec<StreamCandidate> = []
+    for c in candidates {
+        if !c.url.trim().is_empty() || c.signature_cipher.is_some() {
+            ranked.push(clone_candidate(c))
+        }
+    }
+    sort_by_score_desc(mut ranked)
     ranked
 }
 
@@ -92,32 +427,367 @@ pub fn pick_best_audio(candidates: [StreamCandidate]) -> Option<StreamCandidate>
     .Some(clone_candidate(ranked[0]))
 }
 
+pub fn pick_audio_for_quality(candidates: [StreamCandidate], tier: QualityTier) -> Option<StreamCandidate> {
+    let audio: Vec<StreamCandidate> = []
+    for c in candidates {
+        if c.is_audio_only && (!c.url.trim().is_empty() || c.signature_cipher.is_some()) {
+            audio.push(clone_candidate(c))
+        }
+    }
+    if audio.is_empty() {
+        return pick_best_audio(candidates)
+    }
+    match tier {
+        QualityTier.Low => {
+            let best: Option<StreamCandidate> = .None
+            for c in audio {
+                match best {
+                    .None => best = .Some(clone_candidate(c)),
+                    .Some(cur) => {
+                        let c_ok = c.bitrate_bps >= 32_000
+                        let cur_ok = cur.bitrate_bps >= 32_000
+                        if (c_ok && !cur_ok) || (c_ok == cur_ok && c.bitrate_bps < cur.bitrate_bps) {
+                            best = .Some(clone_candidate(c))
+                        }
+                    },
+                }
+            }
+            best
+        },
+        QualityTier.Medium => {
+            let best: Option<StreamCandidate> = .None
+            for c in audio {
+                if c.bitrate_bps <= 140_000 {
+                    match best {
+                        .None => best = .Some(clone_candidate(c)),
+                        .Some(cur) => {
+                            if c.bitrate_bps > cur.bitrate_bps {
+                                best = .Some(clone_candidate(c))
+                            }
+                        },
+                    }
+                }
+            }
+            match best {
+                .Some(b) => .Some(b),
+                .None => pick_best_audio(audio.view_of()),
+            }
+        },
+        QualityTier.Opus => {
+            let opus: Vec<StreamCandidate> = []
+            for c in audio {
+                if c.codec == .Opus {
+                    opus.push(clone_candidate(c))
+                }
+            }
+            if !opus.is_empty() {
+                sort_by_score_desc(mut opus)
+                .Some(clone_candidate(opus[0]))
+            } else {
+                pick_best_audio(audio.view_of())
+            }
+        },
+        QualityTier.Lossless => {
+            let flac: Vec<StreamCandidate> = []
+            for c in audio {
+                if c.codec == .Flac {
+                    flac.push(clone_candidate(c))
+                }
+            }
+            if !flac.is_empty() {
+                sort_by_score_desc(mut flac)
+                .Some(clone_candidate(flac[0]))
+            } else {
+                pick_best_audio(audio.view_of())
+            }
+        },
+        QualityTier.High => pick_best_audio(audio.view_of()),
+    }
+}
+
+pub fn pick_video_for_max_height(candidates: [StreamCandidate], max_height: u32) -> Option<StreamCandidate> {
+    let best: Option<StreamCandidate> = .None
+    for c in candidates {
+        if c.is_audio_only || (c.url.trim().is_empty() && c.signature_cipher.is_none()) {
+            continue
+        }
+        if c.height == 0 || c.height > max_height {
+            continue
+        }
+        match best {
+            .None => best = .Some(clone_candidate(c)),
+            .Some(cur) => {
+                if c.height > cur.height || (c.height == cur.height && c.bitrate_bps > cur.bitrate_bps) {
+                    best = .Some(clone_candidate(c))
+                }
+            },
+        }
+    }
+    best
+}
+
 priv fn parse_candidate_elem(c: std.json.Cursor) -> StreamCandidate fails { preet_contract.ParseErr } {
     let itag_u64 = u64_or(c, "itag", 0)?
+    if itag_u64 > 4_294_967_295 {
+        fail preet_contract.ParseErr {
+            field: "itag",
+            message: "itag exceeds u32 range",
+        }
+    }
     let itag: u32 = itag_u64.to_u32()
     let url = str_or(c, "url", "")?
-    let mime_type = str_or(c, "mimeType", "")?
-    let bitrate_bps = u64_or(c, "bitrate", 0)?
-    let content_length: u64 = match opt_u64(c, "contentLength")? {
-        .Some(v) => v,
-        .None => match opt_str(c, "contentLength")? {
-            .Some(s) => std.num.parse_u64(s) catch {
-                std.Malformed { .. } => 0,
-                std.Overflow { .. } => 0,
-            },
-            .None => 0,
-        },
+    let raw_cipher: Option<str> = match opt_str(c, "signatureCipher")? {
+        .Some(sc) => .Some(sc),
+        .None => opt_str(c, "cipher")?,
     }
+    let signature_cipher: Option<SignatureCipher> = match raw_cipher {
+        .Some(raw) => parse_signature_cipher(raw),
+        .None => .None,
+    }
+    let effective_url = if !url.trim().is_empty() {
+        url.clone()
+    } else {
+        match signature_cipher {
+            .Some(sc) => sc.url.clone(),
+            .None => "",
+        }
+    }
+    let mime_type = str_or(c, "mimeType", "")?
+    let codecs = extract_codecs_from_mime(mime_type)
+    let bitrate_bps = u64_or(c, "bitrate", 0)?
+    let average_bitrate_bps = u64_or(c, "averageBitrate", 0)?
+    let content_length = parse_u64_tolerant(c, "contentLength")?
+    let init_range = parse_byte_range(c, "initRange")?
+    let index_range = parse_byte_range(c, "indexRange")?
+    let approx_duration_ms = parse_u64_tolerant(c, "approxDurationMs")?
+    let sample_rate_u64 = parse_u64_tolerant(c, "audioSampleRate")?
+    let audio_sample_rate: u32 = if sample_rate_u64 > 4_294_967_295 { 0 } else { sample_rate_u64.to_u32() }
+    let channels_u64 = u64_or(c, "audioChannels", 0)?
+    let audio_channels: u8 = if channels_u64 > 255 { 0 } else { channels_u64.to_u8() }
+    let width_u64 = u64_or(c, "width", 0)?
+    let width: u32 = if width_u64 > 4_294_967_295 { 0 } else { width_u64.to_u32() }
+    let height_u64 = u64_or(c, "height", 0)?
+    let height: u32 = if height_u64 > 4_294_967_295 { 0 } else { height_u64.to_u32() }
+    let fps_u64 = u64_or(c, "fps", 0)?
+    let fps: u16 = if fps_u64 > 65_535 { 0 } else { fps_u64.to_u16() }
+    let quality_label = str_or(c, "qualityLabel", "")?
     let is_audio_only = mime_type.starts_with("audio/")
+    let is_drc = bool_or(c, "isDrc", false)?
+    let has_n_param = needs_n_solve(effective_url)
+    let has_pot_param = has_pot_param(effective_url)
     let codec = classify_codec(itag, mime_type)
     StreamCandidate {
         itag,
         url,
+        signature_cipher,
         mime_type,
+        codecs,
         bitrate_bps,
+        average_bitrate_bps,
         content_length,
+        init_range,
+        index_range,
+        approx_duration_ms,
+        audio_sample_rate,
+        audio_channels,
+        width,
+        height,
+        fps,
+        quality_label,
         is_audio_only,
+        is_drc,
+        has_n_param,
+        has_pot_param,
         codec,
+    }
+}
+
+priv fn parse_playability_status(raw: str) -> PlayabilityStatus {
+    if raw == "OK" {
+        .Ok
+    } else if raw == "LOGIN_REQUIRED" {
+        .LoginRequired
+    } else if raw == "AGE_CHECK_REQUIRED" {
+        .AgeCheckRequired
+    } else if raw == "LIVE_STREAM_OFFLINE" {
+        .LiveStreamOffline
+    } else if raw == "CONTENT_CHECK_REQUIRED" {
+        .ContentCheckRequired
+    } else if raw == "UNPLAYABLE" {
+        .Unplayable
+    } else {
+        .Error
+    }
+}
+
+priv fn parse_playability(root: std.json.Cursor) -> PlayabilityInfo fails { preet_contract.ParseErr } {
+    let p = match opt_field(root, "playabilityStatus")? {
+        .Some(node) => node,
+        .None => return PlayabilityInfo {
+            status: .Ok,
+            raw_status: "OK",
+            reason: "",
+            playable_in_embed: true,
+        },
+    }
+    let raw_status = str_or(p, "status", "ERROR")?
+    let reason = str_or(p, "reason", "")?
+    let playable_in_embed = bool_or(p, "playableInEmbed", true)?
+    PlayabilityInfo {
+        status: parse_playability_status(raw_status),
+        raw_status,
+        reason,
+        playable_in_embed,
+    }
+}
+
+priv fn parse_db_x100(c: std.json.Cursor, key: str) -> Option<i64> fails { preet_contract.ParseErr } {
+    let f = match opt_field(c, key)? {
+        .Some(node) => node,
+        .None => return .None,
+    }
+    let v = f.as_f64() catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some((v * 100.0).to_i64())
+}
+
+priv fn parse_audio_config(root: std.json.Cursor) -> Option<AudioConfig> fails { preet_contract.ParseErr } {
+    let ac = match field_path(root, ["playerConfig", "audioConfig"])? {
+        .Some(node) => node,
+        .None => return .None,
+    }
+    let loudness_db_x100 = parse_db_x100(ac, "loudnessDb")?
+    let perceptual_loudness_db_x100 = parse_db_x100(ac, "perceptualLoudnessDb")?
+    let enable_per_format_loudness = bool_or(ac, "enablePerFormatLoudness", false)?
+    .Some(AudioConfig {
+        loudness_db_x100,
+        perceptual_loudness_db_x100,
+        enable_per_format_loudness,
+    })
+}
+
+priv fn parse_video_details(root: std.json.Cursor) -> Option<VideoDetails> fails { preet_contract.ParseErr } {
+    let vd = match opt_field(root, "videoDetails")? {
+        .Some(node) => node,
+        .None => return .None,
+    }
+    let video_id = str_or(vd, "videoId", "")?
+    let title = str_or(vd, "title", "")?
+    let author = str_or(vd, "author", "")?
+    let channel_id = str_or(vd, "channelId", "")?
+    let length_secs = parse_u64_tolerant(vd, "lengthSeconds")?
+    let length_ms = std.u64.checked_mul(length_secs, 1000) ?? 0
+    let view_count = parse_u64_tolerant(vd, "viewCount")?
+    let is_live = bool_or(vd, "isLive", false)?
+    let is_live_content = bool_or(vd, "isLiveContent", false)?
+    let is_private = bool_or(vd, "isPrivate", false)?
+    let thumbnails = match field_path(vd, ["thumbnail", "thumbnails"])? {
+        .Some(arr) => parse_thumbnails_cursor(arr)?,
+        .None => [],
+    }
+    .Some(VideoDetails {
+        video_id,
+        title,
+        author,
+        channel_id,
+        length_ms,
+        view_count,
+        is_live,
+        is_live_content,
+        is_private,
+        thumbnails,
+    })
+}
+
+priv fn parse_captions(root: std.json.Cursor) -> Vec<CaptionTrackInfo> fails { preet_contract.ParseErr } {
+    let out: Vec<CaptionTrackInfo> = []
+    let tracks = match field_path(root, ["captions", "playerCaptionsTracklistRenderer", "captionTracks"])? {
+        .Some(arr) => arr,
+        .None => return out,
+    }
+    loop (it = tracks) {
+        let step = next_elem(mut it)?
+        match step {
+            .Some(elem) => {
+                let base_url = str_or(elem, "baseUrl", "")?
+                let language_code = str_or(elem, "languageCode", "")?
+                let label = match opt_field(elem, "name")? {
+                    .Some(n) => text_runs(n)?,
+                    .None => "",
+                }
+                let kind = str_or(elem, "kind", "")?
+                let is_auto_generated = kind == "asr"
+                let is_translatable = bool_or(elem, "isTranslatable", false)?
+                if !base_url.is_empty() && !language_code.is_empty() {
+                    out.push(CaptionTrackInfo {
+                        base_url,
+                        language_code,
+                        label,
+                        is_auto_generated,
+                        is_translatable,
+                    })
+                }
+                continue(it)
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn parse_format_array(base: std.json.Cursor, key: str) -> Vec<StreamCandidate> fails { preet_contract.ParseErr } {
+    let out: Vec<StreamCandidate> = []
+    if opt_field(base, key)? is .Some(arr) {
+        loop (it = arr) {
+            let step = next_elem(mut it)?
+            match step {
+                .Some(elem) => {
+                    out.push(parse_candidate_elem(elem)?)
+                    continue(it)
+                },
+                .None => break,
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_player_response(bytes: [u8]) -> PlayerResponse fails { preet_contract.ParseErr } {
+    let root = parse_root(bytes)?
+    let playability = parse_playability(root)?
+    let video_details = parse_video_details(root)?
+    let audio_config = parse_audio_config(root)?
+    let captions = parse_captions(root)?
+    let visitor_data: Option<str> = match field_path(root, ["responseContext", "visitorData"])? {
+        .Some(v) => as_str_opt(v),
+        .None => .None,
+    }
+    let streaming = opt_field(root, "streamingData")?
+    let (expires_in_seconds, hls_manifest_url, dash_manifest_url, server_abr_streaming_url, adaptive_formats, formats): (u64, Option<str>, Option<str>, Option<str>, Vec<StreamCandidate>, Vec<StreamCandidate>) =
+        match streaming {
+            .Some(sd) => (
+                parse_u64_tolerant(sd, "expiresInSeconds")?,
+                opt_str(sd, "hlsManifestUrl")?,
+                opt_str(sd, "dashManifestUrl")?,
+                opt_str(sd, "serverAbrStreamingUrl")?,
+                parse_format_array(sd, "adaptiveFormats")?,
+                parse_format_array(sd, "formats")?,
+            ),
+            .None => (0, Option.None, Option.None, Option.None, [], []),
+        }
+    PlayerResponse {
+        playability,
+        video_details,
+        audio_config,
+        expires_in_seconds,
+        hls_manifest_url,
+        dash_manifest_url,
+        server_abr_streaming_url,
+        adaptive_formats,
+        formats,
+        captions,
+        visitor_data,
     }
 }
 
@@ -129,33 +799,14 @@ pub fn parse_player_candidates(bytes: [u8]) -> Vec<StreamCandidate> fails { pree
         .None => root,
     }
     let out: Vec<StreamCandidate> = []
-
-    if opt_field(base, "adaptiveFormats")? is .Some(adaptive) {
-        loop (it = adaptive) {
-            let step = next_elem(mut it)?
-            match step {
-                .Some(elem) => {
-                    out.push(parse_candidate_elem(elem)?)
-                    continue(it)
-                },
-                .None => break,
-            }
-        }
+    let adaptive = parse_format_array(base, "adaptiveFormats")?
+    for c in adaptive {
+        out.push(clone_candidate(c))
     }
-
-    if opt_field(base, "formats")? is .Some(formats) {
-        loop (it = formats) {
-            let step = next_elem(mut it)?
-            match step {
-                .Some(elem) => {
-                    out.push(parse_candidate_elem(elem)?)
-                    continue(it)
-                },
-                .None => break,
-            }
-        }
+    let formats = parse_format_array(base, "formats")?
+    for c in formats {
+        out.push(clone_candidate(c))
     }
-
     rank_candidates(out.view_of())
 }
 
@@ -167,7 +818,7 @@ pub layer InnerTubeTransport.Fixture: InnerTubeTransport {
     fn post(env: RequestEnvelope) -> InnerTubeResponse fails { preet_contract.NetErr, preet_contract.AuthErr } {
         validate_auth_isolation(env.identity.id, env.requested_auth, env.headers.view_of())?
         if env.endpoint == "player" {
-            let body = r#"{"streamingData":{"adaptiveFormats":[{"itag":140,"url":"https://example.invalid/aac","mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":128000},{"itag":251,"url":"https://example.invalid/opus","mimeType":"audio/webm; codecs=\"opus\"","bitrate":160000}]}}"#
+            let body = r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"abc123def45","title":"Kesariya","author":"Arijit Singh","lengthSeconds":"268"},"streamingData":{"expiresInSeconds":"21540","adaptiveFormats":[{"itag":140,"url":"https://example.invalid/aac","mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":128000},{"itag":251,"url":"https://example.invalid/opus","mimeType":"audio/webm; codecs=\"opus\"","bitrate":160000}]}}"#
             return InnerTubeResponse {
                 status: 200,
                 body,

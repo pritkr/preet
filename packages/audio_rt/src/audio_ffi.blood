@@ -2,6 +2,50 @@ namespace preet_audio_rt;
 
 pub const CEILING_LINEAR: f32 = preet_contract.LIMITER_CEILING_LINEAR
 pub const UNITY_BOOST: f32 = preet_contract.UNITY_VOLUME
+pub const EQ_BAND_COUNT: u64 = 10
+pub const MIN_EQ_GAIN_DB: f32 = -12.0
+pub const MAX_EQ_GAIN_DB: f32 = 12.0
+
+/// Low-level C11 FFI bindings to `packages/audio_rt/boost_limiter.c`.
+pub extern service LimiterC {
+    fn init(lim: std.ffi.MutPtr<u8>, sample_rate: u32) -> bool = "preet_limiter_init";
+    fn reset(lim: std.ffi.MutPtr<u8>) = "preet_limiter_reset";
+    fn set_boost(lim: std.ffi.MutPtr<u8>, boost: f32) = "preet_limiter_set_boost";
+    fn set_muted_clamp(lim: std.ffi.MutPtr<u8>, muted: bool) = "preet_limiter_set_muted_clamp";
+    fn set_eq_bands(
+        lim: std.ffi.MutPtr<u8>,
+        @ptr gains_db: [f32],
+    ) = "preet_limiter_set_eq_bands";
+    fn process_interleaved(
+        lim: std.ffi.MutPtr<u8>,
+        mut interleaved_lr: std.ffi.MutPtr<f32>,
+        frames: std.ffi.CSize,
+    ) = "preet_limiter_process_interleaved";
+    fn latency_frames(lim: std.ffi.Ptr<u8>) -> u32 = "preet_limiter_latency_frames";
+    fn last_gr_db(lim: std.ffi.Ptr<u8>) -> f32 = "preet_limiter_last_gr_db";
+}
+
+/// Clamps an EQ band gain in dB to `[-12.0, +12.0]`, mapping NaN/Inf to `0.0`.
+pub fn clamp_eq_gain_db(gain_db: f32) -> f32 {
+    if !gain_db.is_finite() {
+        0.0
+    } else {
+        std.f32.clamp(gain_db, MIN_EQ_GAIN_DB, MAX_EQ_GAIN_DB)
+    }
+}
+
+/// Publishes a 10-band EQ snapshot to a live `PreetBoostLimiter` handle.
+/// Clamps every band to `[-12.0, +12.0]`; missing bands default to `0.0` dB.
+pub fn set_limiter_eq_bands(lim: std.ffi.MutPtr<u8>, gains_db: [f32]) needs { LimiterC } {
+    let buf: Vec<f32> = Vec.with_capacity(EQ_BAND_COUNT)
+    let i: u64 = 0
+    while i < EQ_BAND_COUNT {
+        let raw = if i < gains_db.len() { gains_db[i] } else { 0.0 }
+        buf.push(clamp_eq_gain_db(raw))
+        i = i + 1
+    }
+    LimiterC.set_eq_bands(lim, buf.view_of())
+}
 
 /// Lock-free mailbox publishing control-plane volume/mute updates into the RT audio thread.
 pub extern service AudioMailbox {
@@ -69,7 +113,14 @@ pub fn apply_policy_device_switch(
         .None => false,
     }
     let max_boost = match request.pref {
-        .Some(p) => preet_audio_policy.volume_pct_to_linear(p.max_gain_pct.to_u16()),
+        .Some(p) => {
+            let pct = if p.max_gain_pct > preet_audio_policy.MAX_BOOST_GAIN_PCT {
+                preet_audio_policy.MAX_BOOST_GAIN_PCT
+            } else {
+                p.max_gain_pct
+            }
+            preet_audio_policy.volume_pct_to_linear(pct.to_u16())
+        }
         .None => UNITY_BOOST,
     }
     let requested_linear = preet_audio_policy.volume_pct_to_linear(decision.effective_gain_pct.to_u16())

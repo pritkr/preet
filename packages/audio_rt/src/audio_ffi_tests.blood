@@ -88,3 +88,109 @@ test "audio_rt FFI enforces clamp-before-unmute and 0..200% volume split" {
         assert opted_applied > 1.59 && opted_applied < 1.61
     }
 }
+
+test "audio_rt EQ gain clamping handles bounds and non-finite inputs" {
+    assert EQ_BAND_COUNT == 10u64
+    assert clamp_eq_gain_db(0.0) == 0.0
+    assert clamp_eq_gain_db(-0.0) == 0.0
+    assert clamp_eq_gain_db(6.5) == 6.5
+    assert clamp_eq_gain_db(-6.5) == -6.5
+    assert clamp_eq_gain_db(12.0) == MAX_EQ_GAIN_DB
+    assert clamp_eq_gain_db(-12.0) == MIN_EQ_GAIN_DB
+    assert clamp_eq_gain_db(24.0) == MAX_EQ_GAIN_DB
+    assert clamp_eq_gain_db(-24.0) == MIN_EQ_GAIN_DB
+    assert clamp_eq_gain_db(0.0 / 0.0) == 0.0
+    assert clamp_eq_gain_db(1.0 / 0.0) == 0.0
+    assert clamp_eq_gain_db(-1.0 / 0.0) == 0.0
+}
+
+test "audio_rt contract constants and device-switch edge cases" {
+    assert CEILING_LINEAR == preet_contract.LIMITER_CEILING_LINEAR
+    assert CEILING_LINEAR > 0.89 && CEILING_LINEAR <= 0.891251
+    assert UNITY_BOOST == preet_contract.UNITY_VOLUME
+
+    let nan = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+
+    provide { AudioMailbox } {
+        init_mailbox(2u64, 512u32)
+
+        // Non-finite and negative requested boosts map safely into [0.0, max_allowed].
+        let opted_in_full = DeviceBoostPolicy {
+            device_supports_boost: true,
+            opted_in: true,
+            device_max_boost: 2.0,
+        }
+        assert apply_device_switch(nan, opted_in_full) == 0.0
+        assert apply_device_switch(neg_inf, opted_in_full) == 0.0
+        assert apply_device_switch(-0.5, opted_in_full) == 0.0
+        assert apply_device_switch(pos_inf, opted_in_full) == 2.0
+        assert apply_device_switch(2.5, opted_in_full) == 2.0
+
+        // Non-finite or out-of-range device_max_boost clamps safely to [1.0, 2.0].
+        assert apply_device_switch(
+            2.0,
+            DeviceBoostPolicy {
+                device_supports_boost: true,
+                opted_in: true,
+                device_max_boost: nan,
+            },
+        ) == UNITY_BOOST
+        assert apply_device_switch(
+            2.0,
+            DeviceBoostPolicy {
+                device_supports_boost: true,
+                opted_in: true,
+                device_max_boost: 0.5,
+            },
+        ) == UNITY_BOOST
+        assert apply_device_switch(
+            2.0,
+            DeviceBoostPolicy {
+                device_supports_boost: true,
+                opted_in: true,
+                device_max_boost: 3.5,
+            },
+        ) == 2.0
+
+        // High u32 max_gain_pct (> u16::MAX) must clamp to 200% instead of truncating.
+        let (high_dec, high_applied) = apply_policy_device_switch(
+            preet_audio_policy.DeviceSwitchRequest {
+                requested_gain_pct: 250u32,
+                pref: .Some(preet_audio_policy.DeviceBoostPref {
+                    key: preet_audio_policy.DeviceKey {
+                        device_id: "usb-dac-max",
+                        name_hash: 99u64,
+                    },
+                    boost_opted_in: true,
+                    max_gain_pct: std.u32.MAX,
+                }),
+                supports_pcm_boost: true,
+            },
+        )
+        assert high_dec.clamped
+        assert high_dec.effective_gain_pct == 200u32
+        assert high_dec.reason == .AboveMaxGain
+        assert high_applied == 2.0
+
+        // Unsupported PCM path clamps >100% back to unity.
+        let (nopcm_dec, nopcm_applied) = apply_policy_device_switch(
+            preet_audio_policy.DeviceSwitchRequest {
+                requested_gain_pct: 150u32,
+                pref: .Some(preet_audio_policy.DeviceBoostPref {
+                    key: preet_audio_policy.DeviceKey {
+                        device_id: "bt-a2dp",
+                        name_hash: 7u64,
+                    },
+                    boost_opted_in: true,
+                    max_gain_pct: 200u32,
+                }),
+                supports_pcm_boost: false,
+            },
+        )
+        assert nopcm_dec.clamped
+        assert nopcm_dec.reason == .BoostUnsupported
+        assert nopcm_applied == UNITY_BOOST
+    }
+}

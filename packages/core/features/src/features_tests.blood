@@ -30,6 +30,15 @@ priv fn newpipe_error_field(json: str) -> str {
     }
 }
 
+priv fn ryd_error_field(payload: str) -> str {
+    try {
+        let _ = parse_ryd_json(payload)?
+        ""
+    } catch {
+        preet_contract.ParseErr { field, .. } => field,
+    }
+}
+
 test "sponsorblock matches and respects undo skip" {
     let segs: Vec<Segment> = [
         Segment {
@@ -853,3 +862,609 @@ test "N33 immutable import plan verifies hash and dedupes on (source_kind, exter
     assert(tampered_rejected)
 }
 
+
+test "sponsorblock skips every category and honors exact interval boundaries" {
+    let cats: [SegmentCategory] = [
+        SegmentCategory.MusicOfftopic,
+        SegmentCategory.Sponsor,
+        SegmentCategory.Intro,
+        SegmentCategory.Outro,
+        SegmentCategory.Interaction,
+    ]
+    let uuids: [str] = ["m", "s", "i", "o", "x"]
+    for k in 0..cats.len() {
+        assert(should_skip_category(cats[k]))
+        let segs: Vec<Segment> = [
+            Segment {
+                category: cats[k],
+                start_ms: 100,
+                end_ms: 200,
+                uuid: uuids[k].clone(),
+            },
+        ]
+        assert(match_skip_segment(segs.view_of(), 0, .None) is .None)
+        assert(match_skip_segment(segs.view_of(), 99, .None) is .None)
+        match match_skip_segment(segs.view_of(), 100, .None) {
+            .SkipTo { target_ms, undo_from_ms, uuid } => {
+                assert(target_ms == 200)
+                assert(undo_from_ms == 100)
+                assert(uuid == uuids[k])
+            },
+            .None => assert(false),
+        }
+        assert(match_skip_segment(segs.view_of(), 199, .None) is .SkipTo { .. })
+        assert(match_skip_segment(segs.view_of(), 200, .None) is .None)
+        assert(match_skip_segment(segs.view_of(), 201, .None) is .None)
+        assert(match_skip_segment(segs.view_of(), 150, .Some(uuids[k].clone())) is .None)
+    }
+}
+
+test "ryd validates field types and formats extreme counts without overflow" {
+    let unicode_ok = parse_ryd_json("{\"id\":\"गाना-1\",\"likes\":0,\"dislikes\":0,\"rating\":0.0}") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(unicode_ok.video_id == "गाना-1")
+    assert(unicode_ok.rating == 0.0)
+    let max_rating = parse_ryd_json("{\"id\":\"v\",\"likes\":1,\"dislikes\":1,\"rating\":5.0}") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(max_rating.rating == 5.0)
+
+    // Missing and mistyped fields are typed ParseErr with the offending field.
+    let bad_id_missing = try {
+        let _ = parse_ryd_json("{\"likes\":1,\"dislikes\":1,\"rating\":4.0}")?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "id",
+    }
+    assert(bad_id_missing)
+    let bad_id_type = try {
+        let _ = parse_ryd_json("{\"id\":123,\"likes\":1,\"dislikes\":1,\"rating\":4.0}")?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "id",
+    }
+    assert(bad_id_type)
+    let bad_likes_type = try {
+        let _ = parse_ryd_json("{\"id\":\"v\",\"likes\":\"1\",\"dislikes\":1,\"rating\":4.0}")?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "likes",
+    }
+    assert(bad_likes_type)
+    let bad_dislikes_overflow = try {
+        let _ = parse_ryd_json("{\"id\":\"v\",\"likes\":1,\"dislikes\":18446744073709551616,\"rating\":4.0}")?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "dislikes",
+    }
+    assert(bad_dislikes_overflow)
+
+    assert(format_vote_count(1) == "1")
+    assert(format_vote_count(12) == "12")
+    assert(format_vote_count(123) == "123")
+    assert(format_vote_count(1234) == "1,234")
+    assert(format_vote_count(1_234_567) == "1,234,567")
+    assert(format_vote_count(1_000_000_000) == "1,000,000,000")
+
+    assert(dislike_ratio_percent(1, 0) == 0.0)
+    assert(dislike_ratio_percent(0, 1) == 100.0)
+    assert(format_dislike_ratio(1, 0) == "0%")
+    assert(format_dislike_ratio(0, 1) == "100%")
+    assert(format_dislike_ratio(7, 1) == "12.5%")
+    assert(format_dislike_ratio(1, 1999) == "100%")
+    assert(format_dislike_ratio(1999, 1) == "0.1%")
+    assert(format_dislike_ratio(2001, 1) == "0%")
+    assert(format_dislike_ratio(std.u64.MAX, 0) == "0%")
+    assert(format_dislike_ratio(0, std.u64.MAX) == "100%")
+}
+
+test "opml strict parser enforces size, depth, XXE, and canonical channel keys" {
+    assert(opml_error_field("<!DOCTYPE foo><opml></opml>") == "opml")
+    assert(opml_error_field("<opml><!ENTITY x \"y\"></opml>") == "opml")
+
+    let xml = "<opml><body>\n<outline title=' T ' text='Text' xmlUrl=' https://www.youtube.com/channel/UC_1 ' />\n<outline text=\"Text Fallback\" xmlUrl=\"https://example.com/feed\" />\n<outline xmlUrl=\"https://example.com/untitled\" />\n</body></opml>"
+    let preview = parse_opml_preview_checked(xml) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(preview.entries.len() == 3)
+    assert(preview.entries[0].title == "T")
+    assert(preview.entries[0].feed_url == "https://www.youtube.com/channel/UC_1")
+    assert(preview.entries[1].title == "Text Fallback")
+    assert(preview.entries[2].title == "https://example.com/untitled")
+
+    assert(import_source_kind_tag(.Opml) == "opml")
+    assert(import_source_kind_tag(.NewPipe) == "newpipe")
+    assert(external_import_id("https://www.youtube.com/channel/UC_1/") == "yt:channel:UC_1")
+    assert(external_import_id("https://www.youtube.com/feeds/videos.xml?channel_id=UC_1") == "yt:channel:UC_1")
+    assert(external_import_id("  https://example.com/feed  ") == "https://example.com/feed")
+    assert(external_import_id("   ") == "")
+    assert(canonical_import_key(.Opml, "https://www.youtube.com/channel/UC_1") == "opml:yt:channel:UC_1")
+    assert(canonical_import_key(.NewPipe, "https://www.youtube.com/channel/UC_1") == "newpipe:yt:channel:UC_1")
+    assert(canonical_import_key(.Opml, "") == "")
+    assert(canonical_import_key(.Opml, "   ") == "")
+
+    // Exactly MAX_OPML_DEPTH nested outlines parse; one deeper is rejected.
+    let ok_deep = "<opml><body>"
+    for _i in 0..64 {
+        ok_deep = "${ok_deep}<outline>"
+    }
+    ok_deep = "${ok_deep}<outline xmlUrl=\"https://example.com/leaf\" />"
+    for _i in 0..64 {
+        ok_deep = "${ok_deep}</outline>"
+    }
+    ok_deep = "${ok_deep}</body></opml>"
+    let deep_preview = parse_opml_preview_checked(ok_deep) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(deep_preview.entries.len() == 1)
+    assert(deep_preview.entries[0].feed_url == "https://example.com/leaf")
+
+    let too_deep = "<opml><body>"
+    for _i in 0..65 {
+        too_deep = "${too_deep}<outline>"
+    }
+    too_deep = "${too_deep}</body></opml>"
+    assert(opml_error_field(too_deep) == "outline")
+
+    // Oversized OPML and NewPipe payloads fail typed before parsing.
+    let huge = "x"
+    for _i in 0..22 {
+        huge = "${huge}${huge}"
+    }
+    assert(huge.len() == 4_194_304)
+    assert(opml_error_field(huge) == "opml")
+    assert(newpipe_error_field(huge) == "newpipe")
+
+    // Excessive NewPipe JSON nesting is rejected without trapping.
+    let nested = ""
+    for _i in 0..65 {
+        nested = "${nested}["
+    }
+    for _i in 0..65 {
+        nested = "${nested}]"
+    }
+    assert(newpipe_error_field(nested) == "$")
+}
+
+test "import plan commit skips duplicate blank keys and rejects format mismatch" {
+    let opml = "<opml><body><outline text='A' xmlUrl='https://example.com/a' /><outline text='B' xmlUrl='https://example.com/b' /></body></opml>"
+    let plan = build_import_plan(opml, .Opml) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(plan.import_plan_id.starts_with("plan-opml-"))
+    assert(plan.duplicate_count == 0)
+    assert(plan.entries.len() == 2)
+
+    let keys: [str] = [
+        "  ",
+        canonical_import_key(.Opml, "https://example.com/a"),
+        canonical_import_key(.Opml, "https://example.com/a"),
+    ]
+    let result = commit_import_plan(plan, plan.import_plan_id, plan.plan_hash, keys) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(result.inserted.len() == 1)
+    assert(result.inserted[0].title == "B")
+    assert(result.skipped_existing == 1)
+
+    let plan2 = build_import_plan(opml, .Opml) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(plan2.import_plan_id == plan.import_plan_id)
+    assert(plan2.plan_hash == plan.plan_hash)
+
+    let auto_json = parse_import_preview_auto("  {\"subscriptions\":[{\"url\":\"https://example.com/a\",\"name\":\"A\"}]}  ") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(auto_json.entries.len() == 1)
+    assert(auto_json.entries[0].title == "A")
+
+    let wrong_format = try {
+        let _ = parse_import_preview(opml, .NewPipe)?
+        false
+    } catch {
+        preet_contract.ParseErr { .. } => true,
+    }
+    assert(wrong_format)
+}
+
+test "sponsorblock handles extreme timestamps, duplicate uuids, and unicode suppression" {
+    // A segment spanning the full u64 range skips from 0 or MAX-1 to MAX.
+    let full: Vec<Segment> = [
+        Segment { category: .Sponsor, start_ms: 0, end_ms: std.u64.MAX, uuid: "full" },
+    ]
+    match match_skip_segment(full.view_of(), 0, .None) {
+        .SkipTo { target_ms, undo_from_ms, uuid } => {
+            assert(target_ms == std.u64.MAX)
+            assert(undo_from_ms == 0)
+            assert(uuid == "full")
+        },
+        .None => assert(false),
+    }
+    match match_skip_segment(full.view_of(), std.u64.MAX - 1, .None) {
+        .SkipTo { target_ms, undo_from_ms, uuid } => {
+            assert(target_ms == std.u64.MAX)
+            assert(undo_from_ms == std.u64.MAX - 1)
+            assert(uuid == "full")
+        },
+        .None => assert(false),
+    }
+    // End is exclusive, so the MAX position no longer matches.
+    assert(match_skip_segment(full.view_of(), std.u64.MAX, .None) is .None)
+
+    // A zero-length segment at MAX is ignored.
+    let max_zero: Vec<Segment> = [
+        Segment { category: .Intro, start_ms: std.u64.MAX, end_ms: std.u64.MAX, uuid: "max-zero" },
+    ]
+    assert(match_skip_segment(max_zero.view_of(), std.u64.MAX, .None) is .None)
+
+    // Duplicate uuids are all suppressed by one suppression token.
+    let dup: Vec<Segment> = [
+        Segment { category: .Sponsor, start_ms: 100, end_ms: 200, uuid: "dup" },
+        Segment { category: .Sponsor, start_ms: 300, end_ms: 400, uuid: "dup" },
+        Segment { category: .Sponsor, start_ms: 500, end_ms: 600, uuid: "other" },
+    ]
+    assert(match_skip_segment(dup.view_of(), 150, .Some("dup")) is .None)
+    assert(match_skip_segment(dup.view_of(), 350, .Some("dup")) is .None)
+    match match_skip_segment(dup.view_of(), 550, .Some("dup")) {
+        .SkipTo { target_ms, uuid, .. } => {
+            assert(target_ms == 600)
+            assert(uuid == "other")
+        },
+        .None => assert(false),
+    }
+
+    // Suppression identity is exact and preserves unicode/empty uuids.
+    let sup = suppress_segment("खंड-१")
+    assert(sup.uuid == "खंड-१")
+    assert(is_suppressed(.Some(sup.clone()), "खंड-१"))
+    assert(!is_suppressed(.Some(sup), "खंड-2"))
+    assert(!is_suppressed(.None, ""))
+    let empty_sup = suppress_segment("")
+    assert(is_suppressed(.Some(empty_sup.clone()), ""))
+    assert(!is_suppressed(.Some(empty_sup), "x"))
+}
+
+test "ryd rejects malformed, truncated, and trailing-data payloads without trapping" {
+    assert(ryd_error_field("") == "$")
+    assert(ryd_error_field("   ") == "$")
+    assert(ryd_error_field("{not valid json") == "$")
+    assert(ryd_error_field("{\"id\":\"v\",\"likes\":1,\"dislikes\":1,\"rating\":4.0") == "$")
+    assert(ryd_error_field("{\"id\":\"v\",\"likes\":1,\"dislikes\":1,\"rating\":4.0} trailing") == "$")
+    assert(ryd_error_field("{\"id\":\"v\",\"likes\":1,\"dislikes\":1,\"rating\":4.0}{}") == "$")
+    assert(ryd_error_field("null") == "id")
+    assert(ryd_error_field("[]") == "id")
+    assert(ryd_error_field("[1,2]") == "id")
+
+    // Leading/trailing JSON whitespace is valid framing, and integer ratings are accepted.
+    let padded = parse_ryd_json("  {\"id\":\"padded\",\"likes\":2,\"dislikes\":1,\"rating\":5}  \n") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(padded.video_id == "padded")
+    assert(padded.likes == 2)
+    assert(padded.dislikes == 1)
+    assert(padded.rating == 5.0)
+
+    // Missing or mistyped fields identify the offending field.
+    assert(ryd_error_field("{\"id\":\"v\",\"likes\":1,\"dislikes\":1}") == "rating")
+    assert(ryd_error_field("{\"id\":\"v\",\"dislikes\":1,\"rating\":4.0}") == "likes")
+    assert(ryd_error_field("{\"id\":\"v\",\"likes\":1,\"rating\":4.0}") == "dislikes")
+    assert(ryd_error_field("{\"id\":\"v\",\"likes\":-1,\"dislikes\":1,\"rating\":4.0}") == "likes")
+    assert(ryd_error_field("{\"id\":\"v\",\"likes\":true,\"dislikes\":1,\"rating\":4.0}") == "likes")
+    assert(ryd_error_field("{\"id\":\"v\",\"likes\":1,\"dislikes\":1,\"rating\":null}") == "rating")
+    assert(ryd_error_field("{\"id\":\"v\",\"likes\":1,\"dislikes\":1,\"rating\":-0.0001}") == "rating")
+    assert(ryd_error_field("{\"id\":\"\",\"likes\":0,\"dislikes\":0,\"rating\":0.0}") == "id")
+}
+
+test "ryd formatting stays exact at rounding and count boundaries" {
+    assert(format_vote_count(10) == "10")
+    assert(format_vote_count(100) == "100")
+    assert(format_vote_count(10_000) == "10,000")
+    assert(format_vote_count(100_000) == "100,000")
+    assert(format_vote_count(1_000_001) == "1,000,001")
+    assert(format_vote_count(1_000_000_000_000) == "1,000,000,000,000")
+    assert(format_vote_count(12_345_678_901_234) == "12,345,678,901,234")
+    assert(format_vote_count(std.u64.MAX) == "18,446,744,073,709,551,615")
+
+    assert(dislike_ratio_percent(0, 0) == 0.0)
+    assert(dislike_ratio_percent(std.u64.MAX, 0) == 0.0)
+    assert(dislike_ratio_percent(0, std.u64.MAX) == 100.0)
+    assert(dislike_ratio_percent(3, 1) == 25.0)
+
+    assert(format_dislike_ratio(1, 1) == "50%")
+    assert(format_dislike_ratio(3, 2) == "40%")
+    assert(format_dislike_ratio(2, 3) == "60%")
+    assert(format_dislike_ratio(1, 5) == "83.3%")
+    assert(format_dislike_ratio(5, 1) == "16.7%")
+    assert(format_dislike_ratio(1, 2) == "66.7%")
+    assert(format_dislike_ratio(499, 501) == "50.1%")
+    assert(format_dislike_ratio(0, 0) == "0%")
+    assert(format_dislike_ratio(0, 1000) == "100%")
+    assert(format_dislike_ratio(1000, 0) == "0%")
+}
+
+test "opml strict parser skips comments and handles quoted attribute edge cases" {
+    let xml = "<opml><body>\n  <!-- <outline xmlUrl=\"https://evil/x\" /> -->\n  <outline text=\"A > B\" title='A \"quoted\" title' xmlUrl='https://www.youtube.com/channel/UC_1' />\n  <!-- <outline> unclosed comment outline -->\n  <outline text=\"a xmlUrl= b\" xmlUrl=\"https://example.com/feed\" />\n</body></opml>"
+    let preview = parse_opml_preview_checked(xml) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(preview.entries.len() == 2)
+    assert(preview.entries[0].title == "A \"quoted\" title")
+    assert(preview.entries[0].feed_url == "https://www.youtube.com/channel/UC_1")
+    assert(preview.entries[1].title == "a xmlUrl= b")
+    assert(preview.entries[1].feed_url == "https://example.com/feed")
+
+    // A comment containing only text is ignored, and unterminated comments fail typed.
+    assert(opml_error_field("<opml><body><!-- hello --></body></opml>") == "")
+    assert(opml_error_field("<opml><body><!-- unterminated <outline xmlUrl=\"https://x\" /></body></opml>") == "opml")
+
+    // Closing tag with trailing whitespace is accepted.
+    let spaced = "<opml><body><outline text=\"Folder\"><outline text=\"Leaf\" xmlUrl=\"https://x/leaf\" /></outline ></body></opml>"
+    let spaced_preview = parse_opml_preview_checked(spaced) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(spaced_preview.entries.len() == 1)
+    assert(spaced_preview.entries[0].feed_url == "https://x/leaf")
+
+    // Whitespace-only title falls back to text, then to the URL.
+    let fallback = parse_opml_preview_checked("<opml><body><outline title='   ' text='  Text fallback  ' xmlUrl=' https://x/f ' /><outline title='   ' text='   ' xmlUrl=' https://x/g ' /></body></opml>") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(fallback.entries.len() == 2)
+    assert(fallback.entries[0].title == "Text fallback")
+    assert(fallback.entries[0].feed_url == "https://x/f")
+    assert(fallback.entries[1].title == "https://x/g")
+}
+
+test "opml strict parser rejects malformed attributes, foreign names, and oversized payloads" {
+    assert(opml_error_field("<opml><body><outline title=oops xmlUrl=\"https://x\" /></body></opml>") == "title")
+    assert(opml_error_field("<opml><body><outline text=oops xmlUrl=\"https://x\" /></body></opml>") == "text")
+    assert(opml_error_field("<opml><body><outline xmlUrl= /></body></opml>") == "xmlUrl")
+    assert(opml_error_field("<opml><body><outline xmlUrl /></body></opml>") == "xmlUrl")
+    assert(opml_error_field("<opml><body><outline data-xmlUrl=\"https://x\" /></body></opml>") == "xmlUrl")
+    assert(opml_error_field("<opml><body><outline xxmlUrl=\"https://x\" /></body></opml>") == "xmlUrl")
+    assert(opml_error_field("<opml><body><outline xmlUrl=\"https://x' /></body></opml>") == "outline")
+
+    // DOCTYPE/ENTITY checks are case-insensitive.
+    assert(opml_error_field("<opml><!DoCtYpE foo></opml>") == "opml")
+    assert(opml_error_field("<opml><!EnTiTy x \"y\"></opml>") == "opml")
+
+    // Size limits are exact constants; one byte over is rejected even with a valid root.
+    assert(MAX_IMPORT_BYTES == 2_097_152)
+    assert(MAX_OPML_DEPTH == 64)
+    let pad = "x"
+    for _i in 0..21 {
+        pad = "${pad}${pad}"
+    }
+    assert(pad.len() == MAX_IMPORT_BYTES)
+    let huge_valid_opml = "<opml></opml>${pad}x"
+    assert(opml_error_field(huge_valid_opml) == "opml")
+    let huge_newpipe = "{\"subscriptions\":[]}${pad}x"
+    assert(newpipe_error_field(huge_newpipe) == "newpipe")
+}
+
+test "opml dedupe and canonical keys handle blanks and query variants" {
+    let raw: Vec<ImportEntry> = [
+        ImportEntry { title: "  Blank  ", feed_url: "   " },
+        ImportEntry { title: "  Feed A  ", feed_url: "  https://www.youtube.com/feeds/videos.xml?channel_id=UC_A&extra=1  " },
+        ImportEntry { title: "Channel A", feed_url: "https://www.youtube.com/channel/UC_A/videos" },
+        ImportEntry { title: "Channel A query", feed_url: "https://www.youtube.com/channel/UC_A?tab=1" },
+        ImportEntry { title: "Other", feed_url: "https://example.com/feed" },
+    ]
+    let preview = dedupe_entries(raw.view_of())
+    assert(preview.entries.len() == 2)
+    assert(preview.duplicate_count == 2)
+    assert(preview.entries[0].title == "Feed A")
+    assert(preview.entries[0].feed_url == "https://www.youtube.com/feeds/videos.xml?channel_id=UC_A&extra=1")
+    assert(preview.entries[1].title == "Other")
+    assert(preview.entries[1].feed_url == "https://example.com/feed")
+
+    assert(external_import_id("https://www.youtube.com/feeds/videos.xml?channel_id=UC_9#frag") == "yt:channel:UC_9")
+    assert(external_import_id("https://www.youtube.com/feeds/videos.xml?channel_id=UC_9&x=2") == "yt:channel:UC_9")
+    assert(external_import_id("https://www.youtube.com/channel/UC_9/videos") == "yt:channel:UC_9")
+    assert(external_import_id("https://www.youtube.com/channel/UC_9?x=1") == "yt:channel:UC_9")
+    assert(external_import_id("https://youtube.com/channel/") == "https://youtube.com/channel/")
+    assert(external_import_id("https://www.youtube.com/feeds/videos.xml?channel_id=") == "https://www.youtube.com/feeds/videos.xml?channel_id=")
+    assert(external_import_id("\thttps://example.com/x\n") == "https://example.com/x")
+    assert(canonical_import_key(.NewPipe, "  ") == "")
+}
+
+test "newpipe parser edge cases fall back titles and reject non-object entries" {
+    let missing_name = parse_newpipe_preview("{\"subscriptions\":[{\"url\":\" https://x/a  \"}]}") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(missing_name.entries.len() == 1)
+    assert(missing_name.entries[0].title == "https://x/a")
+    assert(missing_name.entries[0].feed_url == "https://x/a")
+
+    let blank_name = parse_newpipe_preview("{\"subscriptions\":[{\"url\":\"https://x/a\",\"name\":\"   \"}]}") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(blank_name.entries[0].title == "https://x/a")
+
+    // Brackets inside strings do not count toward nesting depth or break parsing.
+    let bracketed = parse_newpipe_preview("{\"subscriptions\":[{\"url\":\"https://x/a\",\"name\":\"a [ { } ] b\"}]}") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(bracketed.entries.len() == 1)
+    assert(bracketed.entries[0].title == "a [ { } ] b")
+
+    assert(newpipe_error_field("{\"subscriptions\":[1]}") == "url")
+    assert(newpipe_error_field("{\"subscriptions\":[null]}") == "url")
+    let null_name = parse_newpipe_preview("{\"subscriptions\":[{\"url\":\"https://x\",\"name\":null}]}") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(null_name.entries.len() == 1)
+    assert(null_name.entries[0].title == "https://x")
+    assert(newpipe_error_field("[]") == "subscriptions")
+    assert(newpipe_error_field("{\"subscriptions\":[]} trailing") == "$")
+
+    let auto_empty = try {
+        let _ = parse_import_preview_auto("  ")?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "import",
+    }
+    assert(auto_empty)
+}
+
+test "N33 plan id binds to hash and rejects forged or empty credentials" {
+    let opml = "<opml><body><outline text='A' xmlUrl='https://example.com/a' /></body></opml>"
+    let plan = build_import_plan(opml, .Opml) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(plan.import_plan_id == "plan-opml-${plan.plan_hash[0..16]}")
+
+    // A forged plan id that matches the passed expected_plan_id is still rejected
+    // because it does not derive from the recomputed payload hash.
+    let forged = ImportPlan {
+        import_plan_id: "plan-forged".clone(),
+        plan_hash: plan.plan_hash.clone(),
+        format: plan.format,
+        entries: [ImportEntry { title: "A", feed_url: "https://example.com/a" }],
+        duplicate_count: 0,
+    }
+    let forged_rejected = try {
+        let _ = commit_import_plan(forged, "plan-forged", plan.plan_hash, [])?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "import_plan_id",
+    }
+    assert(forged_rejected)
+
+    // Empty expected credentials fail typed.
+    let empty_id = try {
+        let _ = commit_import_plan(plan, "", plan.plan_hash, [])?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "import_plan_id",
+    }
+    assert(empty_id)
+    let empty_hash = try {
+        let _ = commit_import_plan(plan, plan.import_plan_id, "", [])?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "plan_hash",
+    }
+    assert(empty_hash)
+
+    // Title, URL, order, and format each change the deterministic plan hash.
+    let title_changed = build_import_plan("<opml><body><outline text='B' xmlUrl='https://example.com/a' /></body></opml>", .Opml) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(title_changed.plan_hash != plan.plan_hash)
+    assert(title_changed.import_plan_id != plan.import_plan_id)
+
+    let url_changed = build_import_plan("<opml><body><outline text='A' xmlUrl='https://example.com/b' /></body></opml>", .Opml) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(url_changed.plan_hash != plan.plan_hash)
+
+    let same_entries_opml = "<opml><body><outline text='A' xmlUrl='https://example.com/a' /><outline text='B' xmlUrl='https://example.com/b' /></body></opml>"
+    let swapped_opml = "<opml><body><outline text='B' xmlUrl='https://example.com/b' /><outline text='A' xmlUrl='https://example.com/a' /></body></opml>"
+    let two = build_import_plan(same_entries_opml, .Opml) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    let swapped = build_import_plan(swapped_opml, .Opml) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(two.plan_hash != swapped.plan_hash)
+
+    let np_same = "{\"subscriptions\":[{\"url\":\"https://example.com/a\",\"name\":\"A\"}]}"
+    let np_plan = build_import_plan(np_same, .NewPipe) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(np_plan.entries.len() == 1)
+    assert(np_plan.plan_hash != plan.plan_hash)
+    assert(np_plan.import_plan_id.starts_with("plan-newpipe-"))
+
+    // Empty previews still produce a committable plan with no inserts.
+    let empty_plan = build_import_plan("<opml><body></body></opml>", .Opml) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(empty_plan.entries.len() == 0)
+    let empty_commit = commit_import_plan(
+        empty_plan,
+        empty_plan.import_plan_id,
+        empty_plan.plan_hash,
+        ["opml:yt:channel:UC_unused"],
+    ) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            return
+        },
+    }
+    assert(empty_commit.inserted.len() == 0)
+    assert(empty_commit.skipped_existing == 0)
+    assert(empty_commit.import_plan_id == empty_plan.import_plan_id)
+}

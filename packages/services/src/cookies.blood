@@ -55,11 +55,54 @@ priv fn cookie_expired(expires_ms: Option<u64>, now_ms: u64) -> bool {
     }
 }
 
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => return s.clone() }
+}
+
+priv fn cookie_has_control_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 13 || b == 10 || b == 0 {
+            return true
+        }
+    }
+    false
+}
+
 priv fn validate_cookie_security(c: Cookie) -> () fails { preet_contract.AuthErr } {
     // Mirror RFC 6265bis rules from `packages/services/http/src/cookies.blood`:
     // - `__Host-` requires Secure, host-only domain (no leading '.'), and Path=/.
     // - `__Secure-` requires Secure.
     // - `SameSite=None` requires Secure.
+    // Reject CR/LF/NUL in names or values to prevent header injection.
+    if cookie_has_control_char(c.name)
+        || cookie_has_control_char(c.value)
+        || cookie_has_control_char(c.domain)
+        || cookie_has_control_char(c.path)
+    {
+        fail preet_contract.AuthErr {
+            kind: .MissingCookies,
+            message: "cookie fields contain forbidden control bytes",
+        }
+    }
+    if c.domain.starts_with(".") {
+        let bare: str = c.domain[1..c.domain.len()]
+        if bare.is_empty() || bare.starts_with(".") || !bare.contains(".") {
+            fail preet_contract.AuthErr {
+                kind: .MissingCookies,
+                message: "cookie domain must include at least two labels",
+            }
+        }
+    }
     if c.name.starts_with("__Host-") {
         if !c.secure || c.domain.starts_with(".") || c.path != "/" {
             fail preet_contract.AuthErr {
@@ -108,14 +151,23 @@ priv fn same_path(a: str, b: str) -> bool {
     }
 }
 
+// RFC 6265 §5.1.3 domain-match, ASCII case-insensitive.
+// - Leading-dot domain cookies match the bare domain and any subdomain.
+// - Host-only cookies (no leading '.') match only the exact host.
 priv fn domain_matches(cookie_domain: str, host: str) -> bool {
-    if cookie_domain.is_empty() {
+    let dom: str = ascii_lower(cookie_domain)
+    let h: str = ascii_lower(host)
+    if dom.is_empty() || h.is_empty() {
         false
-    } else if cookie_domain.starts_with(".") {
-        let bare: str = cookie_domain[1..cookie_domain.len()]
-        host == bare || host.ends_with(cookie_domain)
+    } else if dom.starts_with(".") {
+        let bare: str = dom[1..dom.len()]
+        if bare.is_empty() || bare.starts_with(".") || !bare.contains(".") {
+            false
+        } else {
+            h == bare || h.ends_with(dom)
+        }
     } else {
-        host == cookie_domain
+        h == dom
     }
 }
 
@@ -158,7 +210,7 @@ pub layer CookieStore.Memory: CookieStore {
             let i: u64 = 0
             while i < st.cookies.len() {
                 let matched: bool = match st.cookies.get_view(i) {
-                    .Some(old) => old.domain == c.domain && same_path(old.path, c.path) && old.name == c.name,
+                    .Some(old) => ascii_lower(old.domain) == ascii_lower(c.domain) && same_path(old.path, c.path) && old.name == c.name,
                     .None => false,
                 }
                 if matched {
@@ -268,7 +320,7 @@ pub layer CookieStore.Memory: CookieStore {
             let i: u64 = 0
             while i < st.cookies.len() {
                 let matched: bool = match st.cookies.get_view(i) {
-                    .Some(c) => c.domain == domain && same_path(c.path, path) && c.name == name,
+                    .Some(c) => ascii_lower(c.domain) == ascii_lower(domain) && same_path(c.path, path) && c.name == name,
                     .None => false,
                 }
                 if matched {

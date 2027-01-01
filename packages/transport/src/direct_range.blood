@@ -40,6 +40,55 @@ pub fn format_range_header(range: ByteRange) -> str {
     "bytes=${range.start}-${range.end_inclusive}"
 }
 
+/// Verifies a 206 Content-Range response covers the start of the requested range
+/// and never extends beyond the requested end. Fails closed with typed `.RangeRejected`.
+pub fn validate_content_range_for_request(req: ByteRange, resp: ContentRange) -> () fails { TransportErr } {
+    if req.end_inclusive < req.start {
+        fail transport_err(.RangeRejected, 0, "invalid requested byte range")
+    }
+    if resp.end_inclusive < resp.start {
+        fail transport_err(.RangeRejected, 0, "content-range end precedes start")
+    }
+    if resp.start != req.start {
+        fail transport_err(.RangeRejected, 0, "content-range start does not match requested range")
+    }
+    if resp.end_inclusive > req.end_inclusive {
+        fail transport_err(.RangeRejected, 0, "content-range end exceeds requested range")
+    }
+    match resp.total {
+        .Some(total) => {
+            if total == 0 || resp.end_inclusive >= total {
+                fail transport_err(.RangeRejected, 0, "content-range exceeds total length")
+            }
+        },
+        .None => {},
+    }
+    ()
+}
+
+/// Plans the next range after a partial chunk transfer. Returns `.None` once the
+/// whole requested range has been received, or `.Some(req)` for a zero-byte retry.
+pub fn plan_retry_range(req: ByteRange, bytes_received: u64) -> Option<ByteRange> fails { TransportErr } {
+    if req.end_inclusive < req.start {
+        fail transport_err(.RangeRejected, 0, "invalid byte range")
+    }
+    if bytes_received == 0 {
+        return .Some(req)
+    }
+    let span: u64 = req.end_inclusive - req.start
+    if span == std.u64.MAX {
+        fail transport_err(.RangeRejected, 0, "byte range length overflow")
+    }
+    let req_len: u64 = span + 1
+    if bytes_received >= req_len {
+        return .None
+    }
+    .Some(ByteRange {
+        start: req.start + bytes_received,
+        end_inclusive: req.end_inclusive,
+    })
+}
+
 priv fn parse_decimal_u64(raw: str) -> u64 fails { TransportErr } {
     if raw.is_empty() {
         fail transport_err(.RangeRejected, 0, "empty integer in content-range")

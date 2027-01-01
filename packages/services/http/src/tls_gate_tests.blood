@@ -727,4 +727,22 @@ test "regression: x-goog-visitor-id is treated as credential header and default 
     assert wrong_port_for_scheme.len() == 1
 }
 
+test "http CookieStore rejects control bytes, bare TLD domain, and clamps overflowing Max-Age" {
+    let store = CookieStore.new()
+    let now_s: i64 = 1_700_000_000
+
+    assert !set_cookie_header(mut store, "music.youtube.com", "/", true, "BAD=val\r\nX-Evil: 1; Secure", now_s)
+    assert !set_cookie_header(mut store, "music.youtube.com", "/", true, "BAD\0=val; Secure", now_s)
+    assert !set_cookie_header(mut store, "music.youtube.com\r\n", "/", true, "OK=val; Secure", now_s)
+    assert !set_cookie_header(mut store, "music.youtube.com", "/", true, "TLD=val; Domain=com; Secure", now_s)
+    assert !set_cookie_header(mut store, "music.youtube.com", "/", true, "PATH=val; Path=/api\n; Secure", now_s)
+    assert store.len() == 0
+
+    // Huge Max-Age must saturate instead of trapping on i64 overflow.
+    assert set_cookie_header(mut store, "music.youtube.com", "/", true, "HUGE=ok; Max-Age=9223372036854775807; Secure", now_s)
+    assert store.len() == 1
+    assert find_cookie_value(store, "music.youtube.com", "/", "HUGE", now_s) == .Some("ok")
+    assert find_cookie_value(store, "other.youtube.com", "/", "HUGE", now_s) == .None
+}
+
 

@@ -1,5 +1,739 @@
 namespace preet_innertube;
 
+pub struct Thumbnail {
+    pub url: str,
+    pub width: u32,
+    pub height: u32,
+}
+
+@derive(Copy, Eq)
+pub enum BrowseItemKind {
+    Track,
+    Video,
+    Album,
+    Artist,
+    Playlist,
+    Podcast,
+    Episode,
+    Unknown,
+}
+
+pub struct BrowseItem {
+    pub id: str,
+    pub browse_id: str,
+    pub playlist_id: str,
+    pub title: str,
+    pub subtitle: str,
+    pub artists: Vec<preet_contract.ArtistRef>,
+    pub album: Option<preet_contract.AlbumRef>,
+    pub duration_ms: u64,
+    pub kind: BrowseItemKind,
+    pub is_explicit: bool,
+    pub thumbnails: Vec<Thumbnail>,
+    pub params: str,
+}
+
+pub struct BrowseShelf {
+    pub title: str,
+    pub items: Vec<BrowseItem>,
+    pub continuation: Option<str>,
+    pub more_browse_id: Option<str>,
+    pub more_params: Option<str>,
+}
+
+pub struct BrowsePage {
+    pub shelves: Vec<BrowseShelf>,
+    pub continuation: Option<str>,
+    pub header_title: Option<str>,
+    pub header_subtitle: Option<str>,
+    pub thumbnails: Vec<Thumbnail>,
+}
+
+pub struct SearchSuggestion {
+    pub text: str,
+    pub is_history: bool,
+    pub query: str,
+}
+
+pub struct QueueResponse {
+    pub title: Option<str>,
+    pub playlist_id: Option<str>,
+    pub items: Vec<BrowseItem>,
+    pub continuation: Option<str>,
+    pub current_index: Option<u64>,
+}
+
+pub struct LyricsResponse {
+    pub text: str,
+    pub source: Option<str>,
+    pub has_timestamps: bool,
+}
+
+pub fn parse_thumbnails_cursor(arr: std.json.Cursor) -> Vec<Thumbnail> fails { preet_contract.ParseErr } {
+    let out: Vec<Thumbnail> = []
+    loop (it = arr) {
+        let step = next_elem(mut it)?
+        match step {
+            .Some(elem) => {
+                let url = str_or(elem, "url", "")?
+                let width_u64 = u64_or(elem, "width", 0)?
+                let height_u64 = u64_or(elem, "height", 0)?
+                let width: u32 = if width_u64 > 4_294_967_295 { 0 } else { width_u64.to_u32() }
+                let height: u32 = if height_u64 > 4_294_967_295 { 0 } else { height_u64.to_u32() }
+                if !url.is_empty() {
+                    out.push(Thumbnail { url, width, height })
+                }
+                continue(it)
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+pub fn pick_best_thumbnail(thumbs: [Thumbnail], target_width: u32) -> Option<Thumbnail> {
+    if thumbs.is_empty() {
+        return .None
+    }
+    let best_idx: u64 = 0
+    let best_score: i64 = 9_223_372_036_854_775_807
+    for i in 0..thumbs.len() {
+        let w = thumbs[i].width.to_i64()
+        let t = target_width.to_i64()
+        let score = if w >= t { w - t } else { (t - w) * 4 + 1000 }
+        if score < best_score {
+            best_score = score
+            best_idx = i
+        }
+    }
+    let chosen = thumbs[best_idx]
+    .Some(Thumbnail {
+        url: chosen.url.clone(),
+        width: chosen.width,
+        height: chosen.height,
+    })
+}
+
+priv fn parse_thumbnails_from_renderer(c: std.json.Cursor) -> Vec<Thumbnail> fails { preet_contract.ParseErr } {
+    if field_path(c, ["thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails"])? is .Some(arr) {
+        return parse_thumbnails_cursor(arr)?
+    }
+    if field_path(c, ["thumbnailRenderer", "musicThumbnailRenderer", "thumbnail", "thumbnails"])? is .Some(arr) {
+        return parse_thumbnails_cursor(arr)?
+    }
+    if field_path(c, ["thumbnail", "thumbnails"])? is .Some(arr) {
+        return parse_thumbnails_cursor(arr)?
+    }
+    []
+}
+
+priv fn has_explicit_badge(c: std.json.Cursor) -> bool fails { preet_contract.ParseErr } {
+    let badges = match opt_field(c, "badges")? {
+        .Some(b) => b,
+        .None => return false,
+    }
+    loop (it = badges) {
+        let step = next_elem(mut it)?
+        match step {
+            .Some(elem) => {
+                if field_path(elem, ["musicInlineBadgeRenderer", "icon", "iconType"])? is .Some(ic) {
+                    if as_str_opt(ic) is .Some(t) && t == "MUSIC_EXPLICIT_BADGE" {
+                        return true
+                    }
+                }
+                continue(it)
+            },
+            .None => break,
+        }
+    }
+    false
+}
+
+priv fn classify_browse_id_kind(browse_id: str) -> BrowseItemKind {
+    if browse_id.starts_with("MPREb_") {
+        .Album
+    } else if browse_id.starts_with("UC") {
+        .Artist
+    } else if browse_id.starts_with("VL") || browse_id.starts_with("PL") || browse_id.starts_with("RD") {
+        .Playlist
+    } else if browse_id.starts_with("MPSPP") {
+        .Podcast
+    } else {
+        .Unknown
+    }
+}
+
+pub fn extract_continuation_token(c: std.json.Cursor) -> Option<str> fails { preet_contract.ParseErr } {
+    if field_path(c, ["continuationItemRenderer", "continuationEndpoint", "continuationCommand", "token"])? is .Some(tok) {
+        if as_str_opt(tok) is .Some(s) && !s.is_empty() {
+            return .Some(s)
+        }
+    }
+    if opt_field(c, "continuations")? is .Some(conts) {
+        loop (it = conts) {
+            let step = next_elem(mut it)?
+            match step {
+                .Some(elem) => {
+                    if field_path(elem, ["nextContinuationData", "continuation"])? is .Some(tok) {
+                        if as_str_opt(tok) is .Some(s) && !s.is_empty() {
+                            return .Some(s)
+                        }
+                    }
+                    continue(it)
+                },
+                .None => break,
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_artists_from_runs(flex: std.json.Cursor, mut out_artists: Vec<preet_contract.ArtistRef>, mut out_album: Option<preet_contract.AlbumRef>, mut out_dur: u64) fails { preet_contract.ParseErr } {
+    let runs = match opt_field(flex, "runs")? {
+        .Some(r) => r,
+        .None => return (),
+    }
+    loop (it = runs) {
+        let step = next_elem(mut it)?
+        match step {
+            .Some(elem) => {
+                let text = str_or(elem, "text", "")?
+                let trimmed = text.trim()
+                if !trimmed.is_empty() && trimmed != "•" && trimmed != "·" && trimmed != "&" && trimmed != "," {
+                    if field_path(elem, ["navigationEndpoint", "browseEndpoint", "browseId"])? is .Some(bid_node) {
+                        let bid = as_str_opt(bid_node) ?? ""
+                        if bid.starts_with("UC") {
+                            out_artists.push(preet_contract.ArtistRef { id: bid, name: text })
+                        } else if bid.starts_with("MPREb_") && out_album.is_none() {
+                            out_album = .Some(preet_contract.AlbumRef { id: bid, title: text })
+                        }
+                    } else if out_dur == 0 {
+                        if parse_duration_ms(trimmed) is .Some(ms) {
+                            out_dur = ms
+                        }
+                    }
+                }
+                continue(it)
+            },
+            .None => break,
+        }
+    }
+}
+
+pub fn parse_music_responsive_list_item(c: std.json.Cursor) -> BrowseItem fails { preet_contract.ParseErr } {
+    let video_id = match field_path(c, ["playlistItemData", "videoId"])? {
+        .Some(v) => as_str_opt(v) ?? "",
+        .None => "",
+    }
+    let browse_id = match field_path(c, ["navigationEndpoint", "browseEndpoint", "browseId"])? {
+        .Some(v) => as_str_opt(v) ?? "",
+        .None => "",
+    }
+    let nav_params = match field_path(c, ["navigationEndpoint", "browseEndpoint", "params"])? {
+        .Some(v) => as_str_opt(v) ?? "",
+        .None => "",
+    }
+    let playlist_id = match field_path(c, ["navigationEndpoint", "watchEndpoint", "playlistId"])? {
+        .Some(v) => as_str_opt(v) ?? "",
+        .None => "",
+    }
+    let title = ""
+    let subtitle = ""
+    let artists: Vec<preet_contract.ArtistRef> = []
+    let album: Option<preet_contract.AlbumRef> = .None
+    let duration_ms: u64 = 0
+
+    if opt_field(c, "flexColumns")? is .Some(cols) {
+        let col_idx: u64 = 0
+        loop (it = cols) {
+            let step = next_elem(mut it)?
+            match step {
+                .Some(col) => {
+                    if field_path(col, ["musicResponsiveListItemFlexColumnRenderer", "text"])? is .Some(txt_node) {
+                        if col_idx == 0 {
+                            title = text_runs(txt_node)?
+                            if video_id.is_empty() {
+                                if field_path(txt_node, ["runs"])? is .Some(runs) {
+                                    loop (rit = runs) {
+                                        let rstep = next_elem(mut rit)?
+                                        match rstep {
+                                            .Some(relem) => {
+                                                if field_path(relem, ["navigationEndpoint", "watchEndpoint", "videoId"])? is .Some(vid) {
+                                                    video_id = as_str_opt(vid) ?? ""
+                                                    break
+                                                }
+                                                continue(rit)
+                                            },
+                                            .None => break,
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let part = text_runs(txt_node)?
+                            if !part.is_empty() {
+                                if subtitle.is_empty() {
+                                    subtitle = part
+                                } else {
+                                    subtitle.push(" • ")
+                                    subtitle.push(part)
+                                }
+                            }
+                            extract_artists_from_runs(txt_node, mut artists, mut album, mut duration_ms)?
+                        }
+                    }
+                    col_idx = col_idx + 1
+                    continue(it)
+                },
+                .None => break,
+            }
+        }
+    }
+
+    if duration_ms == 0 {
+        if opt_field(c, "fixedColumns")? is .Some(fcols) {
+            loop (fit = fcols) {
+                let fstep = next_elem(mut fit)?
+                match fstep {
+                    .Some(fcol) => {
+                        if field_path(fcol, ["musicResponsiveListItemFixedColumnRenderer", "text"])? is .Some(ftxt) {
+                            let raw_dur = text_runs(ftxt)?
+                            if parse_duration_ms(raw_dur) is .Some(ms) {
+                                duration_ms = ms
+                                break
+                            }
+                        }
+                        continue(fit)
+                    },
+                    .None => break,
+                }
+            }
+        }
+    }
+
+    let kind: BrowseItemKind = if !video_id.is_empty() {
+        .Track
+    } else {
+        classify_browse_id_kind(browse_id)
+    }
+    let thumbnails = parse_thumbnails_from_renderer(c)?
+    let is_explicit = has_explicit_badge(c)?
+    BrowseItem {
+        id: video_id,
+        browse_id,
+        playlist_id,
+        title,
+        subtitle,
+        artists,
+        album,
+        duration_ms,
+        kind,
+        is_explicit,
+        thumbnails,
+        params: nav_params,
+    }
+}
+
+pub fn parse_music_two_row_item(c: std.json.Cursor) -> BrowseItem fails { preet_contract.ParseErr } {
+    let title = match opt_field(c, "title")? {
+        .Some(t) => text_runs(t)?,
+        .None => "",
+    }
+    let subtitle = match opt_field(c, "subtitle")? {
+        .Some(s) => text_runs(s)?,
+        .None => "",
+    }
+    let video_id = match field_path(c, ["navigationEndpoint", "watchEndpoint", "videoId"])? {
+        .Some(v) => as_str_opt(v) ?? "",
+        .None => "",
+    }
+    let playlist_id = match field_path(c, ["navigationEndpoint", "watchEndpoint", "playlistId"])? {
+        .Some(v) => as_str_opt(v) ?? "",
+        .None => match field_path(c, ["navigationEndpoint", "watchPlaylistEndpoint", "playlistId"])? {
+            .Some(v) => as_str_opt(v) ?? "",
+            .None => "",
+        },
+    }
+    let browse_id = match field_path(c, ["navigationEndpoint", "browseEndpoint", "browseId"])? {
+        .Some(v) => as_str_opt(v) ?? "",
+        .None => "",
+    }
+    let nav_params = match field_path(c, ["navigationEndpoint", "browseEndpoint", "params"])? {
+        .Some(v) => as_str_opt(v) ?? "",
+        .None => "",
+    }
+    let kind: BrowseItemKind = if !video_id.is_empty() {
+        .Track
+    } else if !browse_id.is_empty() {
+        classify_browse_id_kind(browse_id)
+    } else if !playlist_id.is_empty() {
+        .Playlist
+    } else {
+        .Unknown
+    }
+    let thumbnails = parse_thumbnails_from_renderer(c)?
+    let is_explicit = has_explicit_badge(c)?
+    BrowseItem {
+        id: video_id,
+        browse_id,
+        playlist_id,
+        title,
+        subtitle,
+        artists: [],
+        album: .None,
+        duration_ms: 0,
+        kind,
+        is_explicit,
+        thumbnails,
+        params: nav_params,
+    }
+}
+
+pub fn parse_playlist_panel_video(c: std.json.Cursor) -> BrowseItem fails { preet_contract.ParseErr } {
+    let video_id = str_or(c, "videoId", "")?
+    let title = match opt_field(c, "title")? {
+        .Some(t) => text_runs(t)?,
+        .None => "",
+    }
+    let subtitle = match opt_field(c, "longBylineText")? {
+        .Some(b) => text_runs(b)?,
+        .None => match opt_field(c, "shortBylineText")? {
+            .Some(b) => text_runs(b)?,
+            .None => "",
+        },
+    }
+    let artists: Vec<preet_contract.ArtistRef> = []
+    let album: Option<preet_contract.AlbumRef> = .None
+    let duration_ms: u64 = 0
+    if opt_field(c, "longBylineText")? is .Some(b) {
+        extract_artists_from_runs(b, mut artists, mut album, mut duration_ms)?
+    }
+    if duration_ms == 0 {
+        if opt_field(c, "lengthText")? is .Some(l) {
+            let raw = text_runs(l)?
+            duration_ms = parse_duration_ms(raw) ?? 0
+        }
+    }
+    let playlist_id = str_or(c, "playlistSetVideoId", "")?
+    let thumbnails = parse_thumbnails_from_renderer(c)?
+    BrowseItem {
+        id: video_id,
+        browse_id: "",
+        playlist_id,
+        title,
+        subtitle,
+        artists,
+        album,
+        duration_ms,
+        kind: .Track,
+        is_explicit: false,
+        thumbnails,
+        params: "",
+    }
+}
+
+priv fn parse_shelf_items(contents: std.json.Cursor) -> (Vec<BrowseItem>, Option<str>) fails { preet_contract.ParseErr } {
+    let items: Vec<BrowseItem> = []
+    let continuation: Option<str> = .None
+    loop (it = contents) {
+        let step = next_elem(mut it)?
+        match step {
+            .Some(elem) => {
+                if opt_field(elem, "musicResponsiveListItemRenderer")? is .Some(r) {
+                    items.push(parse_music_responsive_list_item(r)?)
+                } else if opt_field(elem, "musicTwoRowItemRenderer")? is .Some(r) {
+                    items.push(parse_music_two_row_item(r)?)
+                } else if opt_field(elem, "playlistPanelVideoRenderer")? is .Some(r) {
+                    items.push(parse_playlist_panel_video(r)?)
+                } else if extract_continuation_token(elem)? is .Some(tok) && continuation.is_none() {
+                    continuation = .Some(tok)
+                }
+                continue(it)
+            },
+            .None => break,
+        }
+    }
+    (items, continuation)
+}
+
+priv fn parse_single_shelf(section: std.json.Cursor) -> Option<BrowseShelf> fails { preet_contract.ParseErr } {
+    let renderer = if opt_field(section, "musicCarouselShelfRenderer")? is .Some(r) {
+        r
+    } else if opt_field(section, "musicImmersiveCarouselShelfRenderer")? is .Some(r) {
+        r
+    } else if opt_field(section, "musicShelfRenderer")? is .Some(r) {
+        r
+    } else if opt_field(section, "musicPlaylistShelfRenderer")? is .Some(r) {
+        r
+    } else if opt_field(section, "gridRenderer")? is .Some(r) {
+        r
+    } else {
+        return .None
+    }
+    let title = match field_path(renderer, ["header", "musicCarouselShelfBasicHeaderRenderer", "title"])? {
+        .Some(t) => text_runs(t)?,
+        .None => match opt_field(renderer, "title")? {
+            .Some(t) => text_runs(t)?,
+            .None => "",
+        },
+    }
+    let more_browse_id: Option<str> = match field_path(renderer, ["header", "musicCarouselShelfBasicHeaderRenderer", "moreContentButton", "buttonRenderer", "navigationEndpoint", "browseEndpoint", "browseId"])? {
+        .Some(v) => as_str_opt(v),
+        .None => .None,
+    }
+    let more_params: Option<str> = match field_path(renderer, ["header", "musicCarouselShelfBasicHeaderRenderer", "moreContentButton", "buttonRenderer", "navigationEndpoint", "browseEndpoint", "params"])? {
+        .Some(v) => as_str_opt(v),
+        .None => .None,
+    }
+    let (items, item_cont): (Vec<BrowseItem>, Option<str>) = match opt_field(renderer, "contents")? {
+        .Some(c) => parse_shelf_items(c)?,
+        .None => match opt_field(renderer, "items")? {
+            .Some(c) => parse_shelf_items(c)?,
+            .None => {
+                let empty: Vec<BrowseItem> = []
+                (empty, .None)
+            },
+        },
+    }
+    let continuation: Option<str> = match item_cont {
+        .Some(tok) => .Some(tok),
+        .None => extract_continuation_token(renderer)?,
+    }
+    .Some(BrowseShelf {
+        title,
+        items,
+        continuation,
+        more_browse_id,
+        more_params,
+    })
+}
+
+priv fn parse_section_list_into(
+    slr: std.json.Cursor,
+    mut shelves: Vec<BrowseShelf>,
+    mut continuation: Option<str>,
+) fails { preet_contract.ParseErr } {
+    if opt_field(slr, "contents")? is .Some(sections) {
+        loop (sit = sections) {
+            let step = next_elem(mut sit)?
+            match step {
+                .Some(sec) => {
+                    if parse_single_shelf(sec)? is .Some(shelf) {
+                        shelves.push(shelf)
+                    } else if extract_continuation_token(sec)? is .Some(tok) && continuation.is_none() {
+                        continuation = .Some(tok)
+                    }
+                    continue(sit)
+                },
+                .None => break,
+            }
+        }
+    }
+    if continuation.is_none() {
+        continuation = extract_continuation_token(slr)?
+    }
+}
+
+pub fn parse_browse_page(bytes: [u8]) -> BrowsePage fails { preet_contract.ParseErr } {
+    let root = parse_root(bytes)?
+    let header_title: Option<str> = match field_path(root, ["header", "musicDetailHeaderRenderer", "title"])? {
+        .Some(t) => .Some(text_runs(t)?),
+        .None => match field_path(root, ["header", "musicImmersiveHeaderRenderer", "title"])? {
+            .Some(t) => .Some(text_runs(t)?),
+            .None => .None,
+        },
+    }
+    let header_subtitle: Option<str> = match field_path(root, ["header", "musicDetailHeaderRenderer", "subtitle"])? {
+        .Some(s) => .Some(text_runs(s)?),
+        .None => match field_path(root, ["header", "musicImmersiveHeaderRenderer", "description"])? {
+            .Some(s) => .Some(text_runs(s)?),
+            .None => .None,
+        },
+    }
+    let thumbnails: Vec<Thumbnail> = match field_path(root, ["header", "musicDetailHeaderRenderer", "thumbnail", "croppedSquareThumbnailRenderer", "thumbnail", "thumbnails"])? {
+        .Some(arr) => parse_thumbnails_cursor(arr)?,
+        .None => [],
+    }
+    let shelves: Vec<BrowseShelf> = []
+    let continuation: Option<str> = .None
+
+    let slr_found = false
+    if field_path(root, ["contents", "singleColumnBrowseResultsRenderer", "tabs"])? is .Some(tabs) {
+        loop (tit = tabs) {
+            let step = next_elem(mut tit)?
+            match step {
+                .Some(tab) => {
+                    if field_path(tab, ["tabRenderer", "content", "sectionListRenderer"])? is .Some(slr) {
+                        parse_section_list_into(slr, mut shelves, mut continuation)?
+                        slr_found = true
+                        break
+                    }
+                    continue(tit)
+                },
+                .None => break,
+            }
+        }
+    }
+
+    if !slr_found {
+        let fallback_slr: Option<std.json.Cursor> = match field_path(root, ["contents", "twoColumnBrowseResultsRenderer", "secondaryContents", "sectionListRenderer"])? {
+            .Some(slr) => .Some(slr),
+            .None => field_path(root, ["continuationContents", "sectionListContinuation"])?,
+        }
+        if fallback_slr is .Some(slr) {
+            parse_section_list_into(slr, mut shelves, mut continuation)?
+        }
+    }
+
+    BrowsePage {
+        shelves,
+        continuation,
+        header_title,
+        header_subtitle,
+        thumbnails,
+    }
+}
+
+priv fn parse_queue_panel(p: std.json.Cursor) -> QueueResponse fails { preet_contract.ParseErr } {
+    let title = opt_str(p, "title")?
+    let playlist_id = opt_str(p, "playlistId")?
+    let current_index = opt_u64(p, "currentIndex")?
+    let (items, item_cont): (Vec<BrowseItem>, Option<str>) = match opt_field(p, "contents")? {
+        .Some(c) => parse_shelf_items(c)?,
+        .None => {
+            let empty: Vec<BrowseItem> = []
+            (empty, .None)
+        },
+    }
+    let continuation: Option<str> = match item_cont {
+        .Some(tok) => .Some(tok),
+        .None => extract_continuation_token(p)?,
+    }
+    QueueResponse {
+        title,
+        playlist_id,
+        items,
+        continuation,
+        current_index,
+    }
+}
+
+pub fn parse_next_queue(bytes: [u8]) -> QueueResponse fails { preet_contract.ParseErr } {
+    let root = parse_root(bytes)?
+    if field_path(root, ["contents", "singleColumnMusicWatchNextResultsRenderer", "tabbedRenderer", "watchNextTabbedResultsRenderer", "tabs"])? is .Some(tabs) {
+        loop (tit = tabs) {
+            let step = next_elem(mut tit)?
+            match step {
+                .Some(tab) => {
+                    if field_path(tab, ["tabRenderer", "content", "musicQueueRenderer", "content", "playlistPanelRenderer"])? is .Some(p) {
+                        return parse_queue_panel(p)?
+                    }
+                    continue(tit)
+                },
+                .None => break,
+            }
+        }
+    }
+    if field_path(root, ["continuationContents", "playlistPanelContinuation"])? is .Some(p) {
+        return parse_queue_panel(p)?
+    }
+    QueueResponse {
+        title: .None,
+        playlist_id: .None,
+        items: [],
+        continuation: .None,
+        current_index: .None,
+    }
+}
+
+pub fn parse_lyrics_browse(bytes: [u8]) -> Option<LyricsResponse> fails { preet_contract.ParseErr } {
+    let root = parse_root(bytes)?
+    let sections = match field_path(root, ["contents", "sectionListRenderer", "contents"])? {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    loop (sit = sections) {
+        let step = next_elem(mut sit)?
+        match step {
+            .Some(sec) => {
+                if opt_field(sec, "musicDescriptionShelfRenderer")? is .Some(mds) {
+                    let text = match opt_field(mds, "description")? {
+                        .Some(d) => text_runs(d)?,
+                        .None => "",
+                    }
+                    let source: Option<str> = match opt_field(mds, "footer")? {
+                        .Some(f) => {
+                            let s = text_runs(f)?
+                            if s.is_empty() { .None } else { .Some(s) }
+                        },
+                        .None => .None,
+                    }
+                    if !text.trim().is_empty() {
+                        return .Some(LyricsResponse {
+                            text,
+                            source,
+                            has_timestamps: false,
+                        })
+                    }
+                }
+                continue(sit)
+            },
+            .None => break,
+        }
+    }
+    .None
+}
+
+pub fn parse_search_suggestions(bytes: [u8]) -> Vec<SearchSuggestion> fails { preet_contract.ParseErr } {
+    let root = parse_root(bytes)?
+    let out: Vec<SearchSuggestion> = []
+    let contents = match opt_field(root, "contents")? {
+        .Some(c) => c,
+        .None => return out,
+    }
+    loop (cit = contents) {
+        let cstep = next_elem(mut cit)?
+        match cstep {
+            .Some(sec) => {
+                if field_path(sec, ["searchSuggestionsSectionRenderer", "contents"])? is .Some(items) {
+                    loop (iit = items) {
+                        let istep = next_elem(mut iit)?
+                        match istep {
+                            .Some(item) => {
+                                let (node_opt, is_history): (Option<std.json.Cursor>, bool) = if opt_field(item, "searchSuggestionRenderer")? is .Some(r) {
+                                    (Option.Some(r), false)
+                                } else if opt_field(item, "historySuggestionRenderer")? is .Some(r) {
+                                    (Option.Some(r), true)
+                                } else {
+                                    (Option.None, false)
+                                }
+                                if node_opt is .Some(r) {
+                                    let text = match opt_field(r, "suggestion")? {
+                                        .Some(s) => text_runs(s)?,
+                                        .None => "",
+                                    }
+                                    let query = match field_path(r, ["navigationEndpoint", "searchEndpoint", "query"])? {
+                                        .Some(q) => as_str_opt(q) ?? text.clone(),
+                                        .None => text.clone(),
+                                    }
+                                    if !text.trim().is_empty() {
+                                        out.push(SearchSuggestion { text, is_history, query })
+                                    }
+                                }
+                                continue(iit)
+                            },
+                            .None => break,
+                        }
+                    }
+                }
+                continue(cit)
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
 pub fn parse_artist_ref(c: std.json.Cursor) -> preet_contract.ArtistRef fails { preet_contract.ParseErr } {
     let id = match opt_str(c, "id")? {
         .Some(v) => v,

@@ -62,6 +62,10 @@ pub struct TuiFrame {
     pub queue_len: u64,
     pub paused: bool,
     pub lyric_line: str,
+    pub volume_pct: u16 = 100,
+    pub muted: bool = false,
+    pub sleep_timer_remaining_ms: u64 = 0,
+    pub sleep_timer_end_of_track: bool = false,
 }
 
 pub service TuiSink {
@@ -131,6 +135,70 @@ pub fn pane_prev(pane: TuiPane) -> TuiPane {
         .Queue => .Library,
         .Lyrics => .Queue,
         .NowPlaying => .Lyrics,
+    }
+}
+
+pub const MIN_VOLUME_PCT: u16 = 0
+pub const MAX_VOLUME_PCT: u16 = 200
+pub const UNITY_VOLUME_PCT: u16 = 100
+
+/// Clamps a requested volume percentage to the 0..=200% limiter range.
+pub fn clamp_volume_pct(pct: u16) -> u16 {
+    if pct > MAX_VOLUME_PCT {
+        MAX_VOLUME_PCT
+    } else {
+        pct
+    }
+}
+
+/// True when the clamped volume sits in the boosted >100% range (limiter path).
+pub fn is_volume_boosted(pct: u16) -> bool {
+    clamp_volume_pct(pct) > 100
+}
+
+/// Formats a 0..=200% volume readout; >100% carries an explicit boost marker.
+pub fn format_volume_readout(pct: u16, muted: bool) -> str {
+    if muted {
+        return "Muted"
+    }
+    let clamped = clamp_volume_pct(pct)
+    if clamped > 100 {
+        "${clamped}% boost"
+    } else {
+        "${clamped}%"
+    }
+}
+
+/// Formats remaining sleep-timer time as m:ss (h:mm:ss past an hour).
+/// Empty for inactive (0 ms); "End of track" when end_of_track is set.
+pub fn format_sleep_timer_remaining(remaining_ms: u64, end_of_track: bool) -> str {
+    if end_of_track {
+        return "End of track"
+    }
+    if remaining_ms == 0 {
+        return ""
+    }
+    let extra = if remaining_ms % 1000 > 0 { 1 } else { 0 }
+    let total_seconds = remaining_ms / 1000 + extra
+    let hours = total_seconds / 3600
+    let minutes = (total_seconds % 3600) / 60
+    let seconds = total_seconds % 60
+    let seconds_label = if seconds < 10 { "0${seconds}" } else { "${seconds}" }
+    if hours > 0 {
+        let minutes_label = if minutes < 10 { "0${minutes}" } else { "${minutes}" }
+        "${hours}:${minutes_label}:${seconds_label}"
+    } else {
+        "${minutes}:${seconds_label}"
+    }
+}
+
+/// Status-bar sleep timer indicator; empty when no timer is active.
+pub fn format_sleep_timer_indicator(remaining_ms: u64, end_of_track: bool) -> str {
+    let formatted = format_sleep_timer_remaining(remaining_ms, end_of_track)
+    if formatted.is_empty() {
+        ""
+    } else {
+        "sleep timer: ${formatted}"
     }
 }
 
@@ -1226,17 +1294,35 @@ pub fn format_ansi_frame(
     }
     let bg = resolve_surface(palette, frame.surface)
     let fg = resolve_ink(palette, frame.ink)
+    let status_fg = resolve_ink(palette, .Near)
     let status = if frame.paused { "Paused" } else { "Playing" }
     let header = fit_text(
         "Preet | ${pane_label(frame.pane)} | ${status} | ${frame.selected}/${frame.queue_len}",
         width,
     )
+    let volume_readout = format_volume_readout(frame.volume_pct, frame.muted)
+    let sleep_indicator = format_sleep_timer_indicator(
+        frame.sleep_timer_remaining_ms,
+        frame.sleep_timer_end_of_track,
+    )
+    let status_line = "volume ${volume_readout}"
+    if !sleep_indicator.is_empty() {
+        status_line.push(" | ")
+        status_line.push(sleep_indicator)
+    }
+    let status_text = fit_text(status_line, width)
     let lyric = fit_text(frame.lyric_line, width)
 
-    let out = std.bytes.Bytes.with_capacity(header.len() + lyric.len() + 96)
+    let out = std.bytes.Bytes.with_capacity(header.len() + status_text.len() + lyric.len() + 128)
     push_sgr_truecolor(mut out, fg, bg)
     out.push_str(header)
     push_sgr_reset(mut out)
+    if !status_text.is_empty() {
+        out.push_byte(10u8)
+        push_sgr_truecolor(mut out, status_fg, bg)
+        out.push_str(status_text)
+        push_sgr_reset(mut out)
+    }
     if !lyric.is_empty() {
         out.push_byte(10u8)
         push_sgr_truecolor(mut out, fg, bg)
@@ -1282,6 +1368,10 @@ pub struct TuiSession {
     pub last_artwork_ms: u64,
     pub has_artwork_rendered: bool,
     pub log_lines: Vec<str>,
+    pub volume_pct: u16,
+    pub muted: bool,
+    pub sleep_timer_remaining_ms: u64,
+    pub sleep_timer_end_of_track: bool,
 }
 
 pub fn TuiSession.new(queue_len: u64, width: u64, height: u64) -> TuiSession {
@@ -1291,6 +1381,10 @@ pub fn TuiSession.new(queue_len: u64, width: u64, height: u64) -> TuiSession {
         last_artwork_ms: 0,
         has_artwork_rendered: false,
         log_lines: Vec.new(),
+        volume_pct: UNITY_VOLUME_PCT,
+        muted: false,
+        sleep_timer_remaining_ms: 0,
+        sleep_timer_end_of_track: false,
     }
 }
 
@@ -1303,6 +1397,44 @@ pub fn tui_session_push_log(move sess: TuiSession, raw_line: str) -> TuiSession 
         last_artwork_ms: sess.last_artwork_ms,
         has_artwork_rendered: sess.has_artwork_rendered,
         log_lines: logs,
+        volume_pct: sess.volume_pct,
+        muted: sess.muted,
+        sleep_timer_remaining_ms: sess.sleep_timer_remaining_ms,
+        sleep_timer_end_of_track: sess.sleep_timer_end_of_track,
+    }
+}
+
+/// Updates the session 0..=200% volume readout (clamped, mute-aware).
+pub fn tui_session_set_volume(move sess: TuiSession, pct: u16, muted: bool) -> TuiSession {
+    TuiSession {
+        router: sess.router,
+        viewport: sess.viewport,
+        last_artwork_ms: sess.last_artwork_ms,
+        has_artwork_rendered: sess.has_artwork_rendered,
+        log_lines: sess.log_lines,
+        volume_pct: clamp_volume_pct(pct),
+        muted,
+        sleep_timer_remaining_ms: sess.sleep_timer_remaining_ms,
+        sleep_timer_end_of_track: sess.sleep_timer_end_of_track,
+    }
+}
+
+/// Updates the session sleep timer indicator (remaining ms or end-of-track mode).
+pub fn tui_session_set_sleep_timer(
+    move sess: TuiSession,
+    remaining_ms: u64,
+    end_of_track: bool,
+) -> TuiSession {
+    TuiSession {
+        router: sess.router,
+        viewport: sess.viewport,
+        last_artwork_ms: sess.last_artwork_ms,
+        has_artwork_rendered: sess.has_artwork_rendered,
+        log_lines: sess.log_lines,
+        volume_pct: sess.volume_pct,
+        muted: sess.muted,
+        sleep_timer_remaining_ms: remaining_ms,
+        sleep_timer_end_of_track: end_of_track,
     }
 }
 
@@ -1314,6 +1446,10 @@ pub fn tui_session_step(move sess: TuiSession, key: str, now_ms: u64) -> (TuiSes
         last_artwork_ms: sess.last_artwork_ms,
         has_artwork_rendered: sess.has_artwork_rendered,
         log_lines: sess.log_lines,
+        volume_pct: sess.volume_pct,
+        muted: sess.muted,
+        sleep_timer_remaining_ms: sess.sleep_timer_remaining_ms,
+        sleep_timer_end_of_track: sess.sleep_timer_end_of_track,
     }
     (next_sess, outcome.action, outcome.layer)
 }
@@ -1365,6 +1501,10 @@ pub fn tui_session_render_frame(
         queue_len: sess.router.tui.queue_len,
         paused: sess.router.tui.paused,
         lyric_line: render_lyric_line_words(words, cursor.active_word),
+        volume_pct: sess.volume_pct,
+        muted: sess.muted,
+        sleep_timer_remaining_ms: sess.sleep_timer_remaining_ms,
+        sleep_timer_end_of_track: sess.sleep_timer_end_of_track,
     }
     let ansi = format_ansi_frame(frame, palette, sess.viewport.main_width)
     let next_sess = TuiSession {
@@ -1373,6 +1513,10 @@ pub fn tui_session_render_frame(
         last_artwork_ms: next_art_ms,
         has_artwork_rendered: next_has_art,
         log_lines: sess.log_lines,
+        volume_pct: sess.volume_pct,
+        muted: sess.muted,
+        sleep_timer_remaining_ms: sess.sleep_timer_remaining_ms,
+        sleep_timer_end_of_track: sess.sleep_timer_end_of_track,
     }
     TuiRenderedTick {
         session: next_sess,

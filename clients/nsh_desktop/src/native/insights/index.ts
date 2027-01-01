@@ -1,0 +1,31 @@
+// Public barrel exports for the Listening Insights view and model.
+export {
+  ListeningInsightsView,
+  type ListeningInsightsViewProps,
+} from "./ListeningInsightsView";
+export {
+  INSIGHTS_TIME_RANGES,
+  filterEventsByRange,
+  computeListeningStreak,
+  computeTimeOfDayHistogram,
+  computeTopArtists,
+  computeTopTracks,
+  computeCategoryBreakdown,
+  computeListeningInsights,
+  formatDurationSummary,
+  formatDurationCompact,
+  formatHourLabel,
+  formatRangeLabel,
+  formatDayPeriodLabel,
+  totalDurationFromHistory,
+  type InsightsTimeRange,
+  type InsightsTimeRangeOption,
+  type ListeningEvent,
+  type TopArtistStat,
+  type TopTrackStat,
+  type HourBucket,
+  type ListeningStreak,
+  type CategoryBreakdownItem,
+  type InsightsOptions,
+  type InsightsSummary,
+} from "./insights_model";

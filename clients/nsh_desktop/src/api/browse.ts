@@ -1,6 +1,19 @@
 // Pure standard-fetch YouTube Music InnerTube browse destination client.
-// Supports Album, Artist, and Playlist detail pages in Bun and NSH QuickJS
+// Supports Album, Artist, Playlist, and Podcast show detail pages in Bun and NSH QuickJS
 // (zero node:* imports, zero raw hex colors, zero secrets).
+
+import { getInnerTubeTransport, type InnerTubeTransport } from "../ytmusic_live";
+import {
+  getTrendingCategory,
+  normalizeRegionCode,
+  normalizeTrendingCategory,
+  parseTrendingResponse,
+  resolveTrendingClientContext,
+  type TrendingFeed,
+} from "./discovery";
+import { buildSwrKey, SwrCache } from "./swr_cache";
+
+export const TRENDING_BROWSE_ID = "FEtrending";
 
 const YTM_ORIGIN = "https://music.youtube.com";
 const BROWSE_TIMEOUT_MS = 8000;
@@ -51,6 +64,8 @@ export interface CollectionDetail {
   trackCountLabel?: string;
   thumbnailUrl: string;
   artistBrowseId?: string;
+  isPodcast?: boolean;
+  totalDurationSec?: number;
   tracks: CollectionTrack[];
   related: CollectionRelatedItem[];
 }
@@ -105,7 +120,7 @@ function parseDurationMs(text: string): number {
   if (!Number.isFinite(hours) || !Number.isFinite(minutes) || !Number.isFinite(seconds)) {
     return 0;
   }
-  if (seconds >= 60 || (match[1] !== undefined && minutes >= 60)) {
+  if (minutes >= 60 || seconds >= 60) {
     return 0;
   }
   const totalMs = (hours * 3600 + minutes * 60 + seconds) * 1000;
@@ -228,6 +243,14 @@ function extractVideoIdFromRenderer(rec: JsonRecord): string {
   return "";
 }
 
+export function isPodcastBrowseId(browseId: string): boolean {
+  const id = typeof browseId === "string" ? browseId.trim() : "";
+  return (
+    (id.startsWith("MPSP") && id.length > 4) ||
+    (id.startsWith("MPSPP") && id.length > 5)
+  );
+}
+
 export function inferCollectionKind(browseId: string): CollectionKind | null {
   const id = typeof browseId === "string" ? browseId.trim() : "";
   if (!BROWSE_ID_RE.test(id)) return null;
@@ -239,6 +262,7 @@ export function inferCollectionKind(browseId: string): CollectionKind | null {
     id === "LM" ||
     (id.startsWith("VL") && id.length > 2) ||
     (id.startsWith("PL") && id.length > 2) ||
+    isPodcastBrowseId(id) ||
     (id.startsWith("RDCLAK") && id.length > 6)
   ) {
     return "playlist";
@@ -248,6 +272,7 @@ export function inferCollectionKind(browseId: string): CollectionKind | null {
 
 function normalizeBrowseRequestId(browseId: string): string {
   const id = browseId.trim();
+  if (isPodcastBrowseId(id)) return id;
   if (id.startsWith("PL") || id.startsWith("RDCLAK") || id === "LM") {
     return `VL${id}`;
   }
@@ -688,15 +713,90 @@ export function parseCollectionBrowse(browseId: string, data: unknown): Collecti
   if (year) detail.year = year;
   if (trackCountLabel) detail.trackCountLabel = trackCountLabel;
   if (state.fallbackArtistBrowseId) detail.artistBrowseId = state.fallbackArtistBrowseId;
+  if (isPodcastBrowseId(id) || (trackCountLabel !== undefined && /episodes?/i.test(trackCountLabel))) {
+    detail.isPodcast = true;
+  }
+  let totalMs = 0;
+  for (const track of state.tracks) {
+    if (Number.isFinite(track.durationMs) && track.durationMs > 0) totalMs += track.durationMs;
+  }
+  if (totalMs > 0 && Number.isFinite(totalMs)) detail.totalDurationSec = totalMs / 1000;
 
   return detail;
 }
 
-export async function fetchCollectionDetail(browseId: string): Promise<CollectionDetail | null> {
-  const id = typeof browseId === "string" ? browseId.trim() : "";
-  if (!inferCollectionKind(id)) return null;
+export interface FetchCollectionOptions {
+  readonly innerTubeTransport?: InnerTubeTransport | null;
+  /** Optional shared SWR cache (browse module cache by default). */
+  readonly cache?: SwrCache;
+  /** Account scope for cache isolation. */
+  readonly accountKey?: string;
+  /** Skip cached entries and force a network load. */
+  readonly bypassCache?: boolean;
+  /** Optional GL region override (supports IN/US/GB/JP/KR/DE/FR/BR/GLOBAL). */
+  readonly region?: string;
+}
 
+export interface FetchTrendingBrowseOptions {
+  readonly region?: string;
+  readonly category?: string;
+  readonly excludeShorts?: boolean;
+  /** Retry with GLOBAL region when a regional/category request is empty or fails. Defaults to true. */
+  readonly fallbackOnEmpty?: boolean;
+  readonly innerTubeTransport?: InnerTubeTransport | null;
+  readonly cache?: SwrCache;
+  readonly accountKey?: string;
+  readonly bypassCache?: boolean;
+}
+
+export interface TrendingBrowseResult extends TrendingFeed {
+  readonly resolvedRegion: string;
+  readonly fallbackUsed: boolean;
+  readonly error?: string;
+}
+
+export function buildTrendingBrowsePayload(options?: {
+  region?: string;
+  category?: string;
+}): Record<string, unknown> {
+  const ctx = resolveTrendingClientContext(options?.region);
+  const category = getTrendingCategory(options?.category);
+  const client: Record<string, string> = {
+    clientName: WEB_REMIX_CLIENT.clientName,
+    clientVersion: WEB_REMIX_CLIENT.clientVersion,
+    hl: ctx.hl,
+  };
+  if (ctx.gl) {
+    client.gl = ctx.gl;
+  }
+  const payload: Record<string, unknown> = {
+    context: { client },
+    browseId: TRENDING_BROWSE_ID,
+  };
+  if (category.params) {
+    payload.params = category.params;
+  }
+  return payload;
+}
+
+export const BROWSE_CACHE_TTL_MS = 10 * 60 * 1000;
+export const BROWSE_CACHE_MAX_ENTRIES = 128;
+
+const browseCache = new SwrCache({ maxEntries: BROWSE_CACHE_MAX_ENTRIES });
+
+/** Clears the module-level collection detail cache (for tests and sign-out). */
+export function clearBrowseCache(): void {
+  browseCache.clear();
+}
+
+async function fetchCollectionDetailUncached(
+  id: string,
+  options: FetchCollectionOptions | undefined
+): Promise<CollectionDetail | null> {
   const requestBrowseId = normalizeBrowseRequestId(id);
+  // The shared in-flight load owns this controller (timeout only). Individual
+  // callers pass their own AbortSignal to SwrCache, so one caller aborting
+  // cannot cancel or blank out the result for another concurrent caller.
   const controller = typeof AbortController !== "undefined" ? new AbortController() : undefined;
   let timerId: ReturnType<typeof setTimeout> | undefined;
 
@@ -713,13 +813,43 @@ export async function fetchCollectionDetail(browseId: string): Promise<Collectio
 
   try {
     const requestPromise = (async (): Promise<CollectionDetail | null> => {
+      const clientContext = options?.region
+        ? (() => {
+            const ctx = resolveTrendingClientContext(options.region);
+            return ctx.gl
+              ? { ...WEB_REMIX_CLIENT, hl: ctx.hl, gl: ctx.gl }
+              : {
+                  clientName: WEB_REMIX_CLIENT.clientName,
+                  clientVersion: WEB_REMIX_CLIENT.clientVersion,
+                  hl: ctx.hl,
+                };
+          })()
+        : WEB_REMIX_CLIENT;
+      const payload = {
+        context: { client: clientContext },
+        browseId: requestBrowseId,
+      };
+      const transport =
+        options?.innerTubeTransport !== undefined
+          ? options.innerTubeTransport
+          : getInnerTubeTransport();
+      if (transport) {
+        try {
+          const json = await transport("browse", payload, controller?.signal);
+          return parseCollectionBrowse(id, json);
+        } catch (error) {
+          if (controller?.signal?.aborted) return null;
+          const message = error instanceof Error ? error.message : String(error);
+          if (!/\b401\b|\b403\b|expired|unauthenticated|unauthorized/i.test(message)) {
+            return null;
+          }
+          // Auth-gated transport: fall back to the anonymous fetch below.
+        }
+      }
       const response = await fetch(`${YTM_ORIGIN}/youtubei/v1/browse`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          context: { client: WEB_REMIX_CLIENT },
-          browseId: requestBrowseId,
-        }),
+        body: JSON.stringify(payload),
         ...(controller ? { signal: controller.signal } : {}),
       });
       if (!response || !response.ok) return null;
@@ -732,5 +862,211 @@ export async function fetchCollectionDetail(browseId: string): Promise<Collectio
     return null;
   } finally {
     if (timerId !== undefined) clearTimeout(timerId);
+  }
+}
+
+export async function fetchCollectionDetail(
+  browseId: string,
+  externalSignal?: AbortSignal,
+  options?: FetchCollectionOptions
+): Promise<CollectionDetail | null> {
+  const id = typeof browseId === "string" ? browseId.trim() : "";
+  if (!inferCollectionKind(id)) return null;
+  if (externalSignal?.aborted) return null;
+
+  const cache = options?.cache ?? browseCache;
+  const cacheKey = buildSwrKey("collection", options?.accountKey ?? "", id);
+  try {
+    const result = await cache.getOrLoad<CollectionDetail | null>(
+      cacheKey,
+      () => fetchCollectionDetailUncached(id, options),
+      {
+        ttlMs: BROWSE_CACHE_TTL_MS,
+        signal: externalSignal,
+        bypassCache: options?.bypassCache === true,
+        shouldCache: (value): boolean => value !== null && value !== undefined,
+      }
+    );
+    if (externalSignal?.aborted) return null;
+    return result.value;
+  } catch {
+    return null;
+  }
+}
+
+async function requestTrendingBrowseJson(
+  payload: Record<string, unknown>,
+  options: FetchTrendingBrowseOptions | undefined
+): Promise<{ json: unknown | null; error?: string }> {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : undefined;
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+
+  const timeoutPromise = new Promise<{ json: unknown | null; error: string }>((resolve) => {
+    timerId = setTimeout(() => {
+      try {
+        controller?.abort();
+      } catch {
+        // Ignore abort errors on runtimes with partial AbortController support.
+      }
+      resolve({ json: null, error: `browse timeout after ${BROWSE_TIMEOUT_MS}ms` });
+    }, BROWSE_TIMEOUT_MS);
+  });
+
+  try {
+    const requestPromise = (async (): Promise<{ json: unknown | null; error?: string }> => {
+      const transport =
+        options?.innerTubeTransport !== undefined
+          ? options.innerTubeTransport
+          : getInnerTubeTransport();
+      if (transport) {
+        try {
+          const json = await transport("browse", payload, controller?.signal);
+          return { json };
+        } catch (error) {
+          if (controller?.signal?.aborted) {
+            return { json: null, error: "request aborted" };
+          }
+          const message = error instanceof Error ? error.message : String(error);
+          if (!/\b401\b|\b403\b|expired|unauthenticated|unauthorized/i.test(message)) {
+            return { json: null, error: "browse transport error" };
+          }
+          // Auth-gated transport: fall back to anonymous fetch below.
+        }
+      }
+      const response = await fetch(`${YTM_ORIGIN}/youtubei/v1/browse`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!response || !response.ok) {
+        return { json: null, error: `HTTP ${response?.status ?? 0}` };
+      }
+      const json: unknown = await response.json();
+      return { json };
+    })().catch(() => ({ json: null, error: "network error" }));
+
+    return await Promise.race([requestPromise, timeoutPromise]);
+  } finally {
+    if (timerId !== undefined) clearTimeout(timerId);
+  }
+}
+
+async function fetchTrendingBrowseUncached(
+  region: string,
+  category: ReturnType<typeof normalizeTrendingCategory>,
+  options: FetchTrendingBrowseOptions | undefined
+): Promise<TrendingBrowseResult> {
+  const excludeShortsFlag = options?.excludeShorts === true;
+  const primaryPayload = buildTrendingBrowsePayload({ region, category });
+  const primaryRes = await requestTrendingBrowseJson(primaryPayload, options);
+  const primaryFeed = parseTrendingResponse(primaryRes.json, {
+    region,
+    category,
+    excludeShorts: excludeShortsFlag,
+  });
+
+  if (primaryFeed.items.length > 0) {
+    return {
+      ...primaryFeed,
+      resolvedRegion: region,
+      fallbackUsed: false,
+    };
+  }
+
+  const allowFallback = options?.fallbackOnEmpty !== false;
+  if (allowFallback && region !== "GLOBAL") {
+    const fallbackPayload = buildTrendingBrowsePayload({ region: "GLOBAL", category });
+    const fallbackRes = await requestTrendingBrowseJson(fallbackPayload, options);
+    const fallbackFeed = parseTrendingResponse(fallbackRes.json, {
+      region: "GLOBAL",
+      category,
+      excludeShorts: excludeShortsFlag,
+    });
+    if (fallbackFeed.items.length > 0) {
+      return {
+        region,
+        category,
+        items: fallbackFeed.items,
+        resolvedRegion: "GLOBAL",
+        fallbackUsed: true,
+      };
+    }
+    const err = fallbackRes.error ?? primaryRes.error;
+    return {
+      region,
+      category,
+      items: [],
+      resolvedRegion: "GLOBAL",
+      fallbackUsed: true,
+      ...(err ? { error: err } : {}),
+    };
+  }
+
+  return {
+    region,
+    category,
+    items: [],
+    resolvedRegion: region,
+    fallbackUsed: false,
+    ...(primaryRes.error ? { error: primaryRes.error } : {}),
+  };
+}
+
+export async function fetchTrendingBrowse(
+  options?: FetchTrendingBrowseOptions,
+  externalSignal?: AbortSignal
+): Promise<TrendingBrowseResult> {
+  const region = normalizeRegionCode(options?.region);
+  const category = normalizeTrendingCategory(options?.category);
+  if (externalSignal?.aborted) {
+    return {
+      region,
+      category,
+      items: [],
+      resolvedRegion: region,
+      fallbackUsed: false,
+    };
+  }
+
+  const cache = options?.cache ?? browseCache;
+  const shortsScope = options?.excludeShorts === true ? "no-shorts" : "all";
+  const cacheKey = buildSwrKey(
+    "trending",
+    options?.accountKey ?? "",
+    region,
+    category,
+    shortsScope
+  );
+  try {
+    const result = await cache.getOrLoad<TrendingBrowseResult>(
+      cacheKey,
+      () => fetchTrendingBrowseUncached(region, category, options),
+      {
+        ttlMs: BROWSE_CACHE_TTL_MS,
+        signal: externalSignal,
+        bypassCache: options?.bypassCache === true,
+        shouldCache: (value): boolean => value.items.length > 0,
+      }
+    );
+    if (externalSignal?.aborted) {
+      return {
+        region,
+        category,
+        items: [],
+        resolvedRegion: region,
+        fallbackUsed: false,
+      };
+    }
+    return result.value;
+  } catch {
+    return {
+      region,
+      category,
+      items: [],
+      resolvedRegion: region,
+      fallbackUsed: false,
+      error: "browse error",
+    };
   }
 }

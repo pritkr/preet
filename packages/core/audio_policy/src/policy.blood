@@ -5,6 +5,61 @@ pub const LIMITER_CEILING_DBTP: f32 = preet_contract.LIMITER_CEILING_DBTP
 pub const DEFAULT_SAMPLE_RATE_HZ: u32 = 48_000
 pub const MIN_REPLAYGAIN_DB: f32 = -18.0
 pub const MAX_REPLAYGAIN_DB: f32 = 12.0
+pub const MAX_CROSSFADE_MS: u32 = 12_000
+priv const HALF_PI: f64 = 1.570_796_326_794_896_6_f64
+
+@derive(Copy, Eq)
+pub enum CrossfadeCurve {
+    EqualPower,
+    SCurve,
+    Linear,
+}
+
+/// Clamps crossfade duration in milliseconds to 0..=12000.
+pub fn clamp_crossfade_ms(duration_ms: u32) -> u32 {
+    if duration_ms > MAX_CROSSFADE_MS {
+        MAX_CROSSFADE_MS
+    } else {
+        duration_ms
+    }
+}
+
+/// Clamps normalized crossfade progress to 0.0..=1.0, mapping NaN to 0.0.
+priv fn clamp_crossfade_progress(progress: f32) -> f32 {
+    if progress != progress {
+        0.0
+    } else if progress < 0.0 {
+        0.0
+    } else if progress > 1.0 {
+        1.0
+    } else {
+        progress
+    }
+}
+
+/// Evaluates `(gain_out, gain_in)` for the requested crossfade curve and progress in 0.0..=1.0.
+/// Matches C11 `preet_crossfade_eval` and TypeScript `evalCrossfadeGains` within `<= 1e-4`.
+pub fn crossfade_gains(curve: CrossfadeCurve, progress: f32) -> (f32, f32) {
+    let p = clamp_crossfade_progress(progress)
+    if p == 0.0 {
+        return (1.0, 0.0)
+    }
+    if p == 1.0 {
+        return (0.0, 1.0)
+    }
+    match curve {
+        CrossfadeCurve.EqualPower => {
+            let angle = p.to_f64() * HALF_PI
+            (angle.cos().to_f32(), angle.sin().to_f32())
+        }
+        CrossfadeCurve.SCurve => {
+            let td = p.to_f64()
+            let s = td * td * (3.0_f64 - 2.0_f64 * td)
+            ((1.0_f64 - s).to_f32(), s.to_f32())
+        }
+        CrossfadeCurve.Linear => (1.0 - p, p),
+    }
+}
 
 /// Clamps requested volume percentage to 0..=200.
 pub fn clamp_volume_pct(pct: u16) -> u16 {

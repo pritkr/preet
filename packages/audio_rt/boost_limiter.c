@@ -7,6 +7,86 @@
 #define PREET_PI 3.14159265358979323846
 #endif
 
+static const float k_eq_freqs_hz[PREET_EQ_BAND_COUNT] = {
+    32.0f, 64.0f, 125.0f, 250.0f, 500.0f,
+    1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f,
+};
+
+static void eq_band_set_unity(PreetEqBandCoeffs *c) {
+    c->b0 = 1.0f;
+    c->b1 = 0.0f;
+    c->b2 = 0.0f;
+    c->a1 = 0.0f;
+    c->a2 = 0.0f;
+}
+
+static void eq_compute_peaking(
+    PreetEqBandCoeffs *c,
+    uint32_t sample_rate,
+    float freq_hz,
+    float gain_db
+) {
+    if (sample_rate == 0u || freq_hz <= 0.0f || freq_hz >= 0.45f * (float)sample_rate) {
+        eq_band_set_unity(c);
+        return;
+    }
+    if (!isfinite(gain_db) || fabsf(gain_db) < 1e-4f) {
+        eq_band_set_unity(c);
+        return;
+    }
+
+    const double A = pow(10.0, (double)gain_db / 40.0);
+    const double w0 = 2.0 * PREET_PI * (double)freq_hz / (double)sample_rate;
+    const double cos_w0 = cos(w0);
+    const double alpha = sin(w0) / (2.0 * (double)PREET_EQ_Q);
+    const double a0 = 1.0 + alpha / A;
+    if (fabs(a0) < 1e-12 || !isfinite(a0)) {
+        eq_band_set_unity(c);
+        return;
+    }
+    const double inv_a0 = 1.0 / a0;
+    c->b0 = (float)((1.0 + alpha * A) * inv_a0);
+    c->b1 = (float)((-2.0 * cos_w0) * inv_a0);
+    c->b2 = (float)((1.0 - alpha * A) * inv_a0);
+    c->a1 = (float)((-2.0 * cos_w0) * inv_a0);
+    c->a2 = (float)((1.0 - alpha / A) * inv_a0);
+
+    if (!isfinite(c->b0) || !isfinite(c->b1) || !isfinite(c->b2) ||
+        !isfinite(c->a1) || !isfinite(c->a2)) {
+        eq_band_set_unity(c);
+    }
+}
+
+static void eq_snapshot_init_unity(PreetEqSnapshot *snap) {
+    for (int b = 0; b < PREET_EQ_BAND_COUNT; ++b) {
+        eq_band_set_unity(&snap->bands[b]);
+        snap->gains_db[b] = 0.0f;
+    }
+    snap->enabled = false;
+}
+
+static inline float eq_process_sample(
+    const PreetEqBandCoeffs *c,
+    PreetEqBandState *s,
+    float x
+) {
+    float y = c->b0 * x + s->z1;
+    float z1 = c->b1 * x - c->a1 * y + s->z2;
+    float z2 = c->b2 * x - c->a2 * y;
+
+    if (!isfinite(y) || !isfinite(z1) || !isfinite(z2)) {
+        s->z1 = 0.0f;
+        s->z2 = 0.0f;
+        return 0.0f;
+    }
+    if (fabsf(y) < 1e-20f) y = 0.0f;
+    if (fabsf(z1) < 1e-20f) z1 = 0.0f;
+    if (fabsf(z2) < 1e-20f) z2 = 0.0f;
+    s->z1 = z1;
+    s->z2 = z2;
+    return y;
+}
+
 static float clampf(float x, float lo, float hi) {
     if (x < lo) return lo;
     if (x > hi) return hi;
@@ -95,10 +175,10 @@ static float deque_push_and_max(
     const uint32_t mask = PREET_LIMITER_DEQUE_CAP - 1u;
     const uint64_t window = (uint64_t)lim->lookahead_frames;
 
-    /* Expire entries older than the lookahead window. */
+    /* Expire entries older than the lookahead window (keep index - la active for exiting sample). */
     while (lim->deque_count > 0u) {
         const PreetDequeEntry *front = &lim->deque[lim->deque_head];
-        if (index - front->index >= window) {
+        if (index - front->index > window) {
             lim->deque_head = (lim->deque_head + 1u) & mask;
             lim->deque_count--;
         } else {
@@ -137,8 +217,8 @@ bool preet_limiter_init(PreetBoostLimiter *lim, uint32_t sample_rate) {
     if (la < PREET_LIMITER_TAPS_PER_PHASE) {
         la = PREET_LIMITER_TAPS_PER_PHASE;
     }
-    if (la > PREET_LIMITER_MAX_LOOKAHEAD_FRAMES) {
-        la = PREET_LIMITER_MAX_LOOKAHEAD_FRAMES;
+    if (la >= PREET_LIMITER_DEQUE_CAP) {
+        la = PREET_LIMITER_DEQUE_CAP - 1u;
     }
     lim->lookahead_frames = la;
     lim->ceiling = PREET_LIMITER_CEILING_LINEAR;
@@ -146,6 +226,9 @@ bool preet_limiter_init(PreetBoostLimiter *lim, uint32_t sample_rate) {
     lim->release_coeff = one_pole_coeff(sample_rate, PREET_LIMITER_RELEASE_MS);
 
     build_polyphase_fir(lim->fir_taps);
+    eq_snapshot_init_unity(&lim->eq_slots[0]);
+    eq_snapshot_init_unity(&lim->eq_slots[1]);
+    atomic_store_explicit(&lim->eq_active_slot, 0u, memory_order_release);
     preet_limiter_reset(lim);
     return true;
 }
@@ -162,6 +245,9 @@ void preet_limiter_reset(PreetBoostLimiter *lim) {
     memset(lim->delay_l, 0, sizeof(lim->delay_l));
     memset(lim->delay_r, 0, sizeof(lim->delay_r));
     lim->delay_pos = 0u;
+
+    memset(lim->eq_state_l, 0, sizeof(lim->eq_state_l));
+    memset(lim->eq_state_r, 0, sizeof(lim->eq_state_r));
 
     lim->deque_head = 0u;
     lim->deque_count = 0u;
@@ -195,6 +281,30 @@ void preet_limiter_set_muted_clamp(PreetBoostLimiter *lim, bool muted) {
     }
 }
 
+void preet_limiter_set_eq_bands(PreetBoostLimiter *lim, const float gains_db[PREET_EQ_BAND_COUNT]) {
+    if (!lim || !gains_db) {
+        return;
+    }
+    const uint32_t cur = atomic_load_explicit(&lim->eq_active_slot, memory_order_relaxed) & 1u;
+    const uint32_t next = cur ^ 1u;
+    PreetEqSnapshot *snap = &lim->eq_slots[next];
+    bool any_active = false;
+
+    for (int b = 0; b < PREET_EQ_BAND_COUNT; ++b) {
+        const float raw = gains_db[b];
+        const float clamped = isfinite(raw)
+            ? clampf(raw, PREET_EQ_MIN_GAIN_DB, PREET_EQ_MAX_GAIN_DB)
+            : 0.0f;
+        snap->gains_db[b] = clamped;
+        eq_compute_peaking(&snap->bands[b], lim->sample_rate, k_eq_freqs_hz[b], clamped);
+        if (fabsf(clamped) >= 1e-4f) {
+            any_active = true;
+        }
+    }
+    snap->enabled = any_active;
+    atomic_store_explicit(&lim->eq_active_slot, next, memory_order_release);
+}
+
 void preet_limiter_process_interleaved(
     PreetBoostLimiter *lim,
     float *interleaved_lr,
@@ -212,6 +322,9 @@ void preet_limiter_process_interleaved(
     const float r_inv = 1.0f - r_coeff;
     const float target_boost = lim->muted_clamp ? PREET_LIMITER_UNITY_BOOST : lim->target_boost;
     const uint32_t fir_mask = PREET_LIMITER_TAPS_PER_PHASE - 1u;
+    const uint32_t eq_slot = atomic_load_explicit(&lim->eq_active_slot, memory_order_acquire) & 1u;
+    const PreetEqSnapshot *eq = &lim->eq_slots[eq_slot];
+    const bool eq_enabled = eq->enabled;
 
     float boost = lim->current_boost;
     float gain = lim->gain;
@@ -220,16 +333,25 @@ void preet_limiter_process_interleaved(
         float in_l = interleaved_lr[2u * i];
         float in_r = interleaved_lr[2u * i + 1u];
 
-        /* Guard against non-finite inputs without trapping. */
-        if (!isfinite(in_l)) in_l = 0.0f;
-        if (!isfinite(in_r)) in_r = 0.0f;
+        /* Guard against non-finite and denormal inputs without trapping. */
+        if (!isfinite(in_l) || fabsf(in_l) < 1e-30f) in_l = 0.0f;
+        if (!isfinite(in_r) || fabsf(in_r) < 1e-30f) in_r = 0.0f;
 
         /* 30 ms one-pole smoothed pre-gain boost (0.0 .. 2.0). */
         boost = b_coeff * boost + b_inv * target_boost;
-        const float boosted_l = in_l * boost;
-        const float boosted_r = in_r * boost;
+        if (fabsf(boost) < 1e-30f) boost = 0.0f;
+        float boosted_l = in_l * boost;
+        float boosted_r = in_r * boost;
 
-        /* Push boosted sample into 4x polyphase FIR history ring. */
+        /* Pre-allocated 10-band stereo peaking biquad EQ cascade ahead of limiter. */
+        if (eq_enabled) {
+            for (int b = 0; b < PREET_EQ_BAND_COUNT; ++b) {
+                boosted_l = eq_process_sample(&eq->bands[b], &lim->eq_state_l[b], boosted_l);
+                boosted_r = eq_process_sample(&eq->bands[b], &lim->eq_state_r[b], boosted_r);
+            }
+        }
+
+        /* Push boosted/EQ'd sample into 4x polyphase FIR history ring. */
         const uint32_t next_fir_pos = (lim->fir_pos + 1u) & fir_mask;
         lim->fir_pos = next_fir_pos;
         lim->fir_hist_l[next_fir_pos] = boosted_l;
@@ -260,8 +382,10 @@ void preet_limiter_process_interleaved(
             interleaved_lr[2u * i] = 0.0f;
             interleaved_lr[2u * i + 1u] = 0.0f;
         } else {
-            interleaved_lr[2u * i] = delayed_l * gain;
-            interleaved_lr[2u * i + 1u] = delayed_r * gain;
+            const float out_l = delayed_l * gain;
+            const float out_r = delayed_r * gain;
+            interleaved_lr[2u * i] = (isfinite(out_l) && fabsf(out_l) >= 1e-30f) ? out_l : 0.0f;
+            interleaved_lr[2u * i + 1u] = (isfinite(out_r) && fabsf(out_r) >= 1e-30f) ? out_r : 0.0f;
         }
     }
 

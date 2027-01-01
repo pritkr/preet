@@ -154,16 +154,84 @@ pub fn record_success(mut matrix: ClientMatrix, id: preet_contract.InnerTubeClie
     }
 }
 
-pub fn record_failure(
+@derive(Copy, Eq)
+pub enum EndpointKind {
+    Player,
+    Browse,
+    Search,
+    Next,
+    Lyrics,
+    Suggestions,
+}
+
+priv fn endpoint_priority(id: preet_contract.InnerTubeClientId, endpoint: EndpointKind, fallback: u8) -> u8 {
+    match endpoint {
+        EndpointKind.Player => match id {
+            preet_contract.InnerTubeClientId.Ios => 1,
+            preet_contract.InnerTubeClientId.AndroidVr => 2,
+            preet_contract.InnerTubeClientId.VisionOs => 3,
+            preet_contract.InnerTubeClientId.TvSimply => 4,
+            preet_contract.InnerTubeClientId.WebRemix => 5,
+            preet_contract.InnerTubeClientId.MWeb => 6,
+            preet_contract.InnerTubeClientId.Web => 7,
+        },
+        _ => fallback,
+    }
+}
+
+pub fn pick_next_for_endpoint(
+    matrix: ClientMatrix,
+    endpoint: EndpointKind,
+    now_ms: u64,
+    require_cookies: bool,
+) -> Option<preet_contract.InnerTubeClientId> {
+    let best_healthy: Option<ClientHealth> = .None
+    let best_healthy_prio: u8 = 255
+    let best_degraded: Option<ClientHealth> = .None
+    let best_degraded_prio: u8 = 255
+
+    for entry in matrix.entries {
+        if !is_available(entry, now_ms) {
+            continue
+        }
+        if require_cookies && preet_contract.max_allowed_auth_mode(entry.id) == .AnonymousOnly {
+            continue
+        }
+        let prio = endpoint_priority(entry.id, endpoint, entry.priority)
+        if entry.state == .Healthy {
+            if best_healthy.is_none() || prio < best_healthy_prio {
+                best_healthy = .Some(entry)
+                best_healthy_prio = prio
+            }
+        } else if entry.state == .Degraded {
+            if best_degraded.is_none() || prio < best_degraded_prio {
+                best_degraded = .Some(entry)
+                best_degraded_prio = prio
+            }
+        }
+    }
+
+    match best_healthy {
+        .Some(h) => .Some(h.id),
+        .None => match best_degraded {
+            .Some(d) => .Some(d.id),
+            .None => .None,
+        },
+    }
+}
+
+pub fn record_failure_with_kind(
     mut matrix: ClientMatrix,
     id: preet_contract.InnerTubeClientId,
     now_ms: u64,
+    is_rate_limit: bool,
 ) {
     let base = matrix.cooldown_base_ms
     let max_cd = matrix.cooldown_max_ms
     for entry in mut matrix.entries {
         if entry.id == id {
-            entry.consecutive_failures += 1
+            let bump: u32 = if is_rate_limit { 2 } else { 1 }
+            entry.consecutive_failures += bump
             let cd = compute_cooldown_ms(base, max_cd, entry.consecutive_failures)
             entry.cooldown_until_ms = now_ms + cd
             if entry.consecutive_failures >= DISABLE_FAILURE_THRESHOLD {
@@ -174,6 +242,14 @@ pub fn record_failure(
             return ()
         }
     }
+}
+
+pub fn record_failure(
+    mut matrix: ClientMatrix,
+    id: preet_contract.InnerTubeClientId,
+    now_ms: u64,
+) {
+    record_failure_with_kind(mut matrix, id, now_ms, false)
 }
 
 // Updates a client's health state from a 3-video canary probe result.

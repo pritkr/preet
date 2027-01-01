@@ -170,3 +170,601 @@ test "auth rejects expired cookies cleanly without leaking cookie values in erro
         assert rejected
     }
 }
+
+
+test "auth never attaches credentials in anonymous mode even when cookies exist" {
+    provide { CookieStore.Memory } {
+        let now_ms: u64 = 1_700_000_000_000
+        CookieStore.put(
+            Cookie {
+                name: "SAPISID",
+                value: "test_sapisid_value",
+                domain: ".youtube.com",
+                path: "/",
+                secure: true,
+                http_only: false,
+                same_site: .Lax,
+                expires_ms: .Some(now_ms + 3_600_000),
+            },
+            now_ms,
+        )?
+        CookieStore.put(
+            Cookie {
+                name: "SID",
+                value: "test_sid_value",
+                domain: ".youtube.com",
+                path: "/",
+                secure: true,
+                http_only: true,
+                same_site: .Lax,
+                expires_ms: .Some(now_ms + 3_600_000),
+            },
+            now_ms,
+        )?
+
+        let signed_in = switch_account(AuthSessionState.anonymous(), "anon-test-acc", 1u32, .Some("555"))?
+        let forced_anon = build_auth_headers_for_client(
+            signed_in,
+            .WebRemix,
+            .AnonymousOnly,
+            DEFAULT_AUTH_HOST,
+            DEFAULT_AUTH_ORIGIN,
+            now_ms,
+        )?
+        assert forced_anon.is_empty()
+
+        let signed_out = AuthSessionState.anonymous()
+        let anon_headers = build_auth_headers_for_client(
+            signed_out,
+            .WebRemix,
+            .CookiesOrAnonymous,
+            DEFAULT_AUTH_HOST,
+            DEFAULT_AUTH_ORIGIN,
+            now_ms,
+        )?
+        assert anon_headers.is_empty()
+
+        let signed_out_required_rejected = try {
+            let _ = build_auth_headers_for_client(
+                signed_out,
+                .WebRemix,
+                .CookiesRequired,
+                DEFAULT_AUTH_HOST,
+                DEFAULT_AUTH_ORIGIN,
+                now_ms,
+            )?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, message } =>
+                kind == .MissingCookies && message.contains("signed-in cookie session required"),
+        }
+        assert signed_out_required_rejected
+    }
+}
+
+test "switching from a Brand Account back to a personal account bumps generation and drops X-Goog-PageId" {
+    provide { CookieStore.Memory } {
+        let now_ms: u64 = 1_700_000_000_000
+        CookieStore.put(
+            Cookie {
+                name: "SAPISID",
+                value: "test_sapisid_value",
+                domain: ".youtube.com",
+                path: "/",
+                secure: true,
+                http_only: false,
+                same_site: .Lax,
+                expires_ms: .Some(now_ms + 3_600_000),
+            },
+            now_ms,
+        )?
+        CookieStore.put(
+            Cookie {
+                name: "SID",
+                value: "test_sid_value",
+                domain: ".youtube.com",
+                path: "/",
+                secure: true,
+                http_only: true,
+                same_site: .Lax,
+                expires_ms: .Some(now_ms + 3_600_000),
+            },
+            now_ms,
+        )?
+
+        let brand = switch_account(AuthSessionState.anonymous(), "switch-acc", 2u32, .Some("777777777"))?
+        let brand_hdrs = build_auth_headers_for_client(
+            brand,
+            .WebRemix,
+            .CookiesOrAnonymous,
+            DEFAULT_AUTH_HOST,
+            DEFAULT_AUTH_ORIGIN,
+            now_ms,
+        )?
+        let brand_has_page = false
+        for h in brand_hdrs {
+            if h.name == "X-Goog-PageId" && h.value == "777777777" {
+                brand_has_page = true
+            }
+        }
+        assert brand_has_page
+
+        let personal = switch_account(brand, "switch-acc", 0u32, .None)?
+        assert personal.account_generation == brand.account_generation + 1u64
+        assert personal.signed_in
+        let personal_hdrs = build_auth_headers_for_client(
+            personal,
+            .WebRemix,
+            .CookiesOrAnonymous,
+            DEFAULT_AUTH_HOST,
+            DEFAULT_AUTH_ORIGIN,
+            now_ms,
+        )?
+        let personal_has_page = false
+        let personal_has_auth_user = false
+        for h in personal_hdrs {
+            if h.name == "X-Goog-PageId" {
+                personal_has_page = true
+            }
+            if h.name == "X-Goog-AuthUser" && h.value == "0" {
+                personal_has_auth_user = true
+            }
+        }
+        assert !personal_has_page
+        assert personal_has_auth_user
+    }
+}
+
+test "cookie store enforces ASCII case-insensitive RFC 6265 domain and path boundaries" {
+    provide { CookieStore.Memory } {
+        let now_ms: u64 = 1_700_000_000_000
+        let ok: bool = try {
+            CookieStore.put(
+                Cookie {
+                    name: "UP",
+                    value: "first",
+                    domain: ".YouTube.COM",
+                    path: "/",
+                    secure: true,
+                    http_only: false,
+                    same_site: .Lax,
+                    expires_ms: .None,
+                },
+                now_ms,
+            )?
+            CookieStore.put(
+                Cookie {
+                    name: "UP",
+                    value: "second",
+                    domain: ".youtube.com",
+                    path: "/",
+                    secure: true,
+                    http_only: false,
+                    same_site: .Lax,
+                    expires_ms: .None,
+                },
+                now_ms,
+            )?
+            let match_upper = CookieStore.get("music.youtube.com", "/", "UP", now_ms)?
+            let upper_ok: bool = match match_upper { .Some(c) => c.value == "second", .None => false }
+            assert upper_ok
+            assert (CookieStore.cookies_for("music.youtube.com", "/", now_ms)?).len() == 1
+            assert (CookieStore.get("MUSIC.YOUTUBE.COM", "/", "UP", now_ms)?).is_some()
+
+            CookieStore.put(
+                Cookie {
+                    name: "DOT",
+                    value: "yes",
+                    domain: ".youtube.com",
+                    path: "/",
+                    secure: true,
+                    http_only: false,
+                    same_site: .Lax,
+                    expires_ms: .None,
+                },
+                now_ms,
+            )?
+            assert (CookieStore.get("music.youtube.com", "/", "DOT", now_ms)?).is_some()
+            assert (CookieStore.get("sub.music.youtube.com", "/", "DOT", now_ms)?).is_some()
+            assert (CookieStore.get("evil-youtube.com", "/", "DOT", now_ms)?).is_none()
+
+            CookieStore.put(
+                Cookie {
+                    name: "HOST",
+                    value: "yes",
+                    domain: "music.youtube.com",
+                    path: "/",
+                    secure: true,
+                    http_only: false,
+                    same_site: .Lax,
+                    expires_ms: .None,
+                },
+                now_ms,
+            )?
+            assert (CookieStore.get("music.youtube.com", "/", "HOST", now_ms)?).is_some()
+            assert (CookieStore.get("sub.music.youtube.com", "/", "HOST", now_ms)?).is_none()
+
+            CookieStore.put(
+                Cookie {
+                    name: "PATH",
+                    value: "yes",
+                    domain: ".youtube.com",
+                    path: "/api",
+                    secure: true,
+                    http_only: false,
+                    same_site: .Lax,
+                    expires_ms: .None,
+                },
+                now_ms,
+            )?
+            assert (CookieStore.get("music.youtube.com", "/api", "PATH", now_ms)?).is_some()
+            assert (CookieStore.get("music.youtube.com", "/api/v1", "PATH", now_ms)?).is_some()
+            assert (CookieStore.get("music.youtube.com", "/apix", "PATH", now_ms)?).is_none()
+
+            assert CookieStore.remove(".YOUTUBE.COM", "/", "DOT")?
+            assert (CookieStore.get("music.youtube.com", "/", "DOT", now_ms)?).is_none()
+            true
+        } catch {
+            preet_contract.AuthErr { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "cookie security rejects insecure prefixes, SameSite=None, and CRLF without echoing secrets" {
+    provide { CookieStore.Memory } {
+        let host_rejected: bool = try {
+            CookieStore.put(
+                Cookie {
+                    name: "__Host-bad",
+                    value: "SECRET_HOST_VAL",
+                    domain: ".youtube.com",
+                    path: "/",
+                    secure: true,
+                    http_only: false,
+                    same_site: .Lax,
+                    expires_ms: .None,
+                },
+                1_000,
+            )?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, message } =>
+                kind == .MissingCookies && !message.contains("SECRET_HOST_VAL"),
+        }
+        assert host_rejected
+
+        let host_insecure_rejected: bool = try {
+            CookieStore.put(
+                Cookie {
+                    name: "__Host-insecure",
+                    value: "SECRET_HOST_INSEC",
+                    domain: "music.youtube.com",
+                    path: "/",
+                    secure: false,
+                    http_only: false,
+                    same_site: .Lax,
+                    expires_ms: .None,
+                },
+                1_000,
+            )?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, message } =>
+                kind == .MissingCookies && !message.contains("SECRET_HOST_INSEC"),
+        }
+        assert host_insecure_rejected
+
+        let secure_rejected: bool = try {
+            CookieStore.put(
+                Cookie {
+                    name: "__Secure-bad",
+                    value: "SECRET_SECURE_VAL",
+                    domain: ".youtube.com",
+                    path: "/",
+                    secure: false,
+                    http_only: false,
+                    same_site: .Lax,
+                    expires_ms: .None,
+                },
+                1_000,
+            )?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, message } =>
+                kind == .MissingCookies && !message.contains("SECRET_SECURE_VAL"),
+        }
+        assert secure_rejected
+
+        let samesite_rejected: bool = try {
+            CookieStore.put(
+                Cookie {
+                    name: "SS_BAD",
+                    value: "SECRET_SS_VAL",
+                    domain: "music.youtube.com",
+                    path: "/",
+                    secure: false,
+                    http_only: false,
+                    same_site: .None,
+                    expires_ms: .None,
+                },
+                1_000,
+            )?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, message } =>
+                kind == .MissingCookies && !message.contains("SECRET_SS_VAL"),
+        }
+        assert samesite_rejected
+
+        let crlf_value_rejected: bool = try {
+            CookieStore.put(
+                Cookie {
+                    name: "CRLF",
+                    value: "SECRET_CRLF_VAL\r\nX-Injected: 1",
+                    domain: ".youtube.com",
+                    path: "/",
+                    secure: true,
+                    http_only: false,
+                    same_site: .Lax,
+                    expires_ms: .None,
+                },
+                1_000,
+            )?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, message } =>
+                kind == .MissingCookies
+                    && !message.contains("SECRET_CRLF_VAL")
+                    && !message.contains("X-Injected"),
+        }
+        assert crlf_value_rejected
+
+        let nul_value_rejected: bool = try {
+            CookieStore.put(
+                Cookie {
+                    name: "NUL",
+                    value: "SECRET_NUL_VAL\0tail",
+                    domain: ".youtube.com",
+                    path: "/",
+                    secure: true,
+                    http_only: false,
+                    same_site: .Lax,
+                    expires_ms: .None,
+                },
+                1_000,
+            )?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, message } =>
+                kind == .MissingCookies && !message.contains("SECRET_NUL_VAL"),
+        }
+        assert nul_value_rejected
+
+        let crlf_name_rejected: bool = try {
+            CookieStore.put(
+                Cookie {
+                    name: "BAD\r\nNAME",
+                    value: "SECRET_NAME_VAL",
+                    domain: ".youtube.com",
+                    path: "/",
+                    secure: true,
+                    http_only: false,
+                    same_site: .Lax,
+                    expires_ms: .None,
+                },
+                1_000,
+            )?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, message } =>
+                kind == .MissingCookies
+                    && !message.contains("SECRET_NAME_VAL")
+                    && !message.contains("BAD"),
+        }
+        assert crlf_name_rejected
+
+        let accepted: bool = try {
+            CookieStore.put(
+                Cookie {
+                    name: "VALID",
+                    value: "ok",
+                    domain: ".youtube.com",
+                    path: "/",
+                    secure: true,
+                    http_only: true,
+                    same_site: .Lax,
+                    expires_ms: .None,
+                },
+                1_000,
+            )?
+            assert (CookieStore.get("music.youtube.com", "/", "VALID", 1_000)?).is_some()
+            true
+        } catch {
+            preet_contract.AuthErr { .. } => false,
+        }
+        assert accepted
+    }
+}
+
+test "auth fails closed on http origin downgrade and CRLF in host, origin, or brand_page_id" {
+    provide { CookieStore.Memory } {
+        let now_ms: u64 = 1_700_000_000_000
+        CookieStore.put(
+            Cookie {
+                name: "SAPISID",
+                value: "test_sapisid_value",
+                domain: ".youtube.com",
+                path: "/",
+                secure: true,
+                http_only: false,
+                same_site: .Lax,
+                expires_ms: .Some(now_ms + 3_600_000),
+            },
+            now_ms,
+        )?
+        CookieStore.put(
+            Cookie {
+                name: "SID",
+                value: "test_sid_value",
+                domain: ".youtube.com",
+                path: "/",
+                secure: true,
+                http_only: true,
+                same_site: .Lax,
+                expires_ms: .Some(now_ms + 3_600_000),
+            },
+            now_ms,
+        )?
+        let session = switch_account(AuthSessionState.anonymous(), "origin-acc", 0u32, .None)?
+
+        let http_rejected: bool = try {
+            let _ = build_auth_headers_for_client(
+                session,
+                .WebRemix,
+                .CookiesOrAnonymous,
+                DEFAULT_AUTH_HOST,
+                "http://music.youtube.com",
+                now_ms,
+            )?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, message } =>
+                kind == .MissingCookies
+                    && message.contains("https origin required")
+                    && !message.contains("test_sapisid_value"),
+        }
+        assert http_rejected
+
+        let empty_origin_rejected: bool = try {
+            let _ = build_auth_headers_for_client(
+                session,
+                .WebRemix,
+                .CookiesOrAnonymous,
+                DEFAULT_AUTH_HOST,
+                "   ",
+                now_ms,
+            )?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, message } =>
+                kind == .MissingCookies && message.contains("https origin required"),
+        }
+        assert empty_origin_rejected
+
+        let crlf_origin_rejected: bool = try {
+            let _ = build_auth_headers_for_client(
+                session,
+                .WebRemix,
+                .CookiesOrAnonymous,
+                DEFAULT_AUTH_HOST,
+                "https://music.youtube.com\r\nX-Injected: SECRET_ORIGIN",
+                now_ms,
+            )?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, message } =>
+                kind == .MissingCookies
+                    && !message.contains("SECRET_ORIGIN")
+                    && !message.contains("X-Injected"),
+        }
+        assert crlf_origin_rejected
+
+        let crlf_host_rejected: bool = try {
+            let _ = build_auth_headers_for_client(
+                session,
+                .WebRemix,
+                .CookiesOrAnonymous,
+                "music.youtube.com\r\nX-Injected: SECRET_HOST",
+                DEFAULT_AUTH_ORIGIN,
+                now_ms,
+            )?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, message } =>
+                kind == .MissingCookies
+                    && !message.contains("SECRET_HOST")
+                    && !message.contains("X-Injected"),
+        }
+        assert crlf_host_rejected
+
+        let crlf_brand_rejected: bool = try {
+            let _ = switch_account(session, "origin-acc", 1u32, .Some("SECRET_BRAND_PAGE\r\nX-Injected: evil"))?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, message } =>
+                kind == .MissingCookies
+                    && !message.contains("SECRET_BRAND_PAGE")
+                    && !message.contains("X-Injected"),
+        }
+        assert crlf_brand_rejected
+    }
+}
+
+test "restore_session_from_vault rejects empty domain and skips invalid __Host- or CRLF pairs" {
+    provide { CookieStore.Memory, SecretVault.Memory, VaultC } {
+        let now_ms: u64 = 1_700_000_000_000
+        let empty_domain_rejected: bool = try {
+            let _ = restore_session_from_vault("restore-acc", "   ", now_ms)?
+            false
+        } catch {
+            preet_contract.AuthErr { kind, .. } => kind == .MissingCookies,
+        }
+        assert empty_domain_rejected
+
+        CookieStore.put(
+            Cookie {
+                name: "SAPISID",
+                value: "test_sapisid_value",
+                domain: ".youtube.com",
+                path: "/",
+                secure: true,
+                http_only: false,
+                same_site: .Lax,
+                expires_ms: .Some(now_ms + 3_600_000),
+            },
+            now_ms,
+        )?
+        CookieStore.put(
+            Cookie {
+                name: "SID",
+                value: "test_sid_value",
+                domain: ".youtube.com",
+                path: "/",
+                secure: true,
+                http_only: true,
+                same_site: .Lax,
+                expires_ms: .Some(now_ms + 3_600_000),
+            },
+            now_ms,
+        )?
+        CookieStore.put(
+            Cookie {
+                name: "__Host-only",
+                value: "host_scoped",
+                domain: DEFAULT_AUTH_HOST,
+                path: "/",
+                secure: true,
+                http_only: true,
+                same_site: .Lax,
+                expires_ms: .Some(now_ms + 3_600_000),
+            },
+            now_ms,
+        )?
+        persist_session_to_vault("restore-acc", DEFAULT_AUTH_HOST, now_ms)?
+        CookieStore.clear()?
+        assert restore_session_from_vault("restore-acc", ".youtube.com", now_ms)?
+        assert has_valid_session(DEFAULT_AUTH_HOST, now_ms)?
+        assert (CookieStore.get(DEFAULT_AUTH_HOST, "/", "__Host-only", now_ms)?).is_none()
+
+        CookieStore.clear()?
+        let blob = std.bytes.of_str("SAPISID=SECRET_CRLF\r\nX-Evil: 1; SID=clean_sid")
+        SecretVault.put("${VAULT_SESSION_KEY_PREFIX}clean-acc", blob.view_of())?
+        assert restore_session_from_vault("clean-acc", ".youtube.com", now_ms)?
+        let sid_hit = CookieStore.get(DEFAULT_AUTH_HOST, "/", "SID", now_ms)?
+        let sid_ok: bool = match sid_hit { .Some(c) => c.value == "clean_sid", .None => false }
+        assert sid_ok
+        assert (CookieStore.get(DEFAULT_AUTH_HOST, "/", "SAPISID", now_ms)?).is_none()
+        assert (CookieStore.get(DEFAULT_AUTH_HOST, "/", "X-Evil: 1", now_ms)?).is_none()
+    }
+}

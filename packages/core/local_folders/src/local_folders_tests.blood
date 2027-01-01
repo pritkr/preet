@@ -276,3 +276,451 @@ test "FolderReader.LocalFs scans real filesystem with Devanagari audio and .lrc 
     }
 }
 
+
+test "extract_ext and sidecar_lrc_path cover case, traversal, and degenerate paths" {
+    assert(extract_ext("") == "")
+    assert(extract_ext("dir/") == "")
+    assert(extract_ext("dir/Track.FLAC") == ".FLAC")
+    assert(extract_ext("artist/album/01 - Song.MP3") == ".MP3")
+    assert(extract_ext("artist/no_ext") == "")
+    assert(extract_ext(".mp3") == "")
+    assert(extract_ext("dir/.hidden.opus") == ".opus")
+    assert(extract_ext("music\\track.wav") == ".wav")
+    assert(extract_ext("संगीत/कुन फाया कुन.FLAC") == ".FLAC")
+
+    assert(sidecar_lrc_path("artist/track.FLAC") == .Some("artist/track.lrc"))
+    assert(sidecar_lrc_path("track.mp3") == .Some("track.lrc"))
+    assert(sidecar_lrc_path("artist/a.b.opus") == .Some("artist/a.b.lrc"))
+    assert(sidecar_lrc_path("") is .None)
+    assert(sidecar_lrc_path("artist/notes.txt") is .None)
+    assert(sidecar_lrc_path("artist/.hidden.flac") is .None)
+    assert(sidecar_lrc_path("../escape.mp3") is .None)
+    assert(sidecar_lrc_path("artist/../escape.mp3") is .None)
+}
+
+test "is_sidecar_lrc_path only accepts safe non-hidden .lrc files" {
+    assert(is_sidecar_lrc_path("artist/track.lrc"))
+    assert(is_sidecar_lrc_path("artist/Track.LRC"))
+    assert(is_sidecar_lrc_path("track.LrC"))
+
+    assert(!is_sidecar_lrc_path(""))
+    assert(!is_sidecar_lrc_path("artist/"))
+    assert(!is_sidecar_lrc_path("artist/track.lrc.txt"))
+    assert(!is_sidecar_lrc_path("artist/track.txt"))
+    assert(!is_sidecar_lrc_path(".lrc"))
+    assert(!is_sidecar_lrc_path("artist/.lrc"))
+    assert(!is_sidecar_lrc_path("artist/.track.lrc"))
+    assert(!is_sidecar_lrc_path(".hidden/track.lrc"))
+    assert(!is_sidecar_lrc_path("../track.lrc"))
+    assert(!is_sidecar_lrc_path("artist/../track.lrc"))
+    assert(!is_sidecar_lrc_path("artist/track.lrc\0"))
+}
+
+test "attach_sidecar_lrc matches case-insensitively and ignores unsafe lrc paths" {
+    let entries: Vec<LocalFileEntry> = [
+        make_entry("Artist/Track.FLAC", 100, false, ".FLAC"),
+        make_entry("artist/other.mp3", 200, false, ".mp3"),
+        make_entry("artist/no-lrc.opus", 300, false, ".opus"),
+    ]
+    let all: [str] = [
+        "Artist/Track.LRC",
+        "artist/Other.LrC",
+        ".hidden/track.lrc",
+        "../outside.lrc",
+        "artist/.secret.lrc",
+        "artist/track.lrc",
+        "artist/no-lrc.lrc.bak",
+        "artist/notes.txt",
+    ]
+    let paired = attach_sidecar_lrc(entries.view_of(), all)
+    assert(paired.len() == 3)
+    assert(paired[0].entry.rel_path == "Artist/Track.FLAC")
+    assert(paired[0].lrc_rel_path == .Some("Artist/Track.LRC"))
+    assert(paired[1].entry.rel_path == "artist/other.mp3")
+    assert(paired[1].lrc_rel_path == .Some("artist/Other.LrC"))
+    assert(paired[2].entry.rel_path == "artist/no-lrc.opus")
+    assert(paired[2].lrc_rel_path == .None)
+
+    let no_paths: [str] = []
+    let unmatched = attach_sidecar_lrc(entries.view_of(), no_paths)
+    assert(unmatched.len() == 3)
+    assert(unmatched[0].lrc_rel_path is .None)
+    assert(unmatched[1].lrc_rel_path is .None)
+    assert(unmatched[2].lrc_rel_path is .None)
+}
+
+test "scan_folder_with_sidecars rejects invalid roots with typed ParseErr" {
+    provide { std.sys.Host } {
+        let empty_rejected = try {
+            let _ = scan_folder_with_sidecars("")?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "root",
+        }
+        assert(empty_rejected)
+
+        let ws_rejected = try {
+            let _ = scan_folder_with_sidecars("  \t ")?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "root",
+        }
+        assert(ws_rejected)
+
+        let trav_rejected = try {
+            let _ = scan_folder_with_sidecars("/Music/../etc")?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "root",
+        }
+        assert(trav_rejected)
+    }
+}
+
+test "FolderReader.LocalFs scans nested dirs skipping hidden dirs and matches uppercase .LRC" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("preet-local-folders-nested-") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        let root = tmp.path()
+        let deep = "${root}/राग/album"
+        std.sys.Fs.make_dir_all(deep) catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.Fs.make_dir_all("${root}/.hidden") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.write_text("${deep}/deep.Track.FLAC", "payload") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.write_text("${deep}/deep.Track.LRC", "[00:01.00] hi\n") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.write_text("${root}/.hidden/secret.mp3", "secret-hidden-dir") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.write_text("${root}/.hidden.flac", "hidden-file") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.write_text("${root}/zero.mp3", "") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.write_text("${root}/cover.jpg", "image") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.write_text("${root}/mid song.OPUS", "opus") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+
+        let paired = scan_folder_with_sidecars(root) catch {
+            preet_contract.ParseErr { .. } => {
+                assert(false)
+                return
+            },
+        }
+        assert(paired.len() == 2)
+        let saw_deep = false
+        let saw_space = false
+        for i in 0..paired.len() {
+            if paired[i].entry.rel_path == "राग/album/deep.Track.FLAC" {
+                saw_deep = true
+                assert(paired[i].lrc_rel_path == .Some("राग/album/deep.Track.LRC"))
+            } else if paired[i].entry.rel_path == "mid song.OPUS" {
+                saw_space = true
+                assert(paired[i].lrc_rel_path is .None)
+            }
+        }
+        assert(saw_deep)
+        assert(saw_space)
+
+        let missing_rejected = try {
+            let _ = scan_folder_with_sidecars("${root}/does-not-exist")?
+            false
+        } catch {
+            preet_contract.ParseErr { field, .. } => field == "root",
+        }
+        assert(missing_rejected)
+
+        let cleaned = try {
+            std.r#test.TempDir.close(move tmp)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert(cleaned)
+    }
+}
+
+test "audio extension filter accepts only exact supported suffixes" {
+    assert(is_supported_audio_ext("/Music/Track.MP3"))
+    assert(is_supported_audio_ext("C:\\Music\\Track.FLAC"))
+    assert(is_supported_audio_ext("dir.with.dots/track.m4a"))
+    assert(is_supported_audio_ext("a.b.c.ogg"))
+    assert(is_supported_audio_ext("track with spaces.opus"))
+    assert(is_supported_audio_ext("dir/song.FlAc"))
+
+    assert(!is_supported_audio_ext("a.flac."))
+    assert(!is_supported_audio_ext("a.flac "))
+    assert(!is_supported_audio_ext("a.flacx"))
+    assert(!is_supported_audio_ext("a.fla"))
+    assert(!is_supported_audio_ext("dir/track.mp3/"))
+    assert(!is_supported_audio_ext("dir\\track.mp3\\"))
+    assert(!is_supported_audio_ext("dir/.FLAC"))
+    assert(!is_supported_audio_ext("dir/..track.mp3"))
+    assert(!is_supported_audio_ext("dir/.song.flac"))
+    assert(!is_supported_audio_ext("dir\\.hidden\\track.mp3"))
+    assert(!is_supported_audio_ext("dir\\..\\track.mp3"))
+}
+
+test "path traversal catches mixed separators NUL and multiple parents" {
+    assert(has_path_traversal("/../a.mp3"))
+    assert(has_path_traversal("a/../../b.wav"))
+    assert(has_path_traversal("a\\../b.mp3"))
+    assert(has_path_traversal("a/..\\b.mp3"))
+    assert(has_path_traversal(".."))
+    assert(has_path_traversal("a\0b"))
+    assert(has_path_traversal("a/b\0c/d.mp3"))
+
+    assert(!has_path_traversal("."))
+    assert(!has_path_traversal("./track.mp3"))
+    assert(!has_path_traversal("a/..b/c.mp3"))
+    assert(!has_path_traversal("..a/b.mp3"))
+    assert(!has_path_traversal("a/b.."))
+    assert(!has_path_traversal("a\\b.mp3"))
+}
+
+test "filter_safe_audio_entries rejects unsafe metadata and keeps later valid duplicates" {
+    let entries: Vec<LocalFileEntry> = [
+        make_entry("artist/link.mp3", 100, true, ".mp3"),
+        make_entry("artist/zero.flac", 0, false, ".flac"),
+        make_entry("artist/recover.flac", 50, true, ".flac"),
+        make_entry("artist/good.mp3", 200, false, ".mp3"),
+        make_entry("artist/good.mp3", 300, false, ".mp3"),
+        make_entry("artist/recover.flac", 60, false, ".flac"),
+        make_entry("artist/hidden/.secret.ogg", 400, false, ".ogg"),
+        make_entry("artist/ext_trav.mp3", 500, false, "../mp3"),
+        make_entry("artist/ext_nul.mp3", 500, false, ".mp\0x"),
+        make_entry("artist/Case.mp3", 600, false, ".mp3"),
+        make_entry("artist/case.mp3", 700, false, ".mp3"),
+    ]
+    let safe = filter_safe_audio_entries(entries.view_of())
+    assert(safe.len() == 4)
+    assert(safe[0].rel_path == "artist/good.mp3")
+    assert(safe[0].size_bytes == 200)
+    assert(safe[1].rel_path == "artist/recover.flac")
+    assert(safe[1].size_bytes == 60)
+    assert(safe[2].rel_path == "artist/Case.mp3")
+    assert(safe[2].size_bytes == 600)
+    assert(safe[3].rel_path == "artist/case.mp3")
+    assert(safe[3].size_bytes == 700)
+
+    let none_entries: [LocalFileEntry] = []
+    assert(filter_safe_audio_entries(none_entries).len() == 0)
+}
+
+test "extract_ext and derive_title handle dotted dirs trailing dots and separators" {
+    assert(extract_ext("dir.with.dots/track") == "")
+    assert(extract_ext("dir.with.dots/track.FLAC") == ".FLAC")
+    assert(extract_ext("a.tar.mp3") == ".mp3")
+    assert(extract_ext("dir/.hidden") == "")
+    assert(extract_ext("C:\\Music\\Track.WaV") == ".WaV")
+    assert(extract_ext("/") == "")
+    assert(extract_ext("////") == "")
+
+    assert(derive_title_from_path("/") == "")
+    assert(derive_title_from_path("////") == "")
+    assert(derive_title_from_path("a.b.c.mp3") == "a.b.c")
+    assert(derive_title_from_path("dir.with.dots/track") == "track")
+    assert(derive_title_from_path("dir.with.dots\\track.flac") == "track")
+    assert(derive_title_from_path("track.") == "track")
+    assert(derive_title_from_path("01 - A.B.mp3") == "01 - A.B")
+}
+
+test "is_sidecar_lrc_path and sidecar_lrc_path handle separators dots and case" {
+    assert(is_sidecar_lrc_path("C:\\Music\\Track.LRC"))
+    assert(is_sidecar_lrc_path("dir.with.dots/track.lrc"))
+
+    assert(!is_sidecar_lrc_path("dir.lrc/track.mp3"))
+    assert(!is_sidecar_lrc_path("track.lrc."))
+    assert(!is_sidecar_lrc_path("track.lrc "))
+    assert(!is_sidecar_lrc_path("..lrc"))
+    assert(!is_sidecar_lrc_path(".hidden\\track.lrc"))
+    assert(!is_sidecar_lrc_path("dir\\..\\track.lrc"))
+    assert(!is_sidecar_lrc_path("track.lrc\0"))
+
+    assert(sidecar_lrc_path("Artist/Track.FLAC") == .Some("Artist/Track.lrc"))
+    assert(sidecar_lrc_path("dir.with.dots/track.mp3") == .Some("dir.with.dots/track.lrc"))
+    assert(sidecar_lrc_path("a.b.c.ogg") == .Some("a.b.c.lrc"))
+    assert(sidecar_lrc_path("Track.LRC") is .None)
+    assert(sidecar_lrc_path("dir/.flac") is .None)
+    assert(sidecar_lrc_path("dir/track.") is .None)
+    assert(sidecar_lrc_path("track.mp3\0") is .None)
+    assert(sidecar_lrc_path("dir\\.hidden\\track.mp3") is .None)
+}
+
+test "attach_sidecar_lrc isolates directories and prefers first case-insensitive match" {
+    let entries: Vec<LocalFileEntry> = [
+        make_entry("album/track.mp3", 100, false, ".mp3"),
+        make_entry("album/sub/other.flac", 100, false, ".flac"),
+        make_entry("album/noext", 100, false, ""),
+    ]
+    let all: [str] = [
+        "other.lrc",
+        "album/sub/OTHER.LRC",
+        "album/Track.LRC",
+        "album/TRACK.lrc",
+        "album/track.txt",
+    ]
+    let paired = attach_sidecar_lrc(entries.view_of(), all)
+    assert(paired.len() == 3)
+    assert(paired[0].entry.rel_path == "album/track.mp3")
+    assert(paired[0].lrc_rel_path == .Some("album/Track.LRC"))
+    assert(paired[1].entry.rel_path == "album/sub/other.flac")
+    assert(paired[1].lrc_rel_path == .Some("album/sub/OTHER.LRC"))
+    assert(paired[2].entry.rel_path == "album/noext")
+    assert(paired[2].lrc_rel_path is .None)
+}
+
+test "scan_folder rejects traversal NUL and whitespace roots with typed ParseErr" {
+    provide { FolderReader.Empty } {
+        let bad: [str] = [
+            "",
+            "\t \n",
+            "..",
+            "../etc",
+            "/Music/../etc",
+            "C:\\Music\\..\\etc",
+            "music/track\0.mp3",
+            "\0",
+        ]
+        let rejected: u64 = 0
+        for i in 0..bad.len() {
+            let ok = try {
+                let _ = scan_folder(bad[i])?
+                false
+            } catch {
+                preet_contract.ParseErr { field, .. } => field == "root",
+            }
+            if ok {
+                rejected += 1
+            }
+        }
+        assert(rejected == bad.len())
+    }
+}
+
+test "scan_folder_with_sidecars rejects traversal NUL and whitespace roots with typed ParseErr" {
+    provide { std.sys.Host } {
+        let bad: [str] = [
+            "",
+            "\t \n",
+            "..",
+            "../etc",
+            "/Music/../etc",
+            "C:\\Music\\..\\etc",
+            "music/track\0.mp3",
+            "\0",
+        ]
+        let rejected: u64 = 0
+        for i in 0..bad.len() {
+            let ok = try {
+                let _ = scan_folder_with_sidecars(bad[i])?
+                false
+            } catch {
+                preet_contract.ParseErr { field, .. } => field == "root",
+            }
+            if ok {
+                rejected += 1
+            }
+        }
+        assert(rejected == bad.len())
+    }
+}
+
+test "FolderReader.LocalFs bounds recursion depth and reports entry metadata" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("preet-local-folders-depth-") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        let root = tmp.path()
+        let d16 = root.clone()
+        let i: u64 = 1
+        while i <= 16 {
+            d16 = "${d16}/d${i}"
+            i += 1
+        }
+        let d17 = "${d16}/d17"
+        std.sys.Fs.make_dir_all(d17) catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.write_text("${d16}/at16.flac", "payload") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+        std.sys.write_text("${d17}/at17.mp3", "payload") catch {
+            std.sys.IoError { .. } => {
+                assert(false)
+                return
+            },
+        }
+
+        let scanned = scan_folder_with_sidecars(root) catch {
+            preet_contract.ParseErr { .. } => {
+                assert(false)
+                return
+            },
+        }
+        assert(scanned.len() == 1)
+        assert(scanned[0].entry.rel_path.ends_with("/at16.flac"))
+        assert(scanned[0].entry.ext == ".flac")
+        assert(scanned[0].entry.size_bytes == 7)
+        assert(!scanned[0].entry.is_symlink)
+        assert(scanned[0].lrc_rel_path is .None)
+
+        let cleaned = try {
+            std.r#test.TempDir.close(move tmp)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert(cleaned)
+    }
+}

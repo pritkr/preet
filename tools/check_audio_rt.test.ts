@@ -1,23 +1,33 @@
 import { describe, expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  AUDIO_RT_SOURCE_FILES,
   isAudioRtFunctionName,
+  scanAudioRtRepo,
   scanAudioRtSource,
   stripCCommentsAndStrings,
+  type AudioRtViolation,
 } from "./check_audio_rt";
 
-const RT_FILE = "packages/audio_rt/boost_limiter.c";
+const RT_DIR = "packages/audio_rt";
+const RT_FILE = `${RT_DIR}/boost_limiter.c`;
 
 describe("audio_rt RT-safety scanner", () => {
   test("recognizes process and rt_callback function names", () => {
     expect(isAudioRtFunctionName("preet_limiter_process_interleaved")).toBe(true);
     expect(isAudioRtFunctionName("preet_audio_rt_callback")).toBe(true);
     expect(isAudioRtFunctionName("process")).toBe(true);
+    expect(isAudioRtFunctionName("process_block")).toBe(true);
+    expect(isAudioRtFunctionName("my_process")).toBe(true);
     expect(isAudioRtFunctionName("rt_callback")).toBe(true);
+    expect(isAudioRtFunctionName("rt_callback_fn")).toBe(true);
     expect(isAudioRtFunctionName("preet_limiter_init")).toBe(false);
     expect(isAudioRtFunctionName("preet_limiter_reset")).toBe(false);
     expect(isAudioRtFunctionName("preprocess")).toBe(false);
+    expect(isAudioRtFunctionName("processor")).toBe(false);
+    expect(isAudioRtFunctionName("reprocess")).toBe(false);
+    expect(isAudioRtFunctionName("my_rt_callbackx")).toBe(false);
     expect(isAudioRtFunctionName("preet_audio_mailbox_read_levels")).toBe(false);
   });
 
@@ -161,9 +171,76 @@ void preet_audio_rt_callback(
     ]);
   });
 
-  test("packages/audio_rt/boost_limiter.c passes", async () => {
-    const filePath = join(import.meta.dir, "..", RT_FILE);
-    const source = await readFile(filePath, "utf8");
-    expect(scanAudioRtSource(source, RT_FILE)).toEqual([]);
+  test("handles whitespace before paren, escaped quotes/backslashes, and stray braces", () => {
+    const source = `
+      }
+      void *preet_audio_rt_callback(
+          void *ctx
+      ) {
+          const char *safe = "\\"malloc(1);\\"";
+          const char *path = "dir\\\\";
+          const char esc = '\\'';
+          (void)safe; (void)path; (void)esc;
+          void *p = malloc (64);
+          pthread_mutex_trylock(&g_lock);
+          pthread_rwlock_wrlock(&g_rw);
+          mtx_lock (&g_mtx);
+          printf ("x");
+          return p;
+      }
+    `;
+    expect(scanAudioRtSource(source, RT_FILE).map((v) => [v.line, v.token, v.kind])).toEqual([
+      [10, "malloc", "alloc"],
+      [11, "pthread_mutex_trylock", "lock"],
+      [12, "pthread_rwlock_wrlock", "lock"],
+      [13, "mtx_lock", "lock"],
+      [14, "printf", "log"],
+    ]);
+  });
+
+  test("CLI scan covers every non-test RT source/header including crossfade", () => {
+    expect(AUDIO_RT_SOURCE_FILES).toEqual(
+      expect.arrayContaining([
+        "packages/audio_rt/boost_limiter.c",
+        "packages/audio_rt/boost_limiter.h",
+        "packages/audio_rt/crossfade.c",
+        "packages/audio_rt/crossfade.h",
+        "packages/audio_rt/miniaudio_out.c",
+        "packages/audio_rt/spsc_ring.h",
+      ])
+    );
+  });
+
+  test("scanAudioRtRepo passes on the real repository", async () => {
+    expect(await scanAudioRtRepo(join(import.meta.dir, ".."))).toEqual([]);
+  });
+
+  test("every C RT audio source and header in packages/audio_rt passes", async () => {
+    const dir = join(import.meta.dir, "..", RT_DIR);
+    const entries = (await readdir(dir))
+      .filter((name) => /\.(?:c|h)$/.test(name) && !name.startsWith("test_"))
+      .sort();
+
+    expect(entries).toEqual(
+      expect.arrayContaining([
+        "boost_limiter.c",
+        "boost_limiter.h",
+        "crossfade.c",
+        "crossfade.h",
+        "miniaudio_out.c",
+        "spsc_ring.h",
+      ])
+    );
+    for (const relative of AUDIO_RT_SOURCE_FILES) {
+      expect(entries).toContain(relative.slice(RT_DIR.length + 1));
+    }
+
+    const violations: AudioRtViolation[] = [];
+    for (const name of entries) {
+      const relative = `${RT_DIR}/${name}`;
+      const source = await readFile(join(dir, name), "utf8");
+      violations.push(...scanAudioRtSource(source, relative));
+    }
+    expect(violations).toEqual([]);
   });
 });

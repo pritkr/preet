@@ -2,13 +2,16 @@
 /**
  * Shared Blood-to-NSH Token Alignment Checker.
  *
- * Runs `blood run apps/preet_ui -- --theme <t> --mode <m> --json` for all 8
- * canonical theme × polarity pairs and compares against NSH Desktop's
+ * Builds `apps/preet_ui` once, then runs it with `--theme <t> --mode <m> --json`
+ * for all 8 canonical theme × polarity pairs and compares against NSH Desktop's
  * `resolveTheme()` + `LAYOUT` metrics.
  *
  * Exits 0 when every pair is 100% aligned, or 1 when drift is detected.
  */
 
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import {
   CANONICAL_THEME_IDS,
   POLARITY_MODES,
@@ -25,6 +28,10 @@ import {
   type ResolvedPolarity,
 } from "../clients/nsh_desktop/src/themes";
 
+const REPO_ROOT = resolve(import.meta.dir, "..");
+const PREET_UI_BUILD_TIMEOUT_MS = 120_000;
+const PREET_UI_RUN_TIMEOUT_MS = 15_000;
+
 interface CheckRow {
   theme: CanonicalThemeId;
   mode: ResolvedPolarity;
@@ -33,27 +40,62 @@ interface CheckRow {
   error?: string;
 }
 
-function runBloodSnapshot(theme: CanonicalThemeId, mode: ResolvedPolarity): {
+interface CommandResult {
   stdout: string;
   stderr: string;
   exitCode: number;
-} {
-  const proc = Bun.spawnSync([
-    "blood",
-    "run",
-    "apps/preet_ui",
-    "--",
-    "--theme",
-    theme,
-    "--mode",
-    mode,
-    "--json",
-  ]);
+  timedOut: boolean;
+}
+
+function runCommand(cmd: string[], timeoutMs: number): CommandResult {
+  const proc = Bun.spawnSync(cmd, {
+    cwd: REPO_ROOT,
+    timeout: timeoutMs,
+  });
   return {
     stdout: new TextDecoder().decode(proc.stdout).trim(),
     stderr: new TextDecoder().decode(proc.stderr).trim(),
-    exitCode: proc.exitCode,
+    exitCode: proc.exitCode ?? -1,
+    timedOut: proc.signalCode !== null && proc.exitCode === null,
   };
+}
+
+function buildPreetUiBinary(outDir: string): {
+  binPath: string;
+  error?: string;
+} {
+  const binPath = join(
+    outDir,
+    process.platform === "win32" ? "preet_ui.exe" : "preet_ui",
+  );
+  const res = runCommand(
+    ["blood", "build", "apps/preet_ui", "-o", binPath],
+    PREET_UI_BUILD_TIMEOUT_MS,
+  );
+  if (res.timedOut) {
+    return {
+      binPath,
+      error: `blood build timed out after ${PREET_UI_BUILD_TIMEOUT_MS}ms`,
+    };
+  }
+  if (res.exitCode !== 0) {
+    return {
+      binPath,
+      error: `blood build exit ${res.exitCode}: ${res.stderr || res.stdout}`,
+    };
+  }
+  return { binPath };
+}
+
+function runBloodSnapshot(
+  binPath: string,
+  theme: CanonicalThemeId,
+  mode: ResolvedPolarity,
+): CommandResult {
+  return runCommand(
+    [binPath, "--theme", theme, "--mode", mode, "--json"],
+    PREET_UI_RUN_TIMEOUT_MS,
+  );
 }
 
 function checkLayoutConstants(): TokenDiff[] {
@@ -82,47 +124,77 @@ function pad(str: string, width: number): string {
 
 function main(): number {
   const rows: CheckRow[] = [];
+  const tempDir = mkdtempSync(join(tmpdir(), "preet-shared-tokens-"));
 
-  for (const themeId of CANONICAL_THEME_IDS) {
-    for (const mode of POLARITY_MODES) {
-      const res = runBloodSnapshot(themeId, mode);
-      if (res.exitCode !== 0) {
-        rows.push({
-          theme: themeId,
-          mode,
-          palette: "?",
-          diffs: [],
-          error: `blood exit ${res.exitCode}: ${res.stderr || res.stdout}`,
-        });
-        continue;
+  try {
+    const build = buildPreetUiBinary(tempDir);
+    if (build.error) {
+      for (const themeId of CANONICAL_THEME_IDS) {
+        for (const mode of POLARITY_MODES) {
+          rows.push({
+            theme: themeId,
+            mode,
+            palette: "?",
+            diffs: [],
+            error: build.error,
+          });
+        }
       }
-      const snapshot = parseBloodTokenSnapshot(res.stdout);
-      if (!snapshot) {
-        rows.push({
-          theme: themeId,
-          mode,
-          palette: "?",
-          diffs: [],
-          error: `invalid JSON snapshot from apps/preet_ui`,
-        });
-        continue;
+    } else {
+      for (const themeId of CANONICAL_THEME_IDS) {
+        for (const mode of POLARITY_MODES) {
+          const res = runBloodSnapshot(build.binPath, themeId, mode);
+          if (res.timedOut) {
+            rows.push({
+              theme: themeId,
+              mode,
+              palette: "?",
+              diffs: [],
+              error: `apps/preet_ui timed out after ${PREET_UI_RUN_TIMEOUT_MS}ms`,
+            });
+            continue;
+          }
+          if (res.exitCode !== 0) {
+            rows.push({
+              theme: themeId,
+              mode,
+              palette: "?",
+              diffs: [],
+              error: `apps/preet_ui exit ${res.exitCode}: ${res.stderr || res.stdout}`,
+            });
+            continue;
+          }
+          const snapshot = parseBloodTokenSnapshot(res.stdout);
+          if (!snapshot) {
+            rows.push({
+              theme: themeId,
+              mode,
+              palette: "?",
+              diffs: [],
+              error: `invalid JSON snapshot from apps/preet_ui`,
+            });
+            continue;
+          }
+
+          const def = findThemeById(themeId);
+          const nsh = resolveTheme({
+            themeId,
+            appearanceMode: mode,
+            systemPolarity: mode,
+            customizer: def.preset,
+            artworkPaletteId: null,
+            preferredRenderTier: "TierA:KawarpMesh",
+            opaqueFallback: false,
+            reducedMotion: false,
+          });
+
+          const diffs = compareBloodAndNshTokens(snapshot, nsh);
+          rows.push({ theme: themeId, mode, palette: snapshot.palette, diffs });
+        }
       }
-
-      const def = findThemeById(themeId);
-      const nsh = resolveTheme({
-        themeId,
-        appearanceMode: mode,
-        systemPolarity: mode,
-        customizer: def.preset,
-        artworkPaletteId: null,
-        preferredRenderTier: "TierA:KawarpMesh",
-        opaqueFallback: false,
-        reducedMotion: false,
-      });
-
-      const diffs = compareBloodAndNshTokens(snapshot, nsh);
-      rows.push({ theme: themeId, mode, palette: snapshot.palette, diffs });
     }
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
   }
 
   const layoutDiffs = checkLayoutConstants();

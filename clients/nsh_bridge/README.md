@@ -9,7 +9,7 @@ transport seam and the host visual-capability report.
 
 | File | Purpose |
 |---|---|
-| `nsh.json` | NSH manifest: `Preet`, `dev.preet.music`, `0.1.0`, Studio theme, Android target `arm64-v8a` / `minSdk 28`. No iOS host. |
+| `nsh.json` | NSH manifest: `Preet`, `dev.preet.music`, `0.1.0`, `minRuntime: "0.12.0"`, Studio theme. No iOS host. |
 | `theme.json` | NSH theme tokens (`cssVars`) bridged from Astra's Studio editorial system (Graphite dark/light). |
 | `Cargo.toml` | `preet-nsh-bridge` crate, zero dependencies. |
 | `src/main.rs` | `BridgeTransport` seam, `TransportEndpoint`, `VisualCapabilityReport`, Tier A→E selector. |
@@ -26,9 +26,10 @@ transport seam and the host visual-capability report.
   `preet_poll`, `preet_resource_read`, `preet_cancel`, `preet_shutdown`, `preet_destroy`).
   The Kotlin host adapts them behind the same `BridgeTransport` seam.
 
-> `nsh.json`'s `android` block records this bridge's ABI/minSdk waiver for the
-> Android host and packaging step; NSH's own runtime keys cover name, id, version,
-> appearance and theme only.
+> `Cargo.toml`'s `[package.metadata.preet.android]` records this bridge's ABI/minSdk
+> waiver (`arm64-v8a`, `min_sdk = 28`) for the Android host and packaging step;
+> `nsh.json` keeps only strict NSH runtime keys (`name`, `id`, `version`, `build`,
+> `minRuntime`, `appearance`, `theme`).
 
 ## Theme
 

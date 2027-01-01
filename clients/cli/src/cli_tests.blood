@@ -97,7 +97,7 @@ test "format_help and format_status_summary render cleanly" {
         error_message: .None,
     }
     let summary = format_status_summary(state, 5)
-    assert summary == "status: playing | track trk_42 | volume 150% | repeat all | shuffle on | queue 5"
+    assert summary == "status: playing | track trk_42 | volume 150% boost | repeat all | shuffle on | queue 5"
 }
 
 test "parse_args and dispatch handle theme commands and reject invalid ids" {
@@ -331,5 +331,239 @@ test "import --preview/apply and update status/channel/policy commands enforce N
         preet_contract.ParseErr { field, .. } => field == "update",
     }
     assert bad_ch
+}
+test "volume readout spans 0-200% boost range and clamps requested gain" {
+    assert MIN_VOLUME_PCT == 0
+    assert MAX_VOLUME_PCT == 200
+    assert clamp_volume_pct(0) == 0
+    assert clamp_volume_pct(1) == 1
+    assert clamp_volume_pct(100) == 100
+    assert clamp_volume_pct(200) == 200
+    assert clamp_volume_pct(201) == 200
+    assert clamp_volume_pct(65535) == 200
+
+    assert format_volume_readout(0, false) == "0%"
+    assert format_volume_readout(50, false) == "50%"
+    assert format_volume_readout(100, false) == "100%"
+    assert format_volume_readout(101, false) == "101% boost"
+    assert format_volume_readout(150, false) == "150% boost"
+    assert format_volume_readout(200, false) == "200% boost"
+    assert format_volume_readout(201, false) == "200% boost"
+    assert format_volume_readout(999, false) == "200% boost"
+    assert format_volume_readout(150, true) == "Muted"
+    assert format_volume_readout(0, true) == "Muted"
+
+    assert !is_volume_boosted(0)
+    assert !is_volume_boosted(100)
+    assert is_volume_boosted(101)
+    assert is_volume_boosted(200)
+    assert is_volume_boosted(999)
+
+    assert volume_pct_from_requested(0.0) == 0
+    assert volume_pct_from_requested(0.35) == 35
+    assert volume_pct_from_requested(0.5) == 50
+    assert volume_pct_from_requested(1.0) == 100
+    assert volume_pct_from_requested(1.5) == 150
+    assert volume_pct_from_requested(2.0) == 200
+    assert volume_pct_from_requested(2.5) == 200
+    assert volume_pct_from_requested(-1.0) == 0
+    let nan = 0.0 / 0.0
+    assert volume_pct_from_requested(nan) == 100
+
+    // Status summary reflects boost and mute states without changing 0..=100% output.
+    let boosted = preet_contract.PlayerState {
+        status: preet_contract.PlayerStatus.Playing,
+        current_item_id: .None,
+        current_track_id: .None,
+        media_generation: 0,
+        discontinuity_id: 0,
+        requested_volume: 2.0,
+        backend_max_volume: 2.0,
+        muted: false,
+        repeat: preet_contract.RepeatMode.Off,
+        shuffle: false,
+        duration_ms: 0,
+        error_message: .None,
+    }
+    assert format_status_summary(boosted, 0) == "status: playing | volume 200% boost | repeat off | shuffle off | queue 0"
+
+    let muted_boost = preet_contract.PlayerState {
+        status: preet_contract.PlayerStatus.Paused,
+        current_item_id: .None,
+        current_track_id: .None,
+        media_generation: 0,
+        discontinuity_id: 0,
+        requested_volume: 1.5,
+        backend_max_volume: 2.0,
+        muted: true,
+        repeat: preet_contract.RepeatMode.One,
+        shuffle: false,
+        duration_ms: 0,
+        error_message: .None,
+    }
+    assert format_status_summary(muted_boost, 3) == "status: paused | volume 150% boost (muted) | repeat one | shuffle off | queue 3"
+}
+
+test "sleep timer indicator formats m:ss, h:mm:ss, end of track and overflow safely" {
+    assert format_sleep_timer_remaining(0, false) == ""
+    assert format_sleep_timer_remaining(1, false) == "0:01"
+    assert format_sleep_timer_remaining(1000, false) == "0:01"
+    assert format_sleep_timer_remaining(1001, false) == "0:02"
+    assert format_sleep_timer_remaining(59000, false) == "0:59"
+    assert format_sleep_timer_remaining(60000, false) == "1:00"
+    assert format_sleep_timer_remaining(90000, false) == "1:30"
+    assert format_sleep_timer_remaining(3599000, false) == "59:59"
+    assert format_sleep_timer_remaining(3600000, false) == "1:00:00"
+    assert format_sleep_timer_remaining(3661000, false) == "1:01:01"
+    assert format_sleep_timer_remaining(0, true) == "End of track"
+    assert format_sleep_timer_remaining(5000, true) == "End of track"
+
+    assert format_sleep_timer_indicator(0, false) == ""
+    assert format_sleep_timer_indicator(125000, false) == "sleep timer: 2:05"
+    assert format_sleep_timer_indicator(0, true) == "sleep timer: End of track"
+
+    assert !format_sleep_timer_remaining(std.u64.MAX, false).is_empty()
+    assert format_sleep_timer_indicator(std.u64.MAX, false).starts_with("sleep timer: ")
+}
+
+test "--json envelope stays stable across exit codes, control chars, and Devanagari" {
+    let codes: [u8] = [0, 1, 2, 3, 4, 5]
+    for i in 0..codes.len() {
+        let code = codes[i]
+        let ok = code == 0
+        let message = "status ${i} संगीत चल रहा है"
+        let json = format_json_response(ok, code, message)
+        assert json == format_json_response(ok, code, message)
+        assert json.contains("\"schema_version\": 1")
+        assert json.contains("\"exit_code\": ${code}")
+        if ok {
+            assert json.contains("\"ok\": true")
+        } else {
+            assert json.contains("\"ok\": false")
+        }
+        assert json.contains("संगीत चल रहा है")
+        assert !json.contains("\n")
+
+        let meta = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+        assert meta.field("schema_version")?.as_u64()? == 1
+        assert meta.field("exit_code")?.as_u64()? == code.to_u64()
+        let parser = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+        parser.skip_value()?
+        assert parser.at_end()
+    }
+
+    let ctl = format_json_response(false, EXIT_USAGE, "\u{0001}\u{001f}\0 tab\tline\nquote\"slash\\")
+    assert ctl.contains("\\u0001")
+    assert ctl.contains("\\u001f")
+    assert ctl.contains("\\u0000")
+    assert ctl.contains("\\t")
+    assert ctl.contains("\\n")
+    assert ctl.contains("\\\"")
+    assert ctl.contains("\\\\")
+    assert !ctl.contains("\u{0001}")
+    assert !ctl.contains("\0")
+    let ctl_parser = std.json.Cursor.new(std.bytes.of_str(ctl).view_of())
+    ctl_parser.skip_value()?
+    assert ctl_parser.at_end()
+
+    // Repeated redaction of a secret-bearing message is deterministic and leak-free.
+    let secret_msg = "Cookie: SID=COOKIESECRET; SAPISID=SAPISECRET"
+    let secret_json = format_json_response(false, EXIT_AUTH, secret_msg)
+    assert secret_json == format_json_response(false, EXIT_AUTH, secret_msg)
+    assert secret_json.contains("\"exit_code\": 3")
+    assert secret_json.contains("[redacted]")
+    assert !secret_json.contains("COOKIESECRET")
+    assert !secret_json.contains("SAPISECRET")
+    assert secret_json.contains("Cookie: [redacted]")
+}
+
+test "malformed args map to N35 usage exit code with stable JSON error envelope and no secret leaks" {
+    assert exit_code_for_field("") == EXIT_USAGE
+    assert exit_code_for_field("nonsense") == EXIT_USAGE
+    assert exit_code_for_field("volume") == EXIT_USAGE
+    assert exit_code_for_field("seek") == EXIT_USAGE
+    assert exit_code_for_field("theme") == EXIT_USAGE
+    assert exit_code_for_field("palette") == EXIT_USAGE
+    assert exit_code_for_field("queue") == EXIT_USAGE
+    assert exit_code_for_field("import") == EXIT_USAGE
+    assert exit_code_for_field("update") == EXIT_USAGE
+    assert exit_code_for_field("input") == EXIT_USAGE
+    assert exit_code_for_field("show-source") == EXIT_USAGE
+    assert exit_code_for_field("play") == EXIT_USAGE
+
+    expect_usage_error(["destroy"])
+    expect_usage_error(["--bogus"])
+    expect_usage_error(["--json"])
+    expect_usage_error(["--json", "volume", "999"])
+    expect_usage_error(["volume"])
+    expect_usage_error(["volume", "201"])
+    expect_usage_error(["volume", "-1"])
+    expect_usage_error(["volume", "abc"])
+    expect_usage_error(["volume", "1.5"])
+    expect_usage_error(["volume", "100", "extra"])
+    expect_usage_error(["seek"])
+    expect_usage_error(["seek", "-5"])
+    expect_usage_error(["seek", "nope"])
+    expect_usage_error(["seek", "999999999999999999999999999"])
+    expect_usage_error(["queue", "shuffle"])
+    expect_usage_error(["theme", "set"])
+    expect_usage_error(["theme", "set", "Bad/ID"])
+    expect_usage_error(["theme", "palette", "neon"])
+    expect_usage_error(["import"])
+    expect_usage_error(["import", "--preview"])
+    expect_usage_error(["import", "--preview", "   "])
+    expect_usage_error(["import", "apply", "id", "hash"])
+    expect_usage_error(["update", "channel", "canary"])
+    expect_usage_error(["update", "policy", "sometimes"])
+    expect_usage_error(["-i"])
+    expect_usage_error(["-i", "{bad"])
+    expect_usage_error(["-i", "{\"a\":1} trailing"])
+    expect_usage_error(["SAPISID=supersecret"])
+    expect_usage_error(["Cookie: SID=COOKIESECRET"])
+
+    let leaked = try {
+        let _ = parse_args(["SAPISID=supersecretvalue"])?
+        ""
+    } catch {
+        preet_contract.ParseErr { field, message } => {
+            let err = preet_contract.ParseErr { field: field.clone(), message: message.clone() }
+            let json = format_json_error(err)
+            assert json.contains("\"schema_version\": 1")
+            assert json.contains("\"ok\": false")
+            assert json.contains("\"exit_code\": 2")
+            assert !json.contains("supersecretvalue")
+            assert !json.contains("SAPISID")
+            json
+        },
+    }
+    assert leaked.contains("\"schema_version\": 1")
+}
+
+priv fn expect_usage_error(args: [str]) {
+    let failed = try {
+        let _ = parse_args(args)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, message } => {
+            assert exit_code_for_field(field) == EXIT_USAGE
+            let err = preet_contract.ParseErr { field: field.clone(), message: message.clone() }
+            assert exit_code_for_error(err) == EXIT_USAGE
+            let json = format_json_error(err)
+            assert json.contains("\"schema_version\": 1")
+            assert json.contains("\"ok\": false")
+            assert json.contains("\"exit_code\": 2")
+            let json_ok = try {
+                let c = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+                c.skip_value()?
+                c.at_end()
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            assert json_ok
+            assert !contains_secret_marker(message)
+            true
+        },
+    }
+    assert failed
 }
 

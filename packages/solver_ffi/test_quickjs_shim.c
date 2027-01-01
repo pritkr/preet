@@ -42,6 +42,9 @@ static void test_sandbox_limits(void) {
 
     _Static_assert(PREET_QJS_IDLE_TEARDOWN_MS == 20000u, "idle teardown window");
 
+    _Static_assert(PREET_QJS_MAX_BUNDLE_BYTES == 16u * 1024u * 1024u, "bundle safety cap");
+    _Static_assert(PREET_QJS_MAX_REQUEST_BYTES == 1024u * 1024u, "request safety cap");
+
     _Static_assert(PREET_QJS_HEAP_STEADY_BYTES == PREET_QJS_STEADY_HEAP_BYTES, "steady heap alias");
     _Static_assert(PREET_QJS_WATCHDOG_MS == PREET_QJS_STEADY_WATCHDOG_MS, "watchdog alias");
 #ifdef __ANDROID__
@@ -119,6 +122,21 @@ static void test_invalid_args(void) {
     assert(preet_qjs_set_heap_limit(NULL, 1024u) == PREET_QJS_ERR_INVALID_ARG);
     assert(preet_qjs_idle_tick(NULL, 50000u) == 0);
     preet_qjs_destroy(NULL);
+
+    /* set_phase rejects NULL vm and phase flags other than 0/1. */
+    assert(preet_qjs_set_phase(NULL, 0) == PREET_QJS_ERR_INVALID_ARG);
+    assert(preet_qjs_set_phase(NULL, 1) == PREET_QJS_ERR_INVALID_ARG);
+    preet_qjs_config cfg = preet_qjs_config_default();
+    preet_qjs_vm *phase_vm = NULL;
+    assert(preet_qjs_create(&cfg, &phase_vm) == PREET_QJS_OK);
+    assert(preet_qjs_set_phase(phase_vm, 0) == PREET_QJS_OK);
+    assert(preet_qjs_set_phase(phase_vm, 1) == PREET_QJS_OK);
+    assert(preet_qjs_set_phase(phase_vm, 2) == PREET_QJS_ERR_INVALID_ARG);
+    assert(preet_qjs_set_phase(phase_vm, -1) == PREET_QJS_ERR_INVALID_ARG);
+    assert(preet_qjs_set_phase(phase_vm, 0) == PREET_QJS_OK);
+    assert(preet_qjs_get_heap_limit(phase_vm) == PREET_QJS_STEADY_HEAP_BYTES);
+    assert(preet_qjs_get_watchdog_ms(phase_vm) == PREET_QJS_STEADY_WATCHDOG_MS);
+    preet_qjs_destroy(phase_vm);
 }
 
 static void test_null_accessors_and_idle_edges(void) {
@@ -345,19 +363,33 @@ static void test_stub_vectors_and_oversized_inputs(void) {
         now_ms += 10u;
     }
 
-    /* Oversized declared script length: stub never dereferences the buffer. */
+    /* Oversized declared script length: rejected before touching the VM. */
+    uint64_t last_used_before = preet_qjs_get_last_used_ms(vm);
     memset(out, 'Y', sizeof(out));
     size_t out_len = 777u;
     preet_qjs_status st = preet_qjs_eval_jsc(
         vm, bundle, SIZE_MAX, requests[0], strlen(requests[0]),
         out, sizeof(out), &out_len, now_ms
     );
-    assert(st == PREET_QJS_ERR_UNAVAILABLE);
+    assert(st == PREET_QJS_ERR_INVALID_ARG);
     assert(out_len == 0u);
     assert(out[0] == '\0');
+    assert(preet_qjs_get_last_used_ms(vm) == last_used_before);
     for (size_t j = 1u; j < sizeof(out); j++) {
         assert(out[j] == 'Y');
     }
+
+    /* Exact bundle cap + 1: rejected before touching the VM. */
+    memset(out, 'Y', sizeof(out));
+    out_len = 777u;
+    st = preet_qjs_eval_jsc(
+        vm, bundle, PREET_QJS_MAX_BUNDLE_BYTES + 1u, requests[0], strlen(requests[0]),
+        out, sizeof(out), &out_len, now_ms + 5u
+    );
+    assert(st == PREET_QJS_ERR_INVALID_ARG);
+    assert(out_len == 0u);
+    assert(out[0] == '\0');
+    assert(preet_qjs_get_last_used_ms(vm) == last_used_before);
 
     /* Oversized declared request length: safely rejected without reading memory. */
     memset(out, 'Y', sizeof(out));
@@ -366,12 +398,25 @@ static void test_stub_vectors_and_oversized_inputs(void) {
         vm, bundle, strlen(bundle), requests[0], SIZE_MAX,
         out, sizeof(out), &out_len, now_ms + 10u
     );
-    assert(st == PREET_QJS_ERR_UNAVAILABLE);
+    assert(st == PREET_QJS_ERR_INVALID_ARG);
     assert(out_len == 0u);
     assert(out[0] == '\0');
+    assert(preet_qjs_get_last_used_ms(vm) == last_used_before);
     for (size_t j = 1u; j < sizeof(out); j++) {
         assert(out[j] == 'Y');
     }
+
+    /* Exact request cap + 1: rejected before touching the VM. */
+    memset(out, 'Y', sizeof(out));
+    out_len = 777u;
+    st = preet_qjs_eval_jsc(
+        vm, bundle, strlen(bundle), requests[0], PREET_QJS_MAX_REQUEST_BYTES + 1u,
+        out, sizeof(out), &out_len, now_ms + 15u
+    );
+    assert(st == PREET_QJS_ERR_INVALID_ARG);
+    assert(out_len == 0u);
+    assert(out[0] == '\0');
+    assert(preet_qjs_get_last_used_ms(vm) == last_used_before);
 
     /* Minimum output capacity still NUL-terminates one byte without overflow. */
     char tiny[2] = {'X', 'Z'};
@@ -408,6 +453,68 @@ static void test_quickjs_oversized_bundle_len(void) {
     }
 
     preet_qjs_destroy(vm);
+}
+
+static void test_quickjs_sandbox_hardening(void) {
+    preet_qjs_config cfg = preet_qjs_config_default();
+    preet_qjs_vm *vm = NULL;
+    assert(preet_qjs_create(&cfg, &vm) == PREET_QJS_OK);
+    assert(vm != NULL);
+
+    char out[64];
+    size_t out_len = 123u;
+    const char *req = "{\"n\":\"abc\"}";
+
+    /* Oversized declared bundle length rejected before runtime allocation. */
+    memset(out, 'X', sizeof(out));
+    out_len = 123u;
+    preet_qjs_status st = preet_qjs_eval_jsc(
+        vm, "x", PREET_QJS_MAX_BUNDLE_BYTES + 1u, req, strlen(req),
+        out, sizeof(out), &out_len, 1000u
+    );
+    assert(st == PREET_QJS_ERR_INVALID_ARG);
+    assert(out_len == 0u);
+    assert(out[0] == '\0');
+    assert(preet_qjs_is_active(vm) == 0);
+
+    /* Oversized declared request length rejected before runtime allocation. */
+    memset(out, 'X', sizeof(out));
+    out_len = 123u;
+    st = preet_qjs_eval_jsc(
+        vm, "function jsc(x){return x;}", 25u, "{}", PREET_QJS_MAX_REQUEST_BYTES + 1u,
+        out, sizeof(out), &out_len, 1000u
+    );
+    assert(st == PREET_QJS_ERR_INVALID_ARG);
+    assert(out_len == 0u);
+    assert(out[0] == '\0');
+    assert(preet_qjs_is_active(vm) == 0);
+
+    /* Infinite loop aborted by the 250 ms steady watchdog. */
+    const char *loop_bundle = "function jsc(x) { while (true) {} return x; }";
+    out_len = 123u;
+    st = preet_qjs_eval_jsc(
+        vm, loop_bundle, strlen(loop_bundle), req, strlen(req),
+        out, sizeof(out), &out_len, 2000u
+    );
+    assert(st == PREET_QJS_ERR_TIMED_OUT);
+    assert(out_len == 0u);
+    assert(out[0] == '\0');
+    assert(preet_qjs_is_active(vm) == 0);
+
+    /* OOM allocation beyond the 32 MiB steady heap fails closed. */
+    const char *oom_bundle = "function jsc(x) { var b = new Uint8Array(64 * 1024 * 1024); return '' + b.length; }";
+    out_len = 123u;
+    st = preet_qjs_eval_jsc(
+        vm, oom_bundle, strlen(oom_bundle), req, strlen(req),
+        out, sizeof(out), &out_len, 3000u
+    );
+    assert(st == PREET_QJS_ERR_HEAP_EXCEEDED);
+    assert(out_len == 0u);
+    assert(out[0] == '\0');
+    assert(preet_qjs_is_active(vm) == 0);
+
+    preet_qjs_destroy(vm);
+    puts("  [PASS] QuickJS-NG sandbox hardening: oversized inputs, infinite-loop timeout, OOM");
 }
 
 static void test_quickjs_real_n_and_sig_fixtures_and_budgets(void) {
@@ -485,6 +592,7 @@ int main(void) {
     test_stub_vectors_and_oversized_inputs();
 #else
     test_quickjs_oversized_bundle_len();
+    test_quickjs_sandbox_hardening();
     test_quickjs_real_n_and_sig_fixtures_and_budgets();
 #endif
     puts("PASS: test_quickjs_shim");

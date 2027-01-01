@@ -10,6 +10,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -424,6 +425,160 @@ static void test_pull_mode_pop_frame(void) {
     printf("[PASS] pull-mode preet_poll_pop_frame queues & drains multi-client frames\n");
 }
 
+static void test_oversize_and_clean_disconnects(void) {
+    char dir[128], sock[192];
+    make_temp_socket_path(dir, sizeof(dir), sock, sizeof(sock));
+
+    int lfd = -1;
+    assert(preet_uds_listen(sock, 8, &lfd) == PREET_UDS_OK);
+
+    test_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    preet_poll_server_t *srv = NULL;
+    assert(preet_poll_create(lfd, 10, on_frame, on_disconnect, &ctx, &srv) == PREET_POLL_OK);
+    ctx.srv = srv;
+
+    int c_oversize = -1, c_empty = -1, c_partial = -1, c_complete = -1;
+    assert(preet_uds_connect(sock, &c_oversize) == PREET_UDS_OK);
+    assert(preet_uds_connect(sock, &c_empty) == PREET_UDS_OK);
+    assert(preet_uds_connect(sock, &c_partial) == PREET_UDS_OK);
+    assert(preet_uds_connect(sock, &c_complete) == PREET_UDS_OK);
+    pump(srv, 10, 5);
+    assert(preet_poll_client_count(srv) == 4);
+
+    /* 1. Oversize inbound header (1 MiB + 1) must drop only that client. */
+    uint8_t header[4];
+    encode_header(header, PREET_UDS_MAX_FRAME_BYTES + 1u);
+    send_bytes_exact(c_oversize, header, 4);
+    pump(srv, 6, 5);
+    assert(ctx.rx_count == 0);
+    assert(preet_poll_client_count(srv) == 3);
+    assert(ctx.disconnect_count == 1);
+
+    /* 2. Zero-length inbound header is rejected with a disconnect. */
+    encode_header(header, 0u);
+    send_bytes_exact(c_empty, header, 4);
+    pump(srv, 6, 5);
+    assert(ctx.rx_count == 0);
+    assert(preet_poll_client_count(srv) == 2);
+    assert(ctx.disconnect_count == 2);
+
+    /* 3. Partial frame then clean close: no frame delivered, clean disconnect. */
+    encode_header(header, 10u);
+    send_bytes_exact(c_partial, header, 4);
+    send_bytes_exact(c_partial, (const uint8_t *)"part", 4);
+    preet_uds_close(c_partial);
+    pump(srv, 6, 5);
+    assert(ctx.rx_count == 0);
+    assert(preet_poll_client_count(srv) == 1);
+    assert(ctx.disconnect_count == 3);
+
+    /* 4. Complete frame followed by clean close: frame delivered, then disconnect. */
+    const char *last = "last-word";
+    assert(preet_uds_send_frame(c_complete, (const uint8_t *)last, strlen(last)) == PREET_UDS_OK);
+    preet_uds_close(c_complete);
+    pump(srv, 8, 5);
+    assert(ctx.rx_count == 1);
+    assert(strcmp(ctx.rx_payloads[0], last) == 0);
+    assert(preet_poll_client_count(srv) == 0);
+    assert(ctx.disconnect_count == 4);
+    assert(ctx.disconnected_ids[3] == ctx.rx_conn_ids[0]);
+
+    /* 5. Server remains healthy for new clients after adversarial disconnects. */
+    int healthy = -1;
+    assert(preet_uds_connect(sock, &healthy) == PREET_UDS_OK);
+    pump(srv, 6, 5);
+    assert(preet_poll_client_count(srv) == 1);
+    assert(preet_uds_send_frame(healthy, (const uint8_t *)"still-alive", 11) == PREET_UDS_OK);
+    pump(srv, 6, 5);
+    assert(ctx.rx_count == 2);
+    assert(strcmp(ctx.rx_payloads[1], "still-alive") == 0);
+
+    preet_uds_close(c_oversize);
+    preet_uds_close(c_empty);
+    preet_uds_close(healthy);
+    preet_poll_destroy(srv);
+    (void)unlink(sock);
+    (void)rmdir(dir);
+    printf("[PASS] oversize/empty/mid-frame disconnects isolate clients and keep server healthy\n");
+}
+
+static void test_partial_outbound_flush_recovery(void) {
+    char dir[128], sock[192];
+    make_temp_socket_path(dir, sizeof(dir), sock, sizeof(sock));
+
+    int lfd = -1;
+    assert(preet_uds_listen(sock, 8, &lfd) == PREET_UDS_OK);
+
+    test_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    preet_poll_server_t *srv = NULL;
+    assert(preet_poll_create(lfd, 11, on_frame, on_disconnect, &ctx, &srv) == PREET_POLL_OK);
+    ctx.srv = srv;
+
+    int cfd = -1;
+    assert(preet_uds_connect(sock, &cfd) == PREET_UDS_OK);
+    pump(srv, 5, 5);
+    assert(preet_poll_client_count(srv) == 1);
+
+    /* Largest legal frame forces the nonblocking writer through partial sends. */
+    const size_t payload_len = 262144u;
+    uint8_t *payload = (uint8_t *)malloc(payload_len);
+    uint8_t *wire = (uint8_t *)malloc(payload_len + 4u);
+    assert(payload != NULL && wire != NULL);
+    for (size_t i = 0; i < payload_len; i++) {
+        payload[i] = (uint8_t)((i * 29u + 5u) & 0xFFu);
+    }
+
+    assert(preet_poll_broadcast(srv, payload, payload_len, 0, 0) == PREET_POLL_OK);
+
+    /* Let the server attempt writes without draining the client socket. */
+    pump(srv, 3, 1);
+    assert(preet_poll_client_count(srv) == 1);
+    assert(ctx.disconnect_count == 0);
+
+    size_t want = payload_len + 4u;
+    size_t have = 0;
+    for (int iter = 0; iter < 2000 && have < want; iter++) {
+        pump(srv, 1, 1);
+        struct pollfd pfd;
+        pfd.fd = cfd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 2);
+        if (pr > 0 && (pfd.revents & POLLIN) != 0) {
+            uint8_t chunk[8192];
+            size_t step = want - have;
+            if (step > sizeof(chunk)) {
+                step = sizeof(chunk);
+            }
+            ssize_t n = read(cfd, chunk, step);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            assert(n > 0);
+            memcpy(wire + have, chunk, (size_t)n);
+            have += (size_t)n;
+        }
+    }
+    assert(have == want);
+    assert(preet_poll_client_count(srv) == 1);
+    assert(ctx.disconnect_count == 0);
+
+    uint32_t declared = (uint32_t)wire[0] | ((uint32_t)wire[1] << 8) |
+                        ((uint32_t)wire[2] << 16) | ((uint32_t)wire[3] << 24);
+    assert(declared == (uint32_t)payload_len);
+    assert(memcmp(wire + 4, payload, payload_len) == 0);
+
+    free(payload);
+    free(wire);
+    preet_uds_close(cfd);
+    preet_poll_destroy(srv);
+    (void)unlink(sock);
+    (void)rmdir(dir);
+    printf("[PASS] partial outbound flush resumes on POLLOUT and delivers frame intact\n");
+}
+
 int main(void) {
     test_epoch_and_state_rev();
     test_four_clients_utf8_and_disconnect();
@@ -431,6 +586,8 @@ int main(void) {
     test_coalescing_n39();
     test_overflow_isolation_n39();
     test_pull_mode_pop_frame();
+    test_oversize_and_clean_disconnects();
+    test_partial_outbound_flush_recovery();
     printf("ALL uds_poll tests passed!\n");
     return 0;
 }

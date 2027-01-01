@@ -12,6 +12,27 @@ export const EXCLUDED_TOKENS = [
   "discord-rpc",
 ] as const;
 
+/** Deleted legacy modules (relative to clients/nsh_desktop/src) that must never be imported again. */
+export const LEGACY_MODULES = [
+  "state",
+  "fixtures",
+  "ipc",
+  "primitives",
+  "components/Chrome",
+  "model/theme_model",
+  "live_media",
+  "runtime/backend_port",
+  "runtime/http_bridge_adapter",
+  "runtime/transport",
+  "native/command_palette",
+  "native/shell/ThemeQuickSwitcher",
+  "native/shell/BoostSafetyModal",
+  "native/browse/ExploreView",
+  "native/player/VideoWatchView",
+  "native/player/NowPlayingOverlay",
+  "native/AeriCommandPalette",
+] as const;
+
 export interface NshDesktopCheckResult {
   readonly ok: boolean;
   readonly errors: string[];
@@ -21,6 +42,24 @@ const TSCONFIG_REL = "clients/nsh_desktop/tsconfig.json";
 const EXPECTED_EXTENDS = "./.nsh/tsconfig.json";
 const NATIVE_APP_REL = "clients/nsh_desktop/NativeApp.tsx";
 const NATIVE_SRC_REL = "clients/nsh_desktop/src/native";
+export const NATIVE_APP_MAX_LOC = 300;
+export const NSH_CHECK_TARGET = NATIVE_APP_REL;
+
+const LEGACY_MODULE_BASENAMES = new Set<string>(
+  LEGACY_MODULES.map((module) => module.slice(module.lastIndexOf("/") + 1)),
+);
+
+// Static imports, side-effect imports, dynamic import()/require(), and export-from.
+const IMPORT_SPECIFIER_SOURCE = String.raw`(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)["']([^"']+)["']`;
+
+export interface NshCheckOptions {
+  /** Run `nsh check clients/nsh_desktop/NativeApp.tsx` via Bun.spawnSync (CLI main passes true). */
+  runNshCheck?: boolean;
+  /** Override the nsh binary (defaults to resolving `nsh` on PATH). */
+  nshBin?: string;
+  /** Maximum characters of nsh check output included in errors. */
+  maxOutputChars?: number;
+}
 
 // #RGB / #RRGGBB / #RRGGBBAA only, not embedded in a longer identifier or hex run.
 const RAW_HEX_SOURCE = String.raw`(?<![0-9A-Za-z_])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![0-9A-Za-z_])`;
@@ -140,6 +179,32 @@ function parseLooseJson(text: string): unknown {
   return JSON.parse(noTrailing);
 }
 
+/** Physical line count (a trailing newline does not add a line; empty input is 0). */
+function countLines(text: string): number {
+  if (text.length === 0) return 0;
+  const lines = text.split("\n");
+  return text.endsWith("\n") ? lines.length - 1 : lines.length;
+}
+
+/** Extensionless final path segment, e.g. "../model/theme_model.ts" -> "theme_model". */
+function moduleBasename(specifier: string): string {
+  const normalized = specifier.split("\\").join("/");
+  const segment = normalized.slice(normalized.lastIndexOf("/") + 1);
+  return segment.replace(/\.(?:[cm]?[jt]sx?)$/, "");
+}
+
+function scanLegacyImports(relPath: string, code: string, errors: string[]): void {
+  const importPattern = new RegExp(IMPORT_SPECIFIER_SOURCE, "g");
+  for (const match of code.matchAll(importPattern)) {
+    const specifier = match[1];
+    const basename = moduleBasename(specifier);
+    if (!LEGACY_MODULE_BASENAMES.has(basename)) continue;
+    errors.push(
+      `${relPath}:${lineAt(code, match.index ?? 0)}: imports deleted legacy module "${specifier}"`,
+    );
+  }
+}
+
 function scanNshDesktopSource(relPath: string, raw: string, errors: string[]): void {
   const code = stripComments(raw);
 
@@ -189,10 +254,27 @@ function scanNshDesktopSource(relPath: string, raw: string, errors: string[]): v
       from = index + token.length;
     }
   }
+
+  // 6. NativeApp.tsx is a thin shell and must stay within its LOC budget.
+  if (relPath === NATIVE_APP_REL) {
+    const loc = countLines(raw);
+    if (loc > NATIVE_APP_MAX_LOC) {
+      errors.push(`${relPath}: ${loc} lines exceeds the ${NATIVE_APP_MAX_LOC}-line shell limit`);
+    }
+  }
+
+  // 7. Deleted legacy modules must not be imported.
+  scanLegacyImports(relPath, code, errors);
 }
 
-async function collectNativeFiles(rootDir: string): Promise<string[]> {
-  const files: string[] = [];
+interface NativeFile {
+  readonly rel: string;
+  readonly path: string;
+  readonly isTest: boolean;
+}
+
+async function collectNativeFiles(rootDir: string): Promise<NativeFile[]> {
+  const files: NativeFile[] = [];
   async function walk(dir: string): Promise<void> {
     let entries;
     try {
@@ -209,16 +291,68 @@ async function collectNativeFiles(rootDir: string): Promise<string[]> {
       if (!entry.isFile()) continue;
       const ext = extname(entry.name);
       if (ext !== ".ts" && ext !== ".tsx") continue;
-      if (/\.test\.tsx?$/.test(entry.name)) continue;
-      files.push(path);
+      files.push({
+        rel: relative(rootDir, path).split("\\").join("/"),
+        path,
+        isTest: /\.test\.tsx?$/.test(entry.name),
+      });
     }
   }
   await walk(join(rootDir, NATIVE_SRC_REL));
-  files.sort();
+  files.sort((a, b) => a.rel.localeCompare(b.rel));
   return files;
 }
 
-export async function checkNshDesktop(rootDir = "."): Promise<NshDesktopCheckResult> {
+function summarizeOutput(bytes: Uint8Array | null | undefined, maxChars: number): string {
+  if (!bytes || bytes.byteLength === 0) return "";
+  const text = new TextDecoder().decode(bytes).trim();
+  if (!text) return "";
+  return text.length > maxChars ? `${text.slice(0, maxChars)}...` : text;
+}
+
+function runNshCheck(rootDir: string, errors: string[], options: NshCheckOptions): void {
+  const nshBin = options.nshBin !== undefined ? options.nshBin.trim() : Bun.which("nsh");
+  if (!nshBin) {
+    errors.push(
+      `nsh: CLI binary \`nsh\` not found on PATH; cannot run \`nsh check ${NSH_CHECK_TARGET}\``,
+    );
+    return;
+  }
+
+  let result: ReturnType<typeof Bun.spawnSync>;
+  try {
+    result = Bun.spawnSync([nshBin, "check", NSH_CHECK_TARGET], {
+      cwd: rootDir,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 120_000,
+    });
+  } catch (error) {
+    errors.push(
+      `nsh check ${NSH_CHECK_TARGET} failed to spawn ${nshBin}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return;
+  }
+
+  if (result.exitCode === 0) return;
+
+  const maxChars = options.maxOutputChars ?? 4000;
+  const stdout = summarizeOutput(result.stdout as Uint8Array | null | undefined, maxChars);
+  const stderr = summarizeOutput(result.stderr as Uint8Array | null | undefined, maxChars);
+  const detail = [stderr, stdout].filter(Boolean).join("\n").trim();
+  const label = result.exitCode === null
+    ? `signal ${String((result as { signalCode?: string | null }).signalCode ?? "unknown")}`
+    : `exit ${result.exitCode}`;
+  errors.push(
+    `nsh check ${NSH_CHECK_TARGET} failed (${label})${detail ? `:\n${detail}` : ": no output"}`,
+  );
+}
+
+export async function checkNshDesktop(
+  rootDir = ".",
+  options: NshCheckOptions = {},
+): Promise<NshDesktopCheckResult> {
   const errors: string[] = [];
 
   // 1. tsconfig.json must extend ./.nsh/tsconfig.json
@@ -240,8 +374,10 @@ export async function checkNshDesktop(rootDir = "."): Promise<NshDesktopCheckRes
   const sources: Array<{ rel: string; path: string }> = [
     { rel: NATIVE_APP_REL, path: join(rootDir, NATIVE_APP_REL) },
   ];
-  for (const path of await collectNativeFiles(rootDir)) {
-    sources.push({ rel: relative(rootDir, path).split("\\").join("/"), path });
+  const nativeTests: Array<{ rel: string; path: string }> = [];
+  for (const file of await collectNativeFiles(rootDir)) {
+    if (file.isTest) nativeTests.push({ rel: file.rel, path: file.path });
+    else sources.push({ rel: file.rel, path: file.path });
   }
   for (const source of sources) {
     let raw: string;
@@ -253,14 +389,28 @@ export async function checkNshDesktop(rootDir = "."): Promise<NshDesktopCheckRes
     }
     scanNshDesktopSource(source.rel, raw, errors);
   }
+  // Deleted legacy modules must not be imported from native tests either.
+  for (const source of nativeTests) {
+    let raw: string;
+    try {
+      raw = await readFile(source.path, "utf8");
+    } catch {
+      continue;
+    }
+    scanLegacyImports(source.rel, stripComments(raw), errors);
+  }
+
+  if (options.runNshCheck) {
+    runNshCheck(rootDir, errors, options);
+  }
 
   return { ok: errors.length === 0, errors };
 }
 
 if (import.meta.main) {
-  const result = await checkNshDesktop(process.argv[2] ?? ".");
+  const result = await checkNshDesktop(process.argv[2] ?? ".", { runNshCheck: true });
   if (result.ok) {
-    console.log("ok: nsh desktop guard passed");
+    console.log("ok: nsh desktop guard passed (static scans + nsh check)");
   } else {
     for (const error of result.errors) console.error(error);
     process.exit(1);

@@ -1,311 +1,330 @@
-/**
- * Honest, calm 3-step guided browser sign-in flow for Preet.
- *
- * Security invariants:
- * - Never simulates fake login success.
- * - Explains clearly that Video Watch stays Anonymous only.
- * - Explains macOS/Google HttpOnly embedded WebView restrictions calmly
- *   and offers a direct path to the Import cookies tab.
- *
- * Zero raw hex literals, zero blur, zero N40 tokens.
- */
-
+// Primary embedded <WebView> Google -> YouTube Music sign-in flow with collapsed manual fallback.
 import { Text, View, signal } from "nsh";
 import { parseColorToRgba } from "../../kawarp_shader";
 import type { ResolvedTheme } from "../../themes";
-
-export const YOUTUBE_MUSIC_SIGN_IN_URL = "https://music.youtube.com";
+import { PreetIcon } from "../icons/PreetIcons";
+import {
+  type BrowserCookieCaptureResult,
+  type ParsedCookieEntry,
+  humanizeAuthError,
+  validateCookiePayload,
+} from "./account_model";
+import { EmbeddedAuthWebView } from "./EmbeddedAuthWebView";
+import { SecurePasteField } from "./SecurePasteField";
 
 export interface BrowserSignInViewProps {
   readonly theme: ResolvedTheme;
   readonly busy?: boolean;
-  readonly browserOpened?: boolean;
-  readonly onOpenBrowser: () => void | Promise<void>;
-  readonly onSwitchToCookieImport: () => void;
+  readonly error?: string | null;
+  readonly onOpenBrowser?: () => void;
+  readonly onCaptureSession?: () => void;
+  readonly onCaptureNativeCookies?: () => Promise<readonly ParsedCookieEntry[] | string | null>;
+  readonly onSubmitBrowserCookies: (payload: string) => void;
+  readonly onBack?: () => void;
+  readonly testID?: string;
 }
 
 export function BrowserSignInView(props: BrowserSignInViewProps) {
-  const openedLocally = signal(false);
-  const opening = signal(false);
-  const primaryHovered = signal(false);
-  const secondaryHovered = signal(false);
-
+  const showEmbedded = signal(true);
+  const manualPayload = signal("");
+  const showFallbackPaste = signal(false);
+  const captureNote = signal<string | null>(null);
   const t = props.theme;
-  const isDark = t.polarity === "dark";
-  const isBusy = () => Boolean(props.busy || opening());
-  const hasOpened = () => Boolean(props.browserOpened || openedLocally());
+  const errorText = props.error ? humanizeAuthError(props.error) : null;
+  const manualValidation = validateCookiePayload(manualPayload());
+  const hasManual = manualPayload().trim().length > 0;
+  const canSubmitManual = hasManual && manualValidation.ok && !props.busy;
 
-  const stepBg = parseColorToRgba(t.tokens.ink_active, isDark ? 0.04 : 0.03);
-  const stepBorder = parseColorToRgba(t.tokens.border, isDark ? 0.64 : 0.78);
-  const badgeBg = parseColorToRgba(t.tokens.accent_vivid, isDark ? 0.16 : 0.12);
-  const noteBg = parseColorToRgba(t.tokens.ink_active, isDark ? 0.05 : 0.035);
-  const secondaryBg = parseColorToRgba(t.tokens.ink_active, isDark ? 0.07 : 0.05);
-  const secondaryHoverBg = parseColorToRgba(t.tokens.ink_active, isDark ? 0.11 : 0.08);
-  const openedBg = parseColorToRgba(t.tokens.accent_vivid, isDark ? 0.11 : 0.08);
-  const openedBorder = parseColorToRgba(t.tokens.accent_vivid, isDark ? 0.34 : 0.28);
-
-  const handleOpenBrowser = async () => {
-    if (isBusy()) return;
-    opening.set(true);
-    try {
-      await props.onOpenBrowser();
-      openedLocally.set(true);
-    } catch {
-      openedLocally.set(false);
-    } finally {
-      opening.set(false);
-    }
+  const submitFallback = () => {
+    const clean = manualPayload().trim();
+    if (!clean || props.busy) return;
+    if (!validateCookiePayload(clean).ok) return;
+    props.onSubmitBrowserCookies(clean);
   };
 
-  const renderStepBadge = (num: string) => (
-    <View
-      style={{
-        width: 22,
-        height: 22,
-        borderRadius: 11,
-        backgroundColor: badgeBg,
-        alignItems: "center",
-        justifyContent: "center",
-        flexShrink: 0,
-        marginTop: 1,
-      }}
-    >
-      <Text
-        style={{
-          fontSize: 11,
-          fontWeight: "700",
-          color: t.tokens.accent_vivid,
-        }}
-      >
-        {num}
-      </Text>
-    </View>
-  );
+  const handleWebViewCookies = (payloadJson: string, capture: BrowserCookieCaptureResult) => {
+    if (capture.reason === "missing_http_only") {
+      captureNote.set(capture.message);
+      showFallbackPaste.set(true);
+    } else {
+      captureNote.set(null);
+    }
+    props.onSubmitBrowserCookies(payloadJson);
+  };
 
   return (
-    <View testID="browser-sign-in-view" style={{ gap: 14 }}>
-      {/* Step 1: Secure scope explanation */}
-      <View
-        style={{
-          flexDirection: "row",
-          gap: 12,
-          padding: 14,
-          borderRadius: 14,
-          borderWidth: 1,
-          borderColor: stepBorder,
-          backgroundColor: stepBg,
-        }}
-      >
-        {renderStepBadge("1")}
-        <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-          <Text
-            style={{
-              fontSize: 14,
-              fontWeight: "600",
-              color: t.tokens.ink_active,
-            }}
-          >
-            Sign in securely
-          </Text>
-          <Text
-            style={{
-              fontSize: 13,
-              lineHeight: 19,
-              color: t.tokens.ink_middle,
-            }}
-          >
-            Preet uses your session strictly for music playback and your library. Video Watch stays Anonymous only and never uses account cookies.
-          </Text>
-        </View>
-      </View>
-
-      {/* Step 2: Open default browser + calm HttpOnly explanation */}
-      <View
-        style={{
-          flexDirection: "row",
-          gap: 12,
-          padding: 14,
-          borderRadius: 14,
-          borderWidth: 1,
-          borderColor: stepBorder,
-          backgroundColor: stepBg,
-        }}
-      >
-        {renderStepBadge("2")}
-        <View style={{ flex: 1, minWidth: 0, gap: 10 }}>
-          <View style={{ gap: 4 }}>
-            <Text
-              style={{
-                fontSize: 14,
-                fontWeight: "600",
-                color: t.tokens.ink_active,
-              }}
-            >
-              Open YouTube Music in your browser
-            </Text>
-            <Text
-              style={{
-                fontSize: 12,
-                lineHeight: 18,
-                color: t.tokens.ink_middle,
-              }}
-            >
-              Opens {YOUTUBE_MUSIC_SIGN_IN_URL} in your default browser so you sign in directly with Google.
-            </Text>
-          </View>
-
+    <View testID={props.testID} style={{ gap: 12 }}>
+      <If
+        when={showEmbedded()}
+        else={
           <View
-            testID="browser-sign-in-continue"
-            role="button"
-            accessibilityLabel="Continue with Google in your default browser"
-            accessibilityState={{ disabled: isBusy(), busy: isBusy() }}
-            onPress={handleOpenBrowser}
-            onMouseEnter={() => primaryHovered.set(true)}
-            onMouseLeave={() => primaryHovered.set(false)}
-            focusVisibleStyle={{
+            style={{
+              borderRadius: 14,
               borderWidth: 1,
-              borderColor: t.tokens.focus,
-            }}
-            style={{
-              alignSelf: "flex-start",
-              borderRadius: 12,
-              backgroundColor: t.tokens.accent_vivid,
-              opacity: isBusy() ? 0.55 : primaryHovered() ? 0.92 : 1,
-              paddingLeft: 16,
-              paddingRight: 16,
-              paddingTop: 10,
-              paddingBottom: 10,
+              borderColor: t.tokens.border,
+              backgroundColor: t.tokens.elevated,
+              padding: 16,
+              gap: 12,
             }}
           >
-            <Text
-              style={{
-                fontSize: 13,
-                fontWeight: "700",
-                color: t.tokens.on_accent,
-                numberOfLines: 1,
-              }}
-            >
-              Continue with Google
-            </Text>
-          </View>
-
-          <View
-            style={{
-              borderRadius: 10,
-              backgroundColor: noteBg,
-              paddingLeft: 11,
-              paddingRight: 11,
-              paddingTop: 8,
-              paddingBottom: 8,
-            }}
-          >
-            <Text
-              style={{
-                fontSize: 12,
-                lineHeight: 17,
-                color: t.tokens.ink_distant,
-              }}
-            >
-              Because macOS and Google restrict embedded WebView HttpOnly cookies, Preet can't read your sign-in automatically. Finish by clicking Import cookies right below.
-            </Text>
-          </View>
-
-          {hasOpened() ? (
-            <View
-              testID="browser-sign-in-opened-note"
-              role="status"
-              style={{
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: openedBorder,
-                backgroundColor: openedBg,
-                paddingLeft: 11,
-                paddingRight: 11,
-                paddingTop: 8,
-                paddingBottom: 8,
-              }}
-            >
-              <Text
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+              <View
                 style={{
-                  fontSize: 12,
-                  lineHeight: 17,
-                  color: t.tokens.ink_near,
+                  width: 36,
+                  height: 36,
+                  borderRadius: 999,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: parseColorToRgba(t.tokens.accent_vivid, 0.16),
                 }}
               >
-                Browser opened. Once you're signed in, switch to Import cookies to complete setup.
-              </Text>
+                <PreetIcon name="shield" size={18} color={t.tokens.accent_vivid} />
+              </View>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={{ fontSize: 15, fontWeight: "700", color: t.tokens.ink_active }}>
+                  Sign in with Google
+                </Text>
+                <Text style={{ fontSize: 12, color: t.tokens.ink_distant }}>
+                  Embedded YouTube Music login encrypted locally with AES-256-GCM.
+                </Text>
+              </View>
             </View>
-          ) : null}
-        </View>
-      </View>
 
-      {/* Step 3: Secondary CTA to switch to Import cookies tab */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-          padding: 14,
-          borderRadius: 14,
-          borderWidth: 1,
-          borderColor: stepBorder,
-          backgroundColor: stepBg,
-        }}
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              <View
+                testID={props.testID ? `${props.testID}-open-embedded` : undefined}
+                role="button"
+                disabled={props.busy}
+                accessibilityLabel="Sign in with embedded YouTube Music browser"
+                onPress={() => {
+                  if (!props.busy) showEmbedded.set(true);
+                }}
+                hoverStyle={{ opacity: 0.92 }}
+                activeStyle={{ opacity: 0.8 }}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  paddingLeft: 14,
+                  paddingRight: 14,
+                  paddingTop: 9,
+                  paddingBottom: 9,
+                  borderRadius: 10,
+                  backgroundColor: t.tokens.accent_vivid,
+                  opacity: props.busy ? 0.6 : 1,
+                }}
+              >
+                <PreetIcon name="log_in" size={14} color={t.tokens.on_accent} />
+                <Text style={{ fontSize: 13, fontWeight: "700", color: t.tokens.on_accent }}>
+                  Sign in with Google
+                </Text>
+              </View>
+
+              <If when={!!props.onOpenBrowser}>
+                <View
+                  testID={props.testID ? `${props.testID}-open` : undefined}
+                  role="button"
+                  disabled={props.busy}
+                  accessibilityLabel="Open YouTube Music in external browser"
+                  onPress={() => {
+                    if (!props.busy) props.onOpenBrowser?.();
+                  }}
+                  hoverStyle={{ backgroundColor: parseColorToRgba(t.tokens.ink_active, 0.08) }}
+                  activeStyle={{ opacity: 0.8 }}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    paddingLeft: 12,
+                    paddingRight: 12,
+                    paddingTop: 9,
+                    paddingBottom: 9,
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    borderColor: t.tokens.border,
+                    opacity: props.busy ? 0.6 : 1,
+                  }}
+                >
+                  <PreetIcon name="external_link" size={14} color={t.tokens.ink_active} />
+                  <Text style={{ fontSize: 12, fontWeight: "600", color: t.tokens.ink_active }}>
+                    External browser
+                  </Text>
+                </View>
+              </If>
+
+              <If when={!!props.onCaptureSession}>
+                <View
+                  testID={props.testID ? `${props.testID}-capture` : undefined}
+                  role="button"
+                  disabled={props.busy}
+                  accessibilityLabel="Detect browser session cookies"
+                  onPress={() => {
+                    if (!props.busy) props.onCaptureSession?.();
+                  }}
+                  hoverStyle={{ backgroundColor: parseColorToRgba(t.tokens.accent_vivid, 0.14) }}
+                  activeStyle={{ opacity: 0.8 }}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    paddingLeft: 12,
+                    paddingRight: 12,
+                    paddingTop: 9,
+                    paddingBottom: 9,
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    borderColor: t.tokens.border,
+                    opacity: props.busy ? 0.6 : 1,
+                  }}
+                >
+                  <PreetIcon name="refresh" size={14} color={t.tokens.ink_active} />
+                  <Text style={{ fontSize: 12, fontWeight: "600", color: t.tokens.ink_active }}>
+                    {props.busy ? "Verifying…" : "Detect session"}
+                  </Text>
+                </View>
+              </If>
+            </View>
+          </View>
+        }
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
-          {renderStepBadge("3")}
-          <Text
-            style={{
-              fontSize: 13,
-              lineHeight: 18,
-              color: t.tokens.ink_middle,
-              flex: 1,
-              minWidth: 0,
-            }}
-          >
-            Ready with your cookies export?
-          </Text>
-        </View>
+        <EmbeddedAuthWebView
+          theme={t}
+          busy={props.busy}
+          onCaptureNativeCookies={props.onCaptureNativeCookies}
+          onCookiesCaptured={handleWebViewCookies}
+          onCancel={() => showEmbedded.set(false)}
+          onRequestManualFallback={() => {
+            showFallbackPaste.set(true);
+            showEmbedded.set(false);
+          }}
+          testID={props.testID ? `${props.testID}-webview` : undefined}
+        />
+      </If>
 
+      <If when={!!captureNote()}>
         <View
-          testID="browser-sign-in-import-instead"
-          role="button"
-          accessibilityLabel="Import cookies instead"
-          accessibilityState={{ disabled: isBusy() }}
-          onPress={() => {
-            if (!isBusy()) props.onSwitchToCookieImport();
-          }}
-          onMouseEnter={() => secondaryHovered.set(true)}
-          onMouseLeave={() => secondaryHovered.set(false)}
-          focusVisibleStyle={{
-            borderWidth: 1,
-            borderColor: t.tokens.focus,
-          }}
           style={{
-            borderRadius: 11,
-            borderWidth: 1,
-            borderColor: t.tokens.border,
-            backgroundColor: secondaryHovered() ? secondaryHoverBg : secondaryBg,
-            opacity: isBusy() ? 0.55 : 1,
-            paddingLeft: 14,
-            paddingRight: 14,
+            flexDirection: "row",
+            alignItems: "flex-start",
+            gap: 6,
+            paddingLeft: 10,
+            paddingRight: 10,
             paddingTop: 8,
             paddingBottom: 8,
-            flexShrink: 0,
+            borderRadius: 10,
+            borderWidth: 1,
+            borderColor: parseColorToRgba(t.tokens.status_warning, 0.35),
+            backgroundColor: parseColorToRgba(t.tokens.status_warning, 0.08),
           }}
         >
-          <Text
-            style={{
-              fontSize: 13,
-              fontWeight: "600",
-              color: t.tokens.ink_active,
-              numberOfLines: 1,
-            }}
-          >
-            Import cookies instead
+          <PreetIcon name="alert_circle" size={14} color={t.tokens.status_warning} />
+          <Text style={{ fontSize: 11, lineHeight: 16, color: t.tokens.ink_middle, flex: 1 }}>
+            {captureNote()}
           </Text>
         </View>
+      </If>
+
+      <If when={!!errorText}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <PreetIcon name="alert_circle" size={14} color={t.tokens.destructive} />
+          <Text style={{ fontSize: 12, color: t.tokens.destructive, flex: 1 }}>
+            {errorText}
+          </Text>
+        </View>
+      </If>
+
+      <View
+        style={{
+          borderRadius: 12,
+          borderWidth: 1,
+          borderColor: t.tokens.border,
+          backgroundColor: t.tokens.elevated,
+          overflow: "hidden",
+        }}
+      >
+        <View
+          testID={props.testID ? `${props.testID}-toggle-paste` : undefined}
+          role="button"
+          accessibilityLabel={
+            showFallbackPaste()
+              ? "Hide manual cookie import"
+              : "Trouble signing in? Import cookies manually"
+          }
+          onPress={() => showFallbackPaste.set(!showFallbackPaste())}
+          hoverStyle={{ backgroundColor: parseColorToRgba(t.tokens.ink_active, 0.06) }}
+          activeStyle={{ opacity: 0.8 }}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingLeft: 12,
+            paddingRight: 12,
+            paddingTop: 10,
+            paddingBottom: 10,
+          }}
+        >
+          <Text style={{ fontSize: 12, fontWeight: "600", color: t.tokens.ink_middle }}>
+            Trouble signing in? Import cookies manually
+          </Text>
+          <PreetIcon
+            name={showFallbackPaste() ? "chevron_up" : "chevron_down"}
+            size={14}
+            color={t.tokens.ink_distant}
+          />
+        </View>
+
+        <If when={showFallbackPaste()}>
+          <View
+            style={{
+              padding: 12,
+              paddingTop: 4,
+              gap: 10,
+              borderTopWidth: 1,
+              borderColor: t.tokens.border,
+            }}
+          >
+            <SecurePasteField
+              theme={t}
+              value={manualPayload()}
+              onChange={(val) => manualPayload.set(val)}
+              onSubmit={submitFallback}
+              placeholder="Paste Netscape cookies.txt, Cookie header, or JSON array"
+              disabled={props.busy}
+              testID={props.testID ? `${props.testID}-paste` : undefined}
+            />
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 8 }}>
+              <View
+                testID={props.testID ? `${props.testID}-paste-submit` : undefined}
+                role="button"
+                disabled={!canSubmitManual}
+                accessibilityLabel="Verify pasted cookies and sign in"
+                accessibilityState={{ disabled: !canSubmitManual }}
+                onPress={() => {
+                  if (canSubmitManual) submitFallback();
+                }}
+                hoverStyle={{ opacity: 0.92 }}
+                activeStyle={{ opacity: 0.8 }}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  paddingLeft: 16,
+                  paddingRight: 16,
+                  paddingTop: 9,
+                  paddingBottom: 9,
+                  borderRadius: 10,
+                  backgroundColor: t.tokens.accent_vivid,
+                  opacity: canSubmitManual ? 1 : 0.5,
+                }}
+              >
+                <PreetIcon name="log_in" size={14} color={t.tokens.on_accent} />
+                <Text style={{ fontSize: 13, fontWeight: "700", color: t.tokens.on_accent }}>
+                  {props.busy ? "Verifying…" : "Verify & Sign In"}
+                </Text>
+              </View>
+            </View>
+          </View>
+        </If>
       </View>
     </View>
   );

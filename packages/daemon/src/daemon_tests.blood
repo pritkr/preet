@@ -11,7 +11,7 @@ priv fn hello(kind: preet_contract.ClientKind, subscribe_audio_levels: bool) -> 
 }
 
 test "codec wire roundtrip and unknown field skipping" {
-    let w = std.bytes.Writer.new()
+    let w: Vec<u8> = Vec.new()
     push_u64_field(mut w, 1, 300)
     push_str_field(mut w, 2, "hello")
     push_bool_field(mut w, 3, true)
@@ -48,7 +48,7 @@ test "codec wire roundtrip and unknown field skipping" {
     assert read_fixed64(mut r)? == 0x1122334455667788
     assert r.is_empty()
 
-    let w2 = std.bytes.Writer.new()
+    let w2: Vec<u8> = Vec.new()
     push_u64_field(mut w2, 7, 42)
     push_str_field(mut w2, 2, "ok")
     let r2 = WireReader.new(w2.view_of())
@@ -624,7 +624,7 @@ test "codec frame boundary matrix 0, 1 MiB and 1 MiB + 1" {
 
 test "codec preserves spaces quotes and Devanagari UTF-8 across framing" {
     let text = "preet  \"साँवरिया\"  'दिल से रे'  two  spaces"
-    let w = std.bytes.Writer.new()
+    let w: Vec<u8> = Vec.new()
     push_str_field(mut w, 2, text)
     let wire = w.view_of()
 
@@ -765,3 +765,89 @@ test "regression: needs_resync triggers strictly on cross-epoch reconnect and re
     }
 }
 
+
+test "codec partial reads recover at every split point without trapping" {
+    let payload: [u8; 6] = [9, 8, 7, 6, 5, 4]
+    let complete = frame(payload)?
+    assert complete.len() == 10
+
+    // Every strict prefix of a valid frame is typed as truncated, never accepted.
+    for n in 1..complete.len() {
+        let prefix = complete.view_of()[0..n]
+        let kind = try {
+            let _ = unframe(prefix)?
+            preet_contract.IpcErrKind.Disconnected
+        } catch {
+            preet_contract.IpcErr { kind, .. } => kind
+        }
+        assert kind == preet_contract.IpcErrKind.MalformedFrame
+    }
+
+    let decoded = unframe(complete)?
+    assert decoded.consumed == complete.len()
+    assert decoded.payload.len() == 6
+    assert decoded.payload[0] == 9
+    assert decoded.payload[5] == 4
+
+    // Two frames back-to-back: consuming frame one resumes cleanly at frame two.
+    let second = frame([1, 2, 3, 4])?
+    let stream: Vec<u8> = Vec.with_capacity(complete.len() + second.len())
+    stream.push_bytes(complete)
+    stream.push_bytes(second)
+    let first_frame = unframe(stream.view_of())?
+    assert first_frame.consumed == 10
+    let rest = stream.view_of()[first_frame.consumed..]
+    let second_frame = unframe(rest)?
+    assert second_frame.consumed == 8
+    assert second_frame.payload.len() == 4
+    assert second_frame.payload[0] == 1
+    assert second_frame.payload[3] == 4
+
+    // Partial trailing bytes after a complete frame still fail typed.
+    let partial: Vec<u8> = Vec.new()
+    partial.push_bytes(stream.view_of()[0..12])
+    let first_only = unframe(partial.view_of())?
+    assert first_only.consumed == 10
+    let trailing = partial.view_of()[10..12]
+    let trailing_kind = try {
+        let _ = unframe(trailing)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert trailing_kind == preet_contract.IpcErrKind.MalformedFrame
+}
+
+test "codec oversize rejection precedence over truncation" {
+    // Oversized declared length with zero payload bytes present.
+    let declared_over: Vec<u8> = Vec.with_capacity(4 + 3)
+    declared_over.push_bytes([1, 0, 16, 0])
+    declared_over.push_bytes([0xAA, 0xBB, 0xCC])
+    let kind = try {
+        let _ = unframe(declared_over.view_of())?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert kind == preet_contract.IpcErrKind.FrameTooLarge
+
+    // 0xFFFFFFFF length never wraps and is rejected as too large.
+    let all_ones: [u8; 4] = [255, 255, 255, 255]
+    let ones_kind = try {
+        let _ = unframe(all_ones)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert ones_kind == preet_contract.IpcErrKind.FrameTooLarge
+
+    // Maximum header with no body is truncated (MalformedFrame), not FrameTooLarge.
+    let max_header: [u8; 4] = [0, 0, 16, 0]
+    let max_kind = try {
+        let _ = unframe(max_header)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert max_kind == preet_contract.IpcErrKind.MalformedFrame
+}

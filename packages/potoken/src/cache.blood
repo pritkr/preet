@@ -169,6 +169,8 @@ pub fn get_or_mint(mut cache: PoTokenCache, key: PoKey, now_ms: u64) -> str need
     }
     if minted.expires_ms > now_ms {
         insert(mut cache, move clone_key(key), token, minted.expires_ms)
+    } else {
+        let _ = invalidate_it(mut cache, key)
     }
     token
 }

@@ -9,6 +9,7 @@ pub const STACK_PREPROCESS_BYTES: u64 = 1_048_576
 pub const WATCHDOG_MS: u32 = 250
 pub const PREPROCESS_WATCHDOG_MS: u32 = 3_000
 pub const IDLE_TEARDOWN_MS: u32 = 20_000
+pub const HEAP_PREPROCESS_MAX_BYTES: u64 = 268_435_456
 pub const SHA256_HEX_LEN: u64 = 64
 
 pub struct SolverManifest {
@@ -99,10 +100,22 @@ pub fn validate_manifest(m: SolverManifest) -> () fails { preet_contract.SolverE
             message: "invalid solver heap bounds",
         }
     }
+    if m.heap_preprocess_bytes > HEAP_PREPROCESS_MAX_BYTES {
+        fail preet_contract.SolverErr {
+            kind: .ManifestInvalid,
+            message: "solver heap preprocess ceiling exceeded",
+        }
+    }
     if m.watchdog_ms == 0 || m.idle_teardown_ms == 0 {
         fail preet_contract.SolverErr {
             kind: .ManifestInvalid,
             message: "invalid solver timeout bounds",
+        }
+    }
+    if m.watchdog_ms > PREPROCESS_WATCHDOG_MS {
+        fail preet_contract.SolverErr {
+            kind: .ManifestInvalid,
+            message: "solver watchdog ceiling exceeded",
         }
     }
     if !sha256_hex_eq_ct(m.sha256, m.sha256) {
@@ -280,6 +293,9 @@ pub fn eval_via_quickjs_shim(
     is_preprocess: bool,
     now_ms: u64,
 ) -> str needs { QuickJsC } fails { preet_contract.SolverErr } {
+    if bundle_js.is_empty() || request_json.is_empty() {
+        fail status_to_solver_err(7)
+    }
     let vm_opt: Option<std.ffi.MutPtr<u8>> = .None
     let rc_create = QuickJsC.create_default(mut vm_opt)
     if rc_create != 0 {
@@ -313,6 +329,9 @@ pub fn eval_via_quickjs_shim(
         fail status_to_solver_err(rc_eval)
     }
     let n = out_len.to_u64()
+    if n > 65536u64 {
+        fail status_to_solver_err(5)
+    }
     try {
         std.text.from_utf8_slice(out_buf.view_of()[0..n])?
     } catch {
@@ -375,4 +394,82 @@ test "QuickJsC two-phase budgets switch between steady and preprocess and tear d
         assert QuickJsC.idle_tick(vm, 21_000u64) == 1
         assert QuickJsC.is_active(vm) == 0
     }
+}
+
+test "eval_via_quickjs_shim rejects empty bundle or request without trapping" {
+    provide { QuickJsC } {
+        let empty_bundle = try {
+            let _ = eval_via_quickjs_shim("", "{}", false, 1000u64)?
+            false
+        } catch {
+            preet_contract.SolverErr { kind, .. } => kind == .VmFailed
+        }
+        assert empty_bundle
+
+        let empty_request = try {
+            let _ = eval_via_quickjs_shim("function jsc(x){return x;}", "", false, 1000u64)?
+            false
+        } catch {
+            preet_contract.SolverErr { kind, .. } => kind == .VmFailed
+        }
+        assert empty_request
+    }
+}
+
+test "QuickJsC.set_phase rejects invalid phase values without mutating budgets" {
+    provide { QuickJsC } {
+        let vm_opt: Option<std.ffi.MutPtr<u8>> = .None
+        assert QuickJsC.create_default(mut vm_opt) == 0
+        let .Some(vm) = vm_opt else {
+            assert false
+            return
+        }
+        defer { QuickJsC.destroy(vm) }
+
+        assert QuickJsC.set_phase(vm, 1) == 0
+        assert QuickJsC.set_phase(vm, 0) == 0
+        assert QuickJsC.set_phase(vm, 2) == 7
+        assert QuickJsC.set_phase(vm, -1) == 7
+        assert QuickJsC.get_heap_limit(vm).to_u64() == HEAP_STEADY_BYTES
+        assert QuickJsC.get_watchdog_ms(vm) == WATCHDOG_MS
+    }
+}
+
+test "validate_manifest rejects budgets above upper bounds" {
+    let good_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let bad_heap = try {
+        validate_manifest(SolverManifest {
+            schema_version: 1,
+            bundle_name: "yt.solver.lib.min.js",
+            version: "0.1.0",
+            sha256: good_sha.clone(),
+            min_app_version: "0.1.0",
+            heap_steady_bytes: HEAP_STEADY_BYTES,
+            heap_preprocess_bytes: HEAP_PREPROCESS_MAX_BYTES + 1u64,
+            watchdog_ms: WATCHDOG_MS,
+            idle_teardown_ms: IDLE_TEARDOWN_MS,
+        })?
+        false
+    } catch {
+        preet_contract.SolverErr { kind, .. } => kind == .ManifestInvalid
+    }
+    assert bad_heap
+
+    let bad_watchdog = try {
+        validate_manifest(SolverManifest {
+            schema_version: 1,
+            bundle_name: "yt.solver.lib.min.js",
+            version: "0.1.0",
+            sha256: good_sha,
+            min_app_version: "0.1.0",
+            heap_steady_bytes: HEAP_STEADY_BYTES,
+            heap_preprocess_bytes: HEAP_PREPROCESS_BYTES,
+            watchdog_ms: PREPROCESS_WATCHDOG_MS + 1u32,
+            idle_teardown_ms: IDLE_TEARDOWN_MS,
+        })?
+        false
+    } catch {
+        preet_contract.SolverErr { kind, .. } => kind == .ManifestInvalid
+    }
+    assert bad_watchdog
 }

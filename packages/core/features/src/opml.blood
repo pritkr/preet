@@ -195,6 +195,13 @@ pub fn parse_opml_preview_checked(xml: str) -> ImportPreview fails { preet_contr
             NotFound { .. } => break,
         }
         let rest = trimmed[next_open..n]
+        if rest.starts_with("<!--") {
+            let comment_end = trimmed.find_from("-->", next_open + 4) catch {
+                NotFound { .. } => fail parse_err("opml", "unterminated XML comment"),
+            }
+            pos = comment_end + 3
+            continue
+        }
         if rest.starts_with(close_needle) {
             let after = next_open + close_needle.len()
             if after < n && (is_xml_space(trimmed.byte(after)) || trimmed.byte(after) == 62) {
@@ -317,32 +324,51 @@ priv fn find_tag_end(xml: str, start: u64) -> u64 fails { preet_contract.ParseEr
 priv fn extract_attr_strict(tag: str, name: str) -> Option<str> fails { preet_contract.ParseErr } {
     let needle = "${name}="
     let n = tag.len()
-    let search: u64 = 0
-    while search < n {
-        let idx = tag.find_from(needle, search) catch {
-            NotFound { .. } => return .None,
-        }
-        let boundary_ok = idx == 0 || is_xml_space(tag.byte(idx - 1)) || tag.byte(idx - 1) == 60
-        if !boundary_ok {
-            search = idx + needle.len()
+    let needle_len = needle.len()
+    let i: u64 = 0
+    while i < n {
+        let b = tag.byte(i)
+        if b == 34 || b == 39 {
+            // Skip quoted attribute values so attribute-like text inside them never matches.
+            i = i + 1
+            while i < n && tag.byte(i) != b {
+                i = i + 1
+            }
+            if i >= n {
+                break
+            }
+            i = i + 1
             continue
         }
-        let value_start = idx + needle.len()
-        if value_start >= n {
-            fail parse_err(name, "missing attribute value")
+        let boundary_ok = i == 0 || is_xml_space(tag.byte(i - 1)) || tag.byte(i - 1) == 60
+        if boundary_ok && i + needle_len <= n {
+            let matched = for j in 0..needle_len {
+                if tag.byte(i + j) != needle.byte(j) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                let value_start = i + needle_len
+                if value_start >= n {
+                    fail parse_err(name, "missing attribute value")
+                }
+                let quote = tag.byte(value_start)
+                if quote != 34 && quote != 39 {
+                    fail parse_err(name, "attribute value must be quoted")
+                }
+                let end = value_start + 1
+                while end < n && tag.byte(end) != quote {
+                    end = end + 1
+                }
+                if end >= n {
+                    fail parse_err(name, "unterminated attribute quote")
+                }
+                return .Some(tag[value_start + 1..end].trim())
+            }
         }
-        let quote = tag.byte(value_start)
-        if quote != 34 && quote != 39 {
-            fail parse_err(name, "attribute value must be quoted")
-        }
-        let end = value_start + 1
-        while end < n && tag.byte(end) != quote {
-            end = end + 1
-        }
-        if end >= n {
-            fail parse_err(name, "unterminated attribute quote")
-        }
-        return .Some(tag[value_start + 1..end].trim())
+        i = i + 1
     }
     .None
 }
@@ -584,6 +610,10 @@ pub fn commit_import_plan(
     let recomputed = compute_plan_hash(plan.format, plan.entries.view_of())
     if recomputed != plan.plan_hash {
         fail parse_err("plan_hash", "import plan mutated after preview")
+    }
+    let derived_plan_id = "plan-${import_source_kind_tag(plan.format)}-${recomputed[0..16]}"
+    if plan.import_plan_id != derived_plan_id {
+        fail parse_err("import_plan_id", "import plan id does not match plan hash")
     }
 
     let seen: std.Set<str> = std.Set.new()

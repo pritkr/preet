@@ -573,3 +573,303 @@ test "audit: empty names, duplicate entries, remove missing, huge index, and Dev
     assert(huge_to)
 }
 
+
+test "move_item produces a permutation for every index pair and preserves metadata" {
+    let items: Vec<PlaylistItem> = [
+        mk_item("t0", "Title 0", "Artist 0", "Album 0", 100),
+        mk_item("t1", "Title 1", "Artist 1", "Album 1", 200),
+        mk_item("t2", "Title 2", "Artist 2", "Album 2", 300),
+        mk_item("t3", "Title 3", "Artist 3", "Album 3", 400),
+        mk_item("t4", "Title 4", "Artist 4", "Album 4", 500),
+    ]
+    let n = items.len()
+    for from in 0..n {
+        for to in 0..n {
+            let moved = move_item(items, from, to) catch {
+                preet_contract.ParseErr { .. } => []
+            }
+            assert(moved.len() == n)
+            assert(moved[to].track_id == items[from].track_id)
+            assert(moved[to].title == items[from].title)
+            assert(moved[to].artist == items[from].artist)
+            assert(moved[to].album == items[from].album)
+            assert(moved[to].duration_ms == items[from].duration_ms)
+            let seen = Set.new<str>()
+            for item in moved {
+                assert(seen.insert(item.track_id.clone()))
+            }
+            // Source list is never mutated.
+            assert(items[0].track_id == "t0")
+            assert(items[4].track_id == "t4")
+        }
+    }
+
+    // Adjacent moves shift neighbors exactly one slot in each direction.
+    let forward = move_item(items, 1, 2) catch {
+        preet_contract.ParseErr { .. } => []
+    }
+    assert(forward.len() == 5)
+    assert(forward[0].track_id == "t0")
+    assert(forward[1].track_id == "t2")
+    assert(forward[2].track_id == "t1")
+    assert(forward[3].track_id == "t3")
+    assert(forward[4].track_id == "t4")
+
+    let backward = move_item(items, 3, 2) catch {
+        preet_contract.ParseErr { .. } => []
+    }
+    assert(backward.len() == 5)
+    assert(backward[0].track_id == "t0")
+    assert(backward[1].track_id == "t1")
+    assert(backward[2].track_id == "t3")
+    assert(backward[3].track_id == "t2")
+    assert(backward[4].track_id == "t4")
+}
+
+test "remove_by_track_id removes every duplicate and leaves unrelated rows intact" {
+    let items: Vec<PlaylistItem> = [
+        mk_item("dup", "D1", "A", "B", 1),
+        mk_item("keep", "K", "A", "B", 2),
+        mk_item("dup", "D2", "A", "B", 3),
+        mk_item("गाना", "गाना", "A", "B", 4),
+        mk_item("dup", "D3", "A", "B", 5),
+    ]
+    let removed = remove_by_track_id(items, "dup")
+    assert(removed.len() == 2)
+    assert(removed[0].track_id == "keep")
+    assert(removed[0].title == "K")
+    assert(removed[1].track_id == "गाना")
+    assert(removed[1].title == "गाना")
+    // Source input is unchanged.
+    assert(items.len() == 5)
+
+    let empty: Vec<PlaylistItem> = []
+    assert(remove_by_track_id(empty, "any").len() == 0)
+
+    let single: Vec<PlaylistItem> = [mk_item("only", "Only", "A", "B", 1)]
+    assert(remove_by_track_id(single, "only").len() == 0)
+    assert(remove_by_track_id(single, "").len() == 1)
+    assert(remove_by_track_id(single, "ONLY").len() == 1)
+}
+
+test "filter_by_query matches all fields in order and keeps ASCII-only case folding" {
+    let items: Vec<PlaylistItem> = [
+        mk_item("1", "Monsoon Raga", "Ravi Shankar", "Rain", 1),
+        mk_item("2", "Evening Raga", "Anoushka Shankar", "Raga Live", 2),
+        mk_item("3", "Café Éclair", "Édith", "Paris", 3),
+        mk_item("4", "café éclair", "édith", "paris", 4),
+    ]
+    let raga = filter_by_query(items, "RAGA")
+    assert(raga.len() == 2)
+    assert(raga[0].track_id == "1")
+    assert(raga[1].track_id == "2")
+
+    let accent_upper = filter_by_query(items, "ÉCLAIR")
+    assert(accent_upper.len() == 1)
+    assert(accent_upper[0].track_id == "3")
+
+    let accent_lower = filter_by_query(items, "éclair")
+    assert(accent_lower.len() == 1)
+    assert(accent_lower[0].track_id == "4")
+
+    let both = filter_by_query(items, "caF")
+    assert(both.len() == 2)
+    assert(both[0].track_id == "3")
+    assert(both[1].track_id == "4")
+
+    let none = filter_by_query(items, "  zzz  ")
+    assert(none.len() == 0)
+}
+
+test "validate_playlist_name counts Unicode scalars for multibyte text" {
+    let dev_128 = ""
+    for _i in 0..128 {
+        dev_128.push("ग")
+    }
+    let ok_128 = validate_playlist_name(dev_128) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            ""
+        },
+    }
+    assert(ok_128 == dev_128)
+    assert(ok_128.len() > 128)
+
+    let dev_129 = "${dev_128}ग"
+    let rejected_129 = try {
+        let _ = validate_playlist_name(dev_129)?
+        false
+    } catch {
+        preet_contract.ParseErr { field, .. } => field == "name",
+    }
+    assert(rejected_129)
+
+    let emoji = validate_playlist_name("  🎵🎶  ") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            ""
+        },
+    }
+    assert(emoji == "🎵🎶")
+
+    let interior = validate_playlist_name("  A\tB  ") catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            ""
+        },
+    }
+    assert(interior == "A\tB")
+}
+
+test "move_item inverse restores the original and preserves duration sum" {
+    let items: Vec<PlaylistItem> = [
+        mk_item("t0", "Title 0", "Artist 0", "Album 0", 100),
+        mk_item("t1", "Title 1", "Artist 1", "Album 1", 200),
+        mk_item("t2", "Title 2", "Artist 2", "Album 2", 300),
+        mk_item("t3", "Title 3", "Artist 3", "Album 3", 400),
+    ]
+    let n = items.len()
+    let original_duration = total_duration_ms(items)
+    for from in 0..n {
+        for to in 0..n {
+            let moved: Vec<PlaylistItem> = move_item(items, from, to) catch {
+                preet_contract.ParseErr { .. } => {
+                    assert(false)
+                    []
+                },
+            }
+            assert(moved.len() == n)
+            assert(total_duration_ms(moved.view_of()) == original_duration)
+            let restored: Vec<PlaylistItem> = move_item(moved.view_of(), to, from) catch {
+                preet_contract.ParseErr { .. } => {
+                    assert(false)
+                    []
+                },
+            }
+            assert(restored.len() == n)
+            assert(total_duration_ms(restored.view_of()) == original_duration)
+            for i in 0..n {
+                assert(restored[i].track_id == items[i].track_id)
+                assert(restored[i].title == items[i].title)
+                assert(restored[i].artist == items[i].artist)
+                assert(restored[i].album == items[i].album)
+                assert(restored[i].duration_ms == items[i].duration_ms)
+            }
+            if (from == to) {
+                for i in 0..n {
+                    assert(moved[i].track_id == items[i].track_id)
+                    assert(moved[i].duration_ms == items[i].duration_ms)
+                }
+            }
+        }
+    }
+}
+
+test "move_item is positional with duplicate track_ids and feeds dedupe deterministically" {
+    let items: Vec<PlaylistItem> = [
+        mk_item("d", "D1", "A", "B", 10),
+        mk_item("x", "X1", "A", "B", 20),
+        mk_item("d", "D2", "A", "B", 30),
+        mk_item("y", "Y1", "A", "B", 40),
+        mk_item("x", "X2", "A", "B", 50),
+    ]
+    // Moving the first "d" past the second makes D2 the first-seen "d".
+    let moved: Vec<PlaylistItem> = move_item(items, 0, 3) catch {
+        preet_contract.ParseErr { .. } => {
+            assert(false)
+            []
+        },
+    }
+    assert(moved.len() == 5)
+    assert(moved[0].track_id == "x")
+    assert(moved[0].title == "X1")
+    assert(moved[1].track_id == "d")
+    assert(moved[1].title == "D2")
+    assert(moved[2].track_id == "y")
+    assert(moved[2].title == "Y1")
+    assert(moved[3].track_id == "d")
+    assert(moved[3].title == "D1")
+    assert(moved[4].track_id == "x")
+    assert(moved[4].title == "X2")
+    assert(total_duration_ms(moved.view_of()) == 150)
+    // Source is untouched.
+    assert(items[0].title == "D1")
+    assert(items[2].title == "D2")
+
+    let deduped = dedupe_by_track_id(moved.view_of())
+    assert(deduped.len() == 3)
+    assert(deduped[0].track_id == "x")
+    assert(deduped[0].title == "X1")
+    assert(deduped[1].track_id == "d")
+    assert(deduped[1].title == "D2")
+    assert(deduped[2].track_id == "y")
+    assert(deduped[2].title == "Y1")
+    assert(total_duration_ms(deduped.view_of()) == 20 + 30 + 40)
+
+    // Moving a unique row does not change dedupe membership or order of survivors.
+    let moved_unique: Vec<PlaylistItem> = move_item(deduped.view_of(), 2, 0) catch {
+        preet_contract.ParseErr { .. } => []
+    }
+    assert(moved_unique.len() == 3)
+    assert(moved_unique[0].track_id == "y")
+    assert(moved_unique[1].track_id == "x")
+    assert(moved_unique[2].track_id == "d")
+    let rededuped = dedupe_by_track_id(moved_unique.view_of())
+    assert(rededuped.len() == 3)
+    assert(rededuped[0].track_id == "y")
+    assert(rededuped[1].track_id == "x")
+    assert(rededuped[2].track_id == "d")
+}
+
+test "dedupe keeps first occurrence across scattered duplicates including empty ids" {
+    let items: Vec<PlaylistItem> = [
+        mk_item("", "Empty 1", "A", "B", 1),
+        mk_item("k1", "Keep 1", "A", "B", 2),
+        mk_item("k2", "Keep 2", "A", "B", 4),
+        mk_item("", "Empty 2", "C", "D", 8),
+        mk_item("k1", "Dup 1", "C", "D", 16),
+        mk_item("k1", "Dup 2", "C", "D", 32),
+        mk_item("", "Empty 3", "C", "D", 64),
+        mk_item("k3", "Keep 3", "A", "B", 128),
+        mk_item("k2", "Dup 2", "C", "D", 256),
+    ]
+    let deduped = dedupe_by_track_id(items)
+    assert(deduped.len() == 4)
+    assert(deduped[0].track_id == "")
+    assert(deduped[0].title == "Empty 1")
+    assert(deduped[0].duration_ms == 1)
+    assert(deduped[1].track_id == "k1")
+    assert(deduped[1].title == "Keep 1")
+    assert(deduped[2].track_id == "k2")
+    assert(deduped[2].title == "Keep 2")
+    assert(deduped[3].track_id == "k3")
+    assert(deduped[3].title == "Keep 3")
+    // Only surviving durations count: 1 + 2 + 4 + 128.
+    assert(total_duration_ms(deduped.view_of()) == 135)
+    assert(items.len() == 9)
+
+    // Removing a track id after dedupe preserves the remaining order, and
+    // deduping a deduped list after removal is a stable no-op.
+    let without_k2 = remove_by_track_id(deduped.view_of(), "k2")
+    assert(without_k2.len() == 3)
+    assert(without_k2[0].track_id == "")
+    assert(without_k2[1].track_id == "k1")
+    assert(without_k2[2].track_id == "k3")
+    let again = dedupe_by_track_id(without_k2.view_of())
+    assert(again.len() == 3)
+    assert(again[0].track_id == "")
+    assert(again[1].track_id == "k1")
+    assert(again[2].track_id == "k3")
+    assert(total_duration_ms(again.view_of()) == 131)
+
+    // Removing a duplicated id eliminates all copies at once.
+    let without_k1 = remove_by_track_id(items, "k1")
+    assert(without_k1.len() == 6)
+    assert(without_k1[0].title == "Empty 1")
+    assert(without_k1[1].title == "Keep 2")
+    assert(without_k1[2].title == "Empty 2")
+    assert(without_k1[3].title == "Empty 3")
+    assert(without_k1[4].title == "Keep 3")
+    assert(without_k1[5].title == "Dup 2")
+    assert(dedupe_by_track_id(without_k1.view_of()).len() == 3)
+}

@@ -791,6 +791,150 @@ test "TuiViewport and TuiSession live loop enforce 80x24/120x38 bounds, artwork 
     assert !t5.ansi_output.contains("SESSIONSECRET_999")
     assert t5.ansi_output.contains("Cookie: [REDACTED]")
 }
+test "volume readout spans 0-200% boost range with clamping and mute" {
+    assert MIN_VOLUME_PCT == 0
+    assert MAX_VOLUME_PCT == 200
+    assert UNITY_VOLUME_PCT == 100
+    assert clamp_volume_pct(0) == 0
+    assert clamp_volume_pct(100) == 100
+    assert clamp_volume_pct(200) == 200
+    assert clamp_volume_pct(201) == 200
+    assert clamp_volume_pct(999) == 200
+
+    assert format_volume_readout(0, false) == "0%"
+    assert format_volume_readout(100, false) == "100%"
+    assert format_volume_readout(101, false) == "101% boost"
+    assert format_volume_readout(150, false) == "150% boost"
+    assert format_volume_readout(200, false) == "200% boost"
+    assert format_volume_readout(999, false) == "200% boost"
+    assert format_volume_readout(150, true) == "Muted"
+    assert format_volume_readout(0, true) == "Muted"
+
+    assert !is_volume_boosted(0)
+    assert !is_volume_boosted(100)
+    assert is_volume_boosted(101)
+    assert is_volume_boosted(200)
+    assert is_volume_boosted(999)
+}
+
+test "sleep timer indicator formats m:ss, h:mm:ss and end of track safely" {
+    assert format_sleep_timer_remaining(0, false) == ""
+    assert format_sleep_timer_remaining(1, false) == "0:01"
+    assert format_sleep_timer_remaining(1000, false) == "0:01"
+    assert format_sleep_timer_remaining(1001, false) == "0:02"
+    assert format_sleep_timer_remaining(59000, false) == "0:59"
+    assert format_sleep_timer_remaining(60000, false) == "1:00"
+    assert format_sleep_timer_remaining(90000, false) == "1:30"
+    assert format_sleep_timer_remaining(3599000, false) == "59:59"
+    assert format_sleep_timer_remaining(3600000, false) == "1:00:00"
+    assert format_sleep_timer_remaining(3661000, false) == "1:01:01"
+    assert format_sleep_timer_remaining(0, true) == "End of track"
+    assert format_sleep_timer_remaining(5000, true) == "End of track"
+
+    assert format_sleep_timer_indicator(0, false) == ""
+    assert format_sleep_timer_indicator(125000, false) == "sleep timer: 2:05"
+    assert format_sleep_timer_indicator(0, true) == "sleep timer: End of track"
+    assert !format_sleep_timer_remaining(std.u64.MAX, false).is_empty()
+    assert format_sleep_timer_indicator(std.u64.MAX, false).starts_with("sleep timer: ")
+}
+
+test "TUI session renders volume boost readout and sleep timer indicator with bounds" {
+    let ramp = preet_contract.SchemeRamp {
+        foundation: preet_contract.Rgb { r: 16, g: 18, b: 22 },
+        ambient_primary: preet_contract.Rgb { r: 24, g: 26, b: 32 },
+        ambient_secondary: preet_contract.Rgb { r: 34, g: 38, b: 46 },
+        active_ink: preet_contract.Rgb { r: 245, g: 246, b: 250 },
+    }
+    let ink = preet_contract.InkRamp {
+        active: preet_contract.Rgb { r: 245, g: 246, b: 250 },
+        near: preet_contract.Rgb { r: 210, g: 214, b: 224 },
+        middle: preet_contract.Rgb { r: 170, g: 176, b: 190 },
+        distant: preet_contract.Rgb { r: 138, g: 144, b: 158 },
+    }
+    let seeds = preet_contract.AmbientSeeds {
+        top_left: preet_contract.Rgb { r: 24, g: 26, b: 32 },
+        top_right: preet_contract.Rgb { r: 34, g: 38, b: 46 },
+        bottom_left: preet_contract.Rgb { r: 16, g: 18, b: 22 },
+        bottom_right: preet_contract.Rgb { r: 48, g: 54, b: 64 },
+    }
+    let palette = preet_contract.SchemePalette {
+        ramp,
+        ink,
+        accent_vivid: preet_contract.Rgb { r: 214, g: 96, b: 72 },
+        on_accent: preet_contract.Rgb { r: 16, g: 18, b: 22 },
+        focus: preet_contract.Rgb { r: 240, g: 196, b: 120 },
+        surface: preet_contract.Rgb { r: 22, g: 24, b: 30 },
+        elevated: preet_contract.Rgb { r: 30, g: 34, b: 42 },
+        kawarp_seeds: seeds,
+        dim_factor: 0.25,
+        reading_luma_bound: 0.12,
+    }
+    let cursor = preet_contract.LyricCursor {
+        document_revision: 1,
+        media_generation: 1,
+        discontinuity_id: 0,
+        anchor_line: 0,
+        active_line: 0,
+        active_word: 0,
+        lit_words: 1,
+        line_progress: 0.2,
+        position_ms: 500,
+    }
+
+    let s0 = TuiSession.new(3, 120, 38)
+    let t0 = tui_session_render_frame(move s0, palette, ["दिल", "से"], cursor, 100)
+    assert t0.ansi_output.contains("volume 100%")
+    assert !t0.ansi_output.contains("sleep timer")
+    assert t0.ansi_output.contains("[दिल] से")
+
+    let s1 = tui_session_set_volume(move t0.session, 150, false)
+    let s2 = tui_session_set_sleep_timer(move s1, 125_000, false)
+    let t1 = tui_session_render_frame(move s2, palette, ["दिल", "से"], cursor, 200)
+    assert t1.ansi_output.contains("volume 150% boost")
+    assert t1.ansi_output.contains("sleep timer: 2:05")
+    assert t1.ansi_output.contains("[दिल] से")
+
+    // Volume/sleep state survives key routing and log pushes.
+    let (s3, _, _) = tui_session_step(move t1.session, "j", 300)
+    let s4 = tui_session_push_log(move s3, "Cookie: SID=SECRET")
+    let t2 = tui_session_render_frame(move s4, palette, ["दिल", "से"], cursor, 400)
+    assert t2.ansi_output.contains("volume 150% boost")
+    assert t2.ansi_output.contains("sleep timer: 2:05")
+    assert t2.ansi_output.contains("[दिल] से")
+    assert !t2.ansi_output.contains("SECRET")
+
+    let s5 = tui_session_set_volume(move t2.session, 999, false)
+    assert s5.volume_pct == 200
+    let s6 = tui_session_set_sleep_timer(move s5, 0, true)
+    let t3 = tui_session_render_frame(move s6, palette, ["दिल", "से"], cursor, 500)
+    assert t3.ansi_output.contains("volume 200% boost")
+    assert t3.ansi_output.contains("sleep timer: End of track")
+
+    let s7 = tui_session_set_volume(move t3.session, 80, true)
+    let t4 = tui_session_render_frame(move s7, palette, ["दिल", "से"], cursor, 600)
+    assert t4.ansi_output.contains("volume Muted")
+    assert !t4.ansi_output.contains("volume 80%")
+
+    let frame = TuiFrame {
+        pane: .NowPlaying,
+        surface: .Elevated,
+        ink: .Active,
+        selected: 0,
+        queue_len: 1,
+        paused: false,
+        lyric_line: "दिल से",
+        volume_pct: 200,
+        muted: false,
+        sleep_timer_remaining_ms: 90_000,
+        sleep_timer_end_of_track: false,
+    }
+    assert format_ansi_frame(frame, palette, 0) == ""
+    let narrow = format_ansi_frame(frame, palette, 12)
+    assert narrow.contains("volume 200%")
+    let standard = format_ansi_frame(frame, palette, 120)
+    assert standard.contains("volume 200% boost")
+    assert standard.contains("sleep timer: 1:30")
+}
 
 
 

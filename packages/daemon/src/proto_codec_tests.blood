@@ -118,16 +118,100 @@ test "proto_codec rejects malformed/truncated frames with typed IpcErr and skips
     assert bad_ev_err
 
     // Forward-compatibility: unknown field 99 is skipped cleanly
-    let w = std.bytes.Writer.new()
+    let w: Vec<u8> = Vec.new()
     push_u64_field(mut w, 1, 7u64)
     push_u64_field(mut w, 2, 11u64)
     push_str_field(mut w, 99, "future-extension")
     push_u64_field(mut w, 14, 55u64)
-    let fwd = decode_event_envelope(std.bytes.Writer.into_vec(move w).view_of())?
+    let fwd = decode_event_envelope(w.view_of())?
     assert fwd.epoch == 7u64
     assert fwd.seq == 11u64
     match fwd.event {
         .LyricsChanged { lyrics_rev } => assert lyrics_rev == 55u64,
         _ => assert false,
     }
+}
+
+test "proto_codec rejects oversize frames with typed FrameTooLarge before decoding" {
+    // Frame payload at the 1 MiB boundary is accepted; one byte more is rejected.
+    let at_limit: [u8; 4] = [0, 0, 16, 0] // 1,048,576 LE header only
+    let at_limit_kind = try {
+        let _ = unframe(at_limit)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    // Header is legal but the body is missing, so this is truncation, not oversize.
+    assert at_limit_kind == preet_contract.IpcErrKind.MalformedFrame
+
+    let over_limit: [u8; 4] = [1, 0, 16, 0] // 1,048,577 LE
+    let over_limit_kind = try {
+        let _ = unframe(over_limit)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert over_limit_kind == preet_contract.IpcErrKind.FrameTooLarge
+
+    // oversized declaration wins over truncation even with partial body present
+    let over_with_body: Vec<u8> = Vec.with_capacity(7)
+    over_with_body.push_bytes(over_limit)
+    over_with_body.push_bytes([1, 2, 3])
+    let over_body_kind = try {
+        let _ = unframe(over_with_body.view_of())?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert over_body_kind == preet_contract.IpcErrKind.FrameTooLarge
+
+    // All-ones u32 length must not overflow the u64 comparison.
+    let max_u32: [u8; 4] = [255, 255, 255, 255]
+    let max_u32_kind = try {
+        let _ = unframe(max_u32)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert max_u32_kind == preet_contract.IpcErrKind.FrameTooLarge
+
+    // Encoding rejects oversize payloads before allocating a header.
+    let huge_payload: Vec<u8> = Vec.filled(MAX_CONTROL_FRAME_BYTES + 1, 0)
+    let enc_kind = try {
+        let _ = frame(huge_payload)?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert enc_kind == preet_contract.IpcErrKind.FrameTooLarge
+}
+
+test "proto_codec truncated nested length-delimited fields fail without trap" {
+    // EventEnvelope with event oneof declared length longer than available bytes.
+    let w: Vec<u8> = Vec.new()
+    push_u64_field(mut w, 1, 4u64)
+    push_u64_field(mut w, 2, 9u64)
+    push_tag(mut w, 3, WireType.LengthDelimited)
+    push_varint(mut w, 64u64) // claims 64 bytes, supplies only 2
+    w.push_bytes([0x08, 0x01])
+    let nested_kind = try {
+        let _ = decode_event_envelope(w.view_of())?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert nested_kind == preet_contract.IpcErrKind.MalformedFrame
+
+    // CommandEnvelope with truncated string payload in HelloRequest-less command.
+    let c: Vec<u8> = Vec.new()
+    push_u64_field(mut c, 1, 5u64)
+    push_tag(mut c, 2, WireType.LengthDelimited)
+    push_varint(mut c, 128u64) // claims 128 bytes, supplies 0
+    let cmd_kind = try {
+        let _ = decode_command_envelope(c.view_of())?
+        preet_contract.IpcErrKind.Disconnected
+    } catch {
+        preet_contract.IpcErr { kind, .. } => kind
+    }
+    assert cmd_kind == preet_contract.IpcErrKind.MalformedFrame
 }

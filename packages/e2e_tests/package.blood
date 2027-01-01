@@ -9,6 +9,7 @@ Package {
         Dep { name: "preet_storage_live", source: .Path { path: "../core/storage_live" } }
         Dep { name: "preet_settings", source: .Path { path: "../core/settings" } }
         Dep { name: "preet_theme", source: .Path { path: "../core/theme" } }
+        Dep { name: "preet_theme_store", source: .Path { path: "../core/theme_store" } }
         Dep { name: "preet_queue", source: .Path { path: "../core/queue" } }
         Dep { name: "preet_playlist_ops", source: .Path { path: "../core/playlist_ops" } }
         Dep { name: "preet_audio_policy", source: .Path { path: "../core/audio_policy" } }
@@ -16,9 +17,11 @@ Package {
         Dep { name: "preet_features", source: .Path { path: "../core/features" } }
         Dep { name: "preet_sync_state", source: .Path { path: "../core/sync_state" } }
         Dep { name: "preet_innertube", source: .Path { path: "../innertube" } }
+        Dep { name: "preet_potoken", source: .Path { path: "../potoken" } }
+        Dep { name: "preet_http", source: .Path { path: "../services/http" }, caps: [.Fs, .Net], allow_ffi: true }
         Dep { name: "preet_blood_ui", source: .Path { path: "../../clients/blood_ui/ui" } }
         Dep { name: "preet_blood_ui_platform", source: .Path { path: "../../clients/blood_ui/platform" } }
         Dep { name: "preet_cli", source: .Path { path: "../../clients/cli" } }
     ]
-    caps: []
+    caps: [.Fs, .Net]
 }

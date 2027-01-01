@@ -538,3 +538,218 @@ test "AudioOut.Mock clamps cap to the volume contract" {
         assert AudioOut.caps().max_volume == 0.0
     }
 }
+
+test "secret-free errors omit cookie, account, origin, and vault secret material" {
+    provide { CookieStore.Memory, SecretVault.Memory, VaultC } {
+        let secret = "S3CRET_COOKIE_VALUE_42"
+
+        // Control-byte cookie rejected without echoing value or injected header.
+        let crlf_cookie = test_cookie("SAPISID", "${secret}\r\nInjected: 1", "music.youtube.com", "/")
+        let crlf_msg = try {
+            CookieStore.put(crlf_cookie, 1_000)?
+            ""
+        } catch {
+            preet_contract.AuthErr { message, .. } => message,
+        }
+        assert(!crlf_msg.is_empty())
+        assert(!crlf_msg.contains(secret))
+        assert(!crlf_msg.contains("Injected"))
+
+        // Prefix rule violations do not echo the cookie name or value.
+        let insecure = test_cookie("__Secure-${secret}", secret, "music.youtube.com", "/")
+        insecure.secure = false
+        let insecure_msg = try {
+            CookieStore.put(insecure, 1_000)?
+            ""
+        } catch {
+            preet_contract.AuthErr { message, .. } => message,
+        }
+        assert(!insecure_msg.is_empty())
+        assert(!insecure_msg.contains(secret))
+
+        let samesite = test_cookie("SS_${secret}", secret, "music.youtube.com", "/")
+        samesite.secure = false
+        samesite.same_site = SameSite.None
+        let samesite_msg = try {
+            CookieStore.put(samesite, 1_000)?
+            ""
+        } catch {
+            preet_contract.AuthErr { message, .. } => message,
+        }
+        assert(!samesite_msg.is_empty())
+        assert(!samesite_msg.contains(secret))
+
+        // Brand page id with forbidden control bytes is rejected without echo.
+        let brand_msg = try {
+            let _ = switch_account(AuthSessionState.anonymous(), "acct", 0, .Some("${secret}\r\n"))?
+            ""
+        } catch {
+            preet_contract.AuthErr { message, .. } => message,
+        }
+        assert(!brand_msg.is_empty())
+        assert(!brand_msg.contains(secret))
+
+        let signed_in = switch_account(
+            AuthSessionState.anonymous(),
+            "acct-${secret}",
+            1,
+            .Some("page-${secret}"),
+        ) catch {
+            preet_contract.AuthErr { .. } => AuthSessionState.anonymous(),
+        }
+        assert(signed_in.signed_in)
+
+        // Anonymous-only client rejection omits account and page secrets.
+        let anon_msg = try {
+            let _ = build_auth_headers_for_client(
+                signed_in,
+                .AndroidVr,
+                .CookiesRequired,
+                "music.youtube.com",
+                "https://music.youtube.com",
+                1_000,
+            )?
+            ""
+        } catch {
+            preet_contract.AuthErr { message, .. } => message,
+        }
+        assert(!anon_msg.is_empty())
+        assert(!anon_msg.contains(secret))
+
+        let ok: bool = try {
+            // Expired session errors omit the cookie value.
+            let exp = test_cookie("SAPISID", secret, ".youtube.com", "/")
+            exp.expires_ms = .Some(2_000)
+            CookieStore.put(exp, 1_000)?
+            let exp_msg = try {
+                let _ = build_auth_headers_for_client(
+                    signed_in,
+                    .WebRemix,
+                    .CookiesRequired,
+                    "music.youtube.com",
+                    "https://music.youtube.com",
+                    2_000,
+                )?
+                ""
+            } catch {
+                preet_contract.AuthErr { message, .. } => message,
+            }
+            assert(!exp_msg.is_empty())
+            assert(!exp_msg.contains(secret))
+
+            // HTTP origin downgrade failure omits the secret-bearing origin.
+            CookieStore.put(test_cookie("SAPISID", secret, ".youtube.com", "/"), 2_000)?
+            CookieStore.put(test_cookie("SID", "sid-${secret}", ".youtube.com", "/"), 2_000)?
+            let http_msg = try {
+                let _ = build_auth_headers_for_client(
+                    signed_in,
+                    .WebRemix,
+                    .CookiesRequired,
+                    "music.youtube.com",
+                    "http://music.youtube.com/?key=${secret}",
+                    2_000,
+                )?
+                ""
+            } catch {
+                preet_contract.AuthErr { message, .. } => message,
+            }
+            assert(!http_msg.is_empty())
+            assert(!http_msg.contains(secret))
+            true
+        } catch {
+            preet_contract.AuthErr { .. } => false,
+        }
+        assert(ok)
+
+        // Invalid UTF-8 vault blob error omits blob contents and secret text.
+        let blob: Vec<u8> = []
+        blob.push_bytes([83, 51, 67, 82, 69, 84, 255])
+        let stored: bool = try {
+            SecretVault.put("preet.auth.session.acct-${secret}", blob.view_of())?
+            true
+        } catch {
+            preet_contract.AuthErr { .. } => false,
+        }
+        assert(stored)
+        let restore_msg = try {
+            let _ = restore_session_from_vault("acct-${secret}", ".youtube.com", 1_000)?
+            ""
+        } catch {
+            preet_contract.AuthErr { message, .. } => message,
+        }
+        assert(!restore_msg.is_empty())
+        assert(!restore_msg.contains(secret))
+        assert(!restore_msg.contains("S3CRET"))
+
+        // Stream, solver, and vault failure messages omit their inputs too.
+        let vault_msg = try {
+            SecretVault.put("", [1])?
+            ""
+        } catch {
+            preet_contract.AuthErr { message, .. } => message,
+        }
+        assert(!vault_msg.is_empty())
+        assert(!vault_msg.contains(secret))
+    }
+}
+
+test "StreamSource and JsSolver failures are typed and omit secret payload bytes" {
+    let payload: Vec<u8> = []
+    payload.push_bytes([115, 101, 99, 114, 101, 116, 45, 116, 111, 107, 101, 110])
+    provide { StreamSource.Memory(move payload), JsSolver.Mock } {
+        let error_message = "mock://signed?secret=SHOULD_NOT_ECHO"
+        let stream_msg = try {
+            let _ = StreamSource.open(StreamRequest { uri: "" })?
+            ""
+        } catch {
+            preet_contract.StreamErr { message, .. } => message,
+        }
+        assert(!stream_msg.is_empty())
+        assert(!stream_msg.contains("secret-token"))
+        assert(!stream_msg.contains("SHOULD_NOT_ECHO"))
+
+        let solver_msg = try {
+            let _ = JsSolver.solve(SolverOp.Sig, "")?
+            ""
+        } catch {
+            preet_contract.SolverErr { message, .. } => message,
+        }
+        assert(!solver_msg.is_empty())
+        assert(!solver_msg.contains(error_message))
+        let solved = JsSolver.solve(SolverOp.Sig, "challenge-abc") catch {
+            preet_contract.SolverErr { .. } => {
+                assert(false)
+                ""
+            },
+        }
+        assert(solved == "sig:challenge-abc")
+    }
+}
+
+test "CookieStore.Memory rejects bare-TLD dot domains and control bytes in domain or path" {
+    provide { CookieStore.Memory } {
+        let bad_domains = [".", ".com", "..youtube.com", "music.youtube.com\r\nX-Evil: 1", "music.youtube.com\0"]
+        for d in bad_domains {
+            let rejected: bool = try {
+                CookieStore.put(test_cookie("ISO", "SECRET_DOMAIN_VAL", d.clone(), "/"), 1_000)?
+                false
+            } catch {
+                preet_contract.AuthErr { kind, message } =>
+                    kind == .MissingCookies && !message.contains("SECRET_DOMAIN_VAL"),
+            }
+            assert rejected
+        }
+
+        let bad_paths = ["/api\r\nX-Evil: 1", "/api\n", "/api\0"]
+        for p in bad_paths {
+            let rejected: bool = try {
+                CookieStore.put(test_cookie("ISOP", "SECRET_PATH_VAL", ".youtube.com", p.clone()), 1_000)?
+                false
+            } catch {
+                preet_contract.AuthErr { kind, message } =>
+                    kind == .MissingCookies && !message.contains("SECRET_PATH_VAL"),
+            }
+            assert rejected
+        }
+    }
+}
