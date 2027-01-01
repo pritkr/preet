@@ -66,8 +66,47 @@ export function DynamicBackground(props: DynamicBackgroundProps) {
     return trimmed;
   });
 
-  const resolved = computed(() =>
-    resolveDynamicBackground({
+  const resolved = computed(() => {
+    const rawSeeds =
+      typeof props.getArtworkSeeds === "function" ? props.getArtworkSeeds() : props.artworkSeeds;
+    const artUrl = safeArtworkUrl();
+    const effectiveSeeds =
+      rawSeeds ??
+      (isAndroid && artUrl
+        ? (() => {
+            let h = 2166136261;
+            for (let i = 0; i < artUrl.length; i++) {
+              h ^= artUrl.charCodeAt(i);
+              h = Math.imul(h, 16777619);
+            }
+            const base = (h >>> 0) % 360;
+            const hsl = (hue: number, s: number, l: number) => {
+              const hh = ((hue % 360) + 360) % 360;
+              const c = (1 - Math.abs(2 * l - 1)) * s;
+              const x = c * (1 - Math.abs(((hh / 60) % 2) - 1));
+              const m = l - c / 2;
+              let r = 0, g = 0, b = 0;
+              if (hh < 60) { r = c; g = x; }
+              else if (hh < 120) { r = x; g = c; }
+              else if (hh < 180) { g = c; b = x; }
+              else if (hh < 240) { g = x; b = c; }
+              else if (hh < 300) { r = x; b = c; }
+              else { r = c; b = x; }
+              return `rgba(${Math.round((r + m) * 255)}, ${Math.round((g + m) * 255)}, ${Math.round((b + m) * 255)}, 1)`;
+            };
+            const dark = props.theme.polarity === "dark";
+            const sat = dark ? 0.72 : 0.48;
+            const l1 = dark ? 0.38 : 0.72;
+            const l2 = dark ? 0.26 : 0.80;
+            return {
+              top_left: hsl(base, sat, l1),
+              top_right: hsl(base + 58, sat * 0.94, l2 + 0.06),
+              bottom_left: hsl(base + 148, sat * 0.88, l2),
+              bottom_right: hsl(base + 228, sat * 0.92, l1 - 0.02),
+            };
+          })()
+        : null);
+    return resolveDynamicBackground({
       surface: props.surface ?? "browse",
       theme: props.theme,
       animatedBackground: props.animatedBackground,
@@ -82,12 +121,11 @@ export function DynamicBackground(props: DynamicBackgroundProps) {
       shaderFailed: shaderFailed(),
       seedsOverride: props.seedsOverride,
       preset: props.preset,
-      artworkSeeds:
-        typeof props.getArtworkSeeds === "function" ? props.getArtworkSeeds() : props.artworkSeeds,
+      artworkSeeds: effectiveSeeds,
       artworkBlendPct: props.artworkBlendPct,
       clampContrast: false,
-    }),
-  );
+    });
+  });
 
   const activeUniforms = computed(() => {
     const config = resolved();

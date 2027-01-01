@@ -119,32 +119,32 @@ struct Uniforms {
 };
 
 fn soft_drift(p: vec2f, t: f32) -> vec2f {
-  // Silky, clearly visible Kawarp fluid drift with two gentle counter-flowing waves.
+  // Silky, unmistakably alive Kawarp liquid domain warp with two counter-flowing waves.
   let d1 = vec2f(
-    sin(p.y * 0.95 + t * 0.58) + 0.35 * sin(p.x * 0.72 - t * 0.41),
-    cos(p.x * 0.88 - t * 0.52) + 0.35 * cos(p.y * 0.68 + t * 0.37)
+    sin(p.y * 1.15 + t * 0.72) + 0.45 * sin(p.x * 0.85 - t * 0.54),
+    cos(p.x * 1.05 - t * 0.64) + 0.45 * cos(p.y * 0.82 + t * 0.48)
   );
-  return p + d1 * 0.24;
+  return p + d1 * 0.30;
 }
 
 fn enrich_seed(raw: vec3f, foundation: vec3f, is_dark: f32) -> vec3f {
   let luma_w = vec3f(0.2126, 0.7152, 0.0722);
   let raw_luma = dot(raw, luma_w);
-  // Vivid yet velvety Aeri / ytm-rs saturation lift so song art colors read unmistakably.
-  let boosted = clamp(mix(vec3f(raw_luma), raw, 1.58), vec3f(0.0), vec3f(1.0));
+  // Vivid Aeri / Apple Music saturation lift so each song color island pops clearly.
+  let boosted = clamp(mix(vec3f(raw_luma), raw, 1.90), vec3f(0.0), vec3f(1.0));
   let b_luma = dot(boosted, luma_w);
   let f_luma = dot(foundation, luma_w);
 
-  // Dark mode: rich, luminous atmospheric song-color tones with minimal grey foundation wash.
-  let dark_peak = clamp(b_luma, 0.26, 0.54);
-  let dark_scale = clamp(dark_peak / max(b_luma, 0.02), 0.26, 1.55);
-  let dark_color = clamp(mix(boosted * dark_scale, foundation, 0.02), vec3f(0.0), vec3f(1.0));
+  // Dark mode: rich, luminous jewel-toned color islands floating over deep foundation.
+  let dark_peak = clamp(b_luma, 0.24, 0.62);
+  let dark_scale = clamp(dark_peak / max(b_luma, 0.02), 0.24, 1.85);
+  let dark_color = clamp(mix(boosted * dark_scale, foundation, 0.0), vec3f(0.0), vec3f(1.0));
 
   // Light mode: airy, dreamy watercolor patches softly hugging the foundation.
-  let light_soft = mix(boosted, foundation, 0.24);
+  let light_soft = mix(boosted, foundation, 0.22);
   let ls_luma = dot(light_soft, luma_w);
-  let min_light_luma = max(f_luma - 0.22, 0.52);
-  let max_light_luma = max(f_luma - 0.05, 0.70);
+  let min_light_luma = max(f_luma - 0.24, 0.50);
+  let max_light_luma = max(f_luma - 0.05, 0.72);
   let light_target = clamp(ls_luma, min_light_luma, max_light_luma);
   let light_color = clamp(light_soft + vec3f(light_target - ls_luma), vec3f(0.0), vec3f(1.0));
 
@@ -155,8 +155,8 @@ fn shade(uv: vec2f) -> vec4f {
   let safeSize = max(nsh.size, vec2f(1.0, 1.0));
   let aspect = safeSize.x / safeSize.y;
   let p = (uv - vec2f(0.5, 0.5)) * vec2f(aspect, 1.0);
-  // Flowing, hypnotic drift speed matching Aeri / Apple Music background motion.
-  let t = nsh.time * uniforms.speed * 0.92;
+  // Hypnotic, unmistakably alive drift speed matching Apple Music / Aeri.
+  let t = nsh.time * max(uniforms.speed, 0.65) * 1.15;
 
   let q = soft_drift(p, t);
 
@@ -169,40 +169,39 @@ fn shade(uv: vec2f) -> vec4f {
   let s2 = enrich_seed(uniforms.c2.rgb, uniforms.foundation.rgb, is_dark);
   let s3 = enrich_seed(uniforms.c3.rgb, uniforms.foundation.rgb, is_dark);
 
-  // 4 huge, ultra-blurred color patches lazily orbiting across the entire canvas.
-  let breath = 0.5 + 0.5 * sin(t * 0.55 + 0.4);
-  let orbit = mix(0.88, 1.06, breath);
+  // 4 distinct, ultra-creamy Kawarp color islands visibly orbiting across the full viewport.
+  let breath = 0.5 + 0.5 * sin(t * 0.65 + 0.4);
+  let orbit = mix(0.84, 1.12, breath);
 
-  let o0 = vec2f(-0.46 + sin(t * 0.61) * 0.34, -0.28 + cos(t * 0.47) * 0.22) * orbit;
-  let o1 = vec2f(0.48 + cos(t * 0.53 + 1.8) * 0.36, -0.22 + sin(t * 0.43 + 0.9) * 0.24) * orbit;
-  let o2 = vec2f(-0.36 + sin(t * 0.41 + 3.6) * 0.32, 0.34 + cos(t * 0.51 + 2.4) * 0.20) * orbit;
-  let o3 = vec2f(0.42 + cos(t * 0.37 + 4.9) * 0.34, 0.30 + sin(t * 0.49 + 3.2) * 0.22) * orbit;
+  let o0 = vec2f(-0.34 + sin(t * 0.73) * 0.36, -0.34 + cos(t * 0.59) * 0.28) * orbit;
+  let o1 = vec2f(0.36 + cos(t * 0.67 + 1.8) * 0.38, -0.18 + sin(t * 0.53 + 0.9) * 0.32) * orbit;
+  let o2 = vec2f(-0.32 + sin(t * 0.51 + 3.6) * 0.36, 0.36 + cos(t * 0.61 + 2.4) * 0.26) * orbit;
+  let o3 = vec2f(0.34 + cos(t * 0.47 + 4.9) * 0.38, 0.32 + sin(t * 0.57 + 3.2) * 0.28) * orbit;
 
   let d0 = q - o0;
   let d1 = q - o1;
   let d2 = q - o2;
   let d3 = q - o3;
 
-  // Very wide Gaussian kernels emulate a ~140px CSS blur with creamy, seamless transitions.
-  let spread = mix(0.92, 0.72, breath);
-  let w0 = exp(-dot(d0, d0) * 0.88 * spread);
-  let w1 = exp(-dot(d1, d1) * 0.96 * spread);
-  let w2 = exp(-dot(d2, d2) * 1.02 * spread);
-  let w3 = exp(-dot(d3, d3) * 0.92 * spread);
+  // Tighter Gaussian kernels keep each island's hue vividly separated instead of flat grey-blue mush.
+  let spread = mix(1.05, 0.80, breath);
+  let w0 = exp(-dot(d0, d0) * 2.15 * spread);
+  let w1 = exp(-dot(d1, d1) * 2.35 * spread);
+  let w2 = exp(-dot(d2, d2) * 2.45 * spread);
+  let w3 = exp(-dot(d3, d3) * 2.20 * spread);
 
-  // Softly blend the 4 giant patches into a continuous, deeply blurred atmospheric wash.
+  // Softly blend the 4 distinct islands over the deep foundation.
   let wSum = max(w0 + w1 + w2 + w3, 0.001);
   let patchMix = (s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3) / wSum;
 
-  // Gentle depth modulation keeps the foundation breathing through the lower/quieter regions.
-  let coverage = clamp((w0 + w1 + w2 + w3) * 0.42, 0.32, 0.96);
-  let edgeDist = dot(p * vec2f(0.58, 0.78), p * vec2f(0.58, 0.78));
-  let edgeSoft = clamp(1.0 - edgeDist * 0.16, 0.74, 1.0);
-  let blend = clamp(coverage * edgeSoft * max(uniforms.intensity, 0.78), 0.0, 0.96);
+  let coverage = clamp((w0 + w1 + w2 + w3) * 0.68, 0.16, 0.96);
+  let edgeDist = dot(p * vec2f(0.55, 0.72), p * vec2f(0.55, 0.72));
+  let edgeSoft = clamp(1.0 - edgeDist * 0.22, 0.60, 1.0);
+  let blend = clamp(coverage * edgeSoft * max(uniforms.intensity, 0.85), 0.0, 0.96);
 
+  // Gentle vignette keeps text crisp while preserving glowing liquid color islands.
   let washed = mix(uniforms.foundation.rgb, patchMix, blend);
   let lit = washed * clamp(uniforms.brightness, 0.25, 2.0);
-  // Interleaved gradient noise (TPDF) prevents 8-bit gradient banding without diagonal interference.
   let px = uv * safeSize;
   let n1 = fract(52.9829189 * fract(dot(px, vec2f(0.06711056, 0.00583715))));
   let n2 = fract(52.9829189 * fract(dot(px + vec2f(17.3, 9.7), vec2f(0.06711056, 0.00583715))));
