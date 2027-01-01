@@ -231,7 +231,7 @@ export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
     durationMs = 0;
     playing = true;
     paused = false;
-    buffering = true;
+    buffering = false;
     ended = false;
     updateMediaSessionState();
 

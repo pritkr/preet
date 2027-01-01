@@ -94,6 +94,7 @@ export function buildYouTubeIframeHtml(
   var pending = ${initJson};
   var timer = null;
   function post(obj){
+    try { console.log("[PREET_YT]", JSON.stringify(obj)); } catch(e){}
     try {
       if (window.nsh && typeof window.nsh.postMessage === "function") {
         window.nsh.postMessage(JSON.stringify(obj));

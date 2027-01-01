@@ -467,9 +467,9 @@ export function MusicVideoView(props: MusicVideoViewProps) {
         </If>
         <If when={props.mediaMode === "video" && !showVideoSurface && Boolean(props.video.videoId)}>
           <WebView
-            src={`https://www.youtube.com/embed/${encodeURIComponent(props.video.videoId)}?autoplay=1&playsinline=1&rel=0&modestbranding=1`}
+            src={`https://m.youtube.com/watch?v=${encodeURIComponent(props.video.videoId)}&autoplay=1`}
             javaScriptEnabled={true}
-            scrollable={false}
+            scrollable={true}
             style={{
               position: "absolute",
               top: 0,

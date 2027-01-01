@@ -220,8 +220,8 @@ export function FloatingDock(props: FloatingDockViewProps) {
       : parseColorToRgba(t.tokens.ink_active, 0.1),
     backdropFilter: "none",
     backgroundColor: isDark
-      ? "rgba(14,14,18,0.90)"
-      : parseColorToRgba(t.tokens.foundation, 0.90),
+      ? "rgba(14,14,18,0.96)"
+      : parseColorToRgba(t.tokens.foundation, 0.96),
     boxShadow: "none",
     flexDirection: "row",
     alignItems: "center",
