@@ -376,7 +376,7 @@ export function DynamicBackground(props: DynamicBackgroundProps) {
             source={DYNAMIC_BACKGROUND_WGSL}
             uniforms={activeUniforms()}
             paused={resolved().paused}
-            renderScale={resolved().renderScale}
+            renderScale={isAndroid ? 0.22 : resolved().renderScale}
             frameRate={resolved().frameRate}
             onError={() => shaderFailed.set(true)}
             style={{ width: "100%", height: "100%" }}

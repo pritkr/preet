@@ -119,12 +119,12 @@ struct Uniforms {
 };
 
 fn soft_drift(p: vec2f, t: f32) -> vec2f {
-  // Very gentle, ultra-smooth large-scale fluid drift — zero busy sine ripples.
+  // Silky, clearly visible Kawarp fluid drift with two gentle counter-flowing waves.
   let d1 = vec2f(
-    sin(p.y * 0.85 + t * 0.34),
-    cos(p.x * 0.80 - t * 0.28)
+    sin(p.y * 0.95 + t * 0.58) + 0.35 * sin(p.x * 0.72 - t * 0.41),
+    cos(p.x * 0.88 - t * 0.52) + 0.35 * cos(p.y * 0.68 + t * 0.37)
   );
-  return p + d1 * 0.14;
+  return p + d1 * 0.24;
 }
 
 fn enrich_seed(raw: vec3f, foundation: vec3f, is_dark: f32) -> vec3f {
@@ -155,8 +155,8 @@ fn shade(uv: vec2f) -> vec4f {
   let safeSize = max(nsh.size, vec2f(1.0, 1.0));
   let aspect = safeSize.x / safeSize.y;
   let p = (uv - vec2f(0.5, 0.5)) * vec2f(aspect, 1.0);
-  // Calm, hypnotic drift speed matching Aeri / ytm-rs background motion.
-  let t = nsh.time * uniforms.speed * 0.42;
+  // Flowing, hypnotic drift speed matching Aeri / Apple Music background motion.
+  let t = nsh.time * uniforms.speed * 0.92;
 
   let q = soft_drift(p, t);
 

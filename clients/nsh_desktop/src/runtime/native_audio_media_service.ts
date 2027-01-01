@@ -8,6 +8,7 @@ import type {
   BridgeStatus,
   PlayStreamRequest,
 } from "../model/v1_contracts";
+import { withFullRangeParam } from "../ytmusic_live";
 import {
   MediaServiceError,
   type ConnectionState,
@@ -50,6 +51,8 @@ export function hasNativeAudioPlayer(): boolean {
 
 export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
   let player: AudioPlayer | null = null;
+  let activeBlobUrl: string | null = null;
+  let fetchController: AbortController | null = null;
   let unsubs: Array<() => void> = [];
   let rev = 0;
   let activeVideoId: string | null = null;
@@ -104,6 +107,14 @@ export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
   }
 
   function disposePlayer(): void {
+    if (fetchController) {
+      try {
+        fetchController.abort();
+      } catch {
+        // Ignore.
+      }
+      fetchController = null;
+    }
     for (const unsub of unsubs) {
       try {
         unsub();
@@ -124,6 +135,55 @@ export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
         // Ignore.
       }
       player = null;
+    }
+    if (activeBlobUrl) {
+      try {
+        if (typeof URL?.revokeObjectURL === "function") {
+          URL.revokeObjectURL(activeBlobUrl);
+        }
+      } catch {
+        // Ignore.
+      }
+      activeBlobUrl = null;
+    }
+  }
+
+  async function resolvePlayableSrc(
+    rawUrl: string,
+    myRev: number,
+  ): Promise<{ src: string; blobUrl: string | null }> {
+    const rangedUrl = withFullRangeParam(rawUrl);
+    const isGoogleVideo = (() => {
+      try {
+        return new URL(rangedUrl).hostname.toLowerCase().endsWith(".googlevideo.com");
+      } catch {
+        return false;
+      }
+    })();
+    if (
+      !isGoogleVideo ||
+      typeof fetch !== "function" ||
+      typeof Blob === "undefined" ||
+      typeof URL?.createObjectURL !== "function"
+    ) {
+      return { src: rangedUrl, blobUrl: null };
+    }
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    fetchController = ctrl;
+    try {
+      const res = await fetch(rangedUrl, ctrl ? { signal: ctrl.signal } : undefined);
+      if (myRev !== rev) return { src: rangedUrl, blobUrl: null };
+      if (!res.ok) {
+        throw new MediaServiceError(`Audio stream returned HTTP ${res.status}.`, res.status, "stream_failed");
+      }
+      const bytes = await res.arrayBuffer();
+      if (myRev !== rev) return { src: rangedUrl, blobUrl: null };
+      const ct = (res.headers?.get("content-type") || "audio/mp4").split(";")[0].trim() || "audio/mp4";
+      const blob = new Blob([bytes], { type: ct });
+      const blobUrl = URL.createObjectURL(blob);
+      return { src: blobUrl, blobUrl };
+    } finally {
+      if (fetchController === ctrl) fetchController = null;
     }
   }
 
@@ -163,7 +223,20 @@ export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
     ended = false;
     currentHlsFallback = hlsFallback;
 
-    const p = new AudioPlayer(src, { volume: clampUnit(volumePct / 100), rate: 1, loop: false });
+    const pSrc = await resolvePlayableSrc(src, myRev);
+    if (myRev !== rev) {
+      if (pSrc.blobUrl) {
+        try {
+          URL.revokeObjectURL(pSrc.blobUrl);
+        } catch {
+          // Ignore.
+        }
+      }
+      return snapshotStatus();
+    }
+    activeBlobUrl = pSrc.blobUrl;
+
+    const p = new AudioPlayer(pSrc.src, { volume: clampUnit(volumePct / 100), rate: 1, loop: false });
     player = p;
 
     let firstError: { code: string; message: string } | null = null;
@@ -287,7 +360,8 @@ export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
     },
 
     async play(req: PlayStreamRequest): Promise<BridgeStatus> {
-      const direct = typeof req.streamUrl === "string" ? req.streamUrl.trim() : "";
+      const directRaw = typeof req.streamUrl === "string" ? req.streamUrl.trim() : "";
+      const direct = directRaw ? withFullRangeParam(directRaw) : "";
       const hls = typeof req.hlsManifestUrl === "string" ? req.hlsManifestUrl.trim() : "";
       const primary = direct || hls;
       if (!primary) {

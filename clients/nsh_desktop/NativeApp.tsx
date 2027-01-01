@@ -1,7 +1,7 @@
 // Preet desktop v1 — thin NSH shell (<=250 LOC).
 // State/commands live in app_controller; routes live in app_routes; overlays live in app_overlays.
 
-import { cleanup, keymap, mount, platform, View, windowSize } from "nsh";
+import { cleanup, keymap, mount, platform, safeArea, View, windowSize } from "nsh";
 import { currentWindow, isAvailable as isDesktopAvailable } from "nsh/desktop";
 import { createDesktopRuntime } from "./src/runtime/desktop_runtime";
 import { createNativeAudioMediaService, hasNativeAudioPlayer } from "./src/runtime/native_audio_media_service";
@@ -71,7 +71,10 @@ function PreetApp() {
           const navRoute = activeRoute === "channel" ? "subscriptions" : activeRoute;
           const isCompact = mode === "compact";
           const hasActiveTrack = c.activeTrack() !== null;
-          const baseChrome = computeBottomChromeMetrics({ mode, hasActiveTrack });
+          const insets = safeArea();
+          const topInset = isCompact ? Math.max(0, insets.top) : 0;
+          const bottomInset = isCompact ? Math.max(0, insets.bottom) : 0;
+          const baseChrome = computeBottomChromeMetrics({ mode, hasActiveTrack, bottomInset });
           const dockBottomOffset = isCompact ? baseChrome.dockBottom : 12;
           const bottomChrome: BottomChromeMetrics = isCompact
             ? baseChrome
@@ -132,7 +135,7 @@ function PreetApp() {
                     onNavigateRooms={() => c.navigateRooms()} onOpenSettings={() => c.openSettings()} onOpenAccount={() => c.openAccount()}
                   />
                 </If>
-                <View style={{ flex: 1, minWidth: 0, minHeight: 0, flexDirection: "column", backgroundColor: "transparent" }}>
+                <View style={{ flex: 1, minWidth: 0, minHeight: 0, flexDirection: "column", backgroundColor: "transparent", paddingTop: topInset }}>
                   <TopBar
                     theme={t} mode={mode} height={64} query={c.searchInput()} focusSearchTick={c.focusSearchTick}
                     canBack={c.nav().canBack || c.activeRoute() === "explore" || c.activeRoute() === "rooms" || c.activeRoute() === "video"}
@@ -170,7 +173,7 @@ function PreetApp() {
                 </If>
                 <If when={isCompact}>
                   <BottomNavBar
-                    theme={t} mode={mode} activeRoute={navRoute} bottomChrome={bottomChrome}
+                    theme={t} mode={mode} activeRoute={navRoute} bottomChrome={bottomChrome} bottomInset={bottomInset}
                     accountLabel={c.accountLabel()} accountActive={c.accountActive()}
                     accountStatus={c.accountStatus()} avatarUrl={c.accountSnapshot().avatarUrl}
                     onNavigate={(route) => route === "search" ? c.focusSearch() : c.navigate(route)}

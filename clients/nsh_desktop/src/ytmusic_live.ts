@@ -1918,36 +1918,56 @@ export async function fetchStreamInfo(
   return { ...base, error: redactSensitive(lastError) };
 }
 
+export function withFullRangeParam(rawUrl: string): string {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (!parsed.hostname.toLowerCase().endsWith(".googlevideo.com")) return trimmed;
+    if (parsed.searchParams.has("range")) return trimmed;
+    const clenRaw = parsed.searchParams.get("clen");
+    const clen = clenRaw ? Number(clenRaw) : NaN;
+    if (!Number.isSafeInteger(clen) || clen <= 0) return trimmed;
+    return `${trimmed}&range=0-${clen - 1}`;
+  } catch {
+    return trimmed;
+  }
+}
+
 function pickBestMuxedVideoFormat(
   streamingData: JsonRecord | undefined
 ): { url: string; mimeType: string; height: number } | undefined {
   if (!streamingData) return undefined;
-  const formats = asArray(streamingData.formats);
+  const pickFrom = (list: unknown[], requireAvc1: boolean) => {
+    let best:
+      | { url: string; mimeType: string; height: number; score: number }
+      | undefined;
 
-  let best:
-    | { url: string; mimeType: string; height: number; score: number }
-    | undefined;
+    for (const entry of list) {
+      const fmt = asRecord(entry);
+      if (!fmt) continue;
+      const url = asString(fmt.url).trim();
+      const mimeType = asString(fmt.mimeType).trim();
+      if (!url || !mimeType.startsWith("video/")) continue;
+      if (requireAvc1 && !mimeType.startsWith("video/mp4") && !mimeType.includes("avc1")) continue;
+      if (requireAvc1 && !mimeType.includes("avc1")) continue;
 
-  for (const entry of formats) {
-    const fmt = asRecord(entry);
-    if (!fmt) continue;
-    const url = asString(fmt.url).trim();
-    const mimeType = asString(fmt.mimeType).trim();
-    if (!url || !mimeType.startsWith("video/")) continue;
+      const height = asNumber(fmt.height);
+      const isMp4 = mimeType.startsWith("video/mp4");
+      // Prefer MP4 H.264 up to 720p for smooth cross-platform native <Video> playback.
+      const qualityScore = height <= 720 ? height : 720 - (height - 720) * 0.1;
+      const score = (isMp4 ? 10_000 : 0) + qualityScore;
 
-    const height = asNumber(fmt.height);
-    const isMp4 = mimeType.startsWith("video/mp4");
-    // Prefer muxed MP4 up to 720p for smooth cross-platform native <Video> playback.
-    const qualityScore = height <= 720 ? height : 720 - (height - 720) * 0.1;
-    const score = (isMp4 ? 10_000 : 0) + qualityScore;
-
-    if (!best || score > best.score) {
-      best = { url, mimeType, height, score };
+      if (!best || score > best.score) {
+        best = { url: withFullRangeParam(url), mimeType, height, score };
+      }
     }
-  }
+    return best ? { url: best.url, mimeType: best.mimeType, height: best.height } : undefined;
+  };
 
-  if (!best) return undefined;
-  return { url: best.url, mimeType: best.mimeType, height: best.height };
+  const muxed = pickFrom(asArray(streamingData.formats), false);
+  if (muxed) return muxed;
+  return pickFrom(asArray(streamingData.adaptiveFormats), true);
 }
 
 /**
