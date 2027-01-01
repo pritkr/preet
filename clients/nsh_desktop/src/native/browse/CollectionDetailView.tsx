@@ -134,7 +134,7 @@ export function CollectionDetailView(props: CollectionDetailViewProps) {
   const allTracks = (): Track[] => { if (props.detail === cachedDetailRef) return cachedAllTracks; cachedDetailRef = props.detail; cachedAllTracks = detailTracks(props.detail); return cachedAllTracks; };
   const likedSet = (): ReadonlySet<string> => { const r = props.likedIds; if (!Array.isArray(r)) return EMPTY_SET; if (r === cachedLikedRef) return cachedLikedSet; cachedLikedRef = r; cachedLikedSet = new Set(r.filter((id): id is string => typeof id === "string" && id.trim().length > 0)); return cachedLikedSet; };
   const visibleTracks = (): Track[] => { const all = allTracks(); const q = filterQuery(); const m = sortMode(); if (cachedVisKey && cachedVisKey.all === all && cachedVisKey.q === q && cachedVisKey.m === m) return cachedVis; cachedVisKey = { all, q, m }; cachedVis = sortTracksPure(filterTracksPure(all, q), m); return cachedVis; };
-  const expanded = () => props.mode === "expanded"; const podcast = () => isPodcastCollection(props.detail); const artSize = () => (expanded() ? 196 : 148);
+  const expanded = () => props.mode === "expanded"; const compact = () => props.mode === "compact"; const podcast = () => isPodcastCollection(props.detail); const artSize = () => (expanded() ? 196 : compact() ? 176 : 148);
   const hasTracks = () => allTracks().length > 0; const selected = (): string[] => intersectSelectedIds(selectedIds(), allTracks());
   const selectedSet = (): ReadonlySet<string> => { const ids = selected(); return ids.length === 0 ? EMPTY_SET : new Set(ids); };
   const selectedTracks = (): Track[] => { const set = selectedSet(); return set.size === 0 ? [] : allTracks().filter((tr) => set.has(tr.videoId)); };
@@ -200,8 +200,8 @@ export function CollectionDetailView(props: CollectionDetailViewProps) {
         </If>
 
         <If when={hasDetail()}>
-          <View testID="collection-detail" style={{ gap: 16 }}>
-            <View style={{ flexDirection: "row", gap: 20, alignItems: "flex-start" }}>
+          <View testID="collection-detail" style={{ gap: compact() ? 14 : 16 }}>
+            <View style={{ flexDirection: compact() ? "column" : "row", gap: compact() ? 14 : 20, alignItems: compact() ? "center" : "flex-start" }}>
               <If when={Boolean(detailCover(props.detail))} else={
                 <View style={{ width: artSize(), height: artSize(), borderRadius: 16, borderWidth: 1, borderColor: glassBorder, backgroundColor: glassBg, alignItems: "center", justifyContent: "center" }}>
                   <PreetIcon name="library" size={expanded() ? 46 : 36} color={t.tokens.ink_distant} />
@@ -211,14 +211,14 @@ export function CollectionDetailView(props: CollectionDetailViewProps) {
                   style={{ width: artSize(), height: artSize(), borderRadius: 16, borderWidth: 1, borderColor: glassBorder, objectFit: "cover", backgroundColor: glassSubtleBg }} />
               </If>
 
-              <View style={{ flex: 1, minWidth: 0, gap: 4, paddingTop: 4 }}>
-                <Text style={{ fontSize: 11, fontWeight: "700", letterSpacing: 1.2, color: t.tokens.ink_distant, numberOfLines: 1 }}>{inferCollectionEyebrow(props.detail)}</Text>
-                <Text style={{ fontSize: expanded() ? 32 : 24, lineHeight: expanded() ? 38 : 30, fontWeight: "800", letterSpacing: -0.6, color: t.tokens.ink_active, numberOfLines: 2, textOverflow: "ellipsis" }}>{detailTitle(props.detail)}</Text>
-                <If when={Boolean(detailMetaLine(props.detail))}><Text style={{ fontSize: 14, color: t.tokens.ink_middle, fontVariant: ["tabular-nums"], numberOfLines: 1, textOverflow: "ellipsis" }}>{detailMetaLine(props.detail)}</Text></If>
-                <If when={Boolean(computeTotalDurationText(allTracks()))}><Text style={{ fontSize: 13, color: t.tokens.ink_distant, fontVariant: ["tabular-nums"], numberOfLines: 1 }}>{computeTotalDurationText(allTracks())}</Text></If>
-                <If when={Boolean(detailDescription(props.detail))}><Text style={{ fontSize: 13, color: t.tokens.ink_distant, numberOfLines: 3, textOverflow: "ellipsis" }}>{detailDescription(props.detail)}</Text></If>
+              <View style={{ flex: compact() ? undefined : 1, width: compact() ? "100%" : undefined, minWidth: 0, gap: compact() ? 6 : 4, paddingTop: compact() ? 0 : 4, alignItems: compact() ? "center" : "flex-start" }}>
+                <Text style={{ fontSize: 11, fontWeight: "700", letterSpacing: 1.2, color: t.tokens.ink_distant, numberOfLines: 1, textAlign: compact() ? "center" : "left" }}>{inferCollectionEyebrow(props.detail)}</Text>
+                <Text style={{ fontSize: expanded() ? 32 : compact() ? 22 : 24, lineHeight: expanded() ? 38 : compact() ? 28 : 30, fontWeight: "800", letterSpacing: -0.6, color: t.tokens.ink_active, numberOfLines: 2, textOverflow: "ellipsis", textAlign: compact() ? "center" : "left" }}>{detailTitle(props.detail)}</Text>
+                <If when={Boolean(detailMetaLine(props.detail))}><Text style={{ fontSize: 13, color: t.tokens.ink_middle, fontVariant: ["tabular-nums"], numberOfLines: 1, textOverflow: "ellipsis", textAlign: compact() ? "center" : "left" }}>{detailMetaLine(props.detail)}</Text></If>
+                <If when={Boolean(computeTotalDurationText(allTracks()))}><Text style={{ fontSize: 12, color: t.tokens.ink_distant, fontVariant: ["tabular-nums"], numberOfLines: 1, textAlign: compact() ? "center" : "left" }}>{computeTotalDurationText(allTracks())}</Text></If>
+                <If when={Boolean(detailDescription(props.detail))}><Text style={{ fontSize: 13, color: t.tokens.ink_distant, numberOfLines: 2, textOverflow: "ellipsis", textAlign: compact() ? "center" : "left" }}>{detailDescription(props.detail)}</Text></If>
 
-                <View testID="collection-actions" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 6 }}>
+                <View testID="collection-actions" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: compact() ? "center" : "flex-start", gap: 8, marginTop: 6, width: compact() ? "100%" : undefined }}>
                   <Pill theme={t} allowAmbient={allow} label="Play" icon="play" variant="primary" testID="collection-play-all" disabled={visibleTracks().length === 0} onPress={playAll} />
                   <Pill theme={t} allowAmbient={allow} label="Shuffle" icon="shuffle" testID="collection-shuffle" disabled={visibleTracks().length === 0} onPress={shufflePlay} />
                   <Pill theme={t} allowAmbient={allow} label={selectMode() ? "Done" : "Select"} icon="select" variant={selectMode() ? "active" : "secondary"} testID="collection-select-toggle" onPress={toggleSelectMode} />
@@ -248,7 +248,7 @@ export function CollectionDetailView(props: CollectionDetailViewProps) {
                 </If>
 
                 <If when={hasTracks()}>
-                  <View testID="collection-toolbar" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 2 }}>
+                  <View testID="collection-toolbar" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: compact() ? "center" : "flex-start", gap: 8, marginTop: 2, width: compact() ? "100%" : undefined }}>
                     <Pill theme={t} allowAmbient={allow} label={SORT_LABELS[sortMode()] ?? "Sort"} icon="sort" testID="collection-sort" onPress={cycleSort} />
                     <InlineFilterInput theme={t} allowAmbient={allow} value={filterQuery()} placeholder="Find in this list" onChange={(value) => filterQuery.set(value)} onClear={() => filterQuery.set("")} testID="collection-filter" />
                   </View>

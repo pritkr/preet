@@ -647,6 +647,7 @@ export function createAppController(
   const artworkSeedCache = new Map<string, KawarpSeeds>();
   let lastNavId = nav().active.id;
   let bridgeTimer: number | null = null;
+  let progressTimer: ReturnType<typeof setInterval> | null = null;
   let feedsSeq = 0;
   let channelSeq = 0;
   let downloadsSeq = 0;
@@ -2445,12 +2446,48 @@ export function createAppController(
     if (restoredTrack && lyricsTrackId !== restoredTrack.videoId) void loadLyrics(restoredTrack);
     void loadArtworkSeeds(restoredTrack?.artworkUrl);
     bridgeTimer = setInterval(() => void checkBridge(), 20000);
+    let pollingProgress = false;
+    progressTimer = setInterval(() => {
+      if (disposed || pollingProgress) return;
+      const snap = runtime.playback.getSnapshot();
+      if (snap.status !== "playing" && snap.status !== "buffering") return;
+      pollingProgress = true;
+      void runtime.media
+        .status()
+        .then((st) => {
+          if (disposed || !st) return;
+          const pos =
+            typeof st.positionMs === "number" && Number.isFinite(st.positionMs) && st.positionMs >= 0
+              ? Math.round(st.positionMs)
+              : undefined;
+          const dur =
+            typeof st.durationMs === "number" && Number.isFinite(st.durationMs) && st.durationMs > 0
+              ? Math.round(st.durationMs)
+              : undefined;
+          if (pos !== undefined || dur !== undefined) {
+            runtime.progressBus.publishPoll(pos, dur);
+          }
+          if (st.ended === true && snap.activeEntry !== null) {
+            void runtime.playback.next();
+          }
+        })
+        .catch(() => {
+          // Ignore transient poll errors.
+        })
+        .finally(() => {
+          pollingProgress = false;
+        });
+    }, 400);
     await Promise.allSettled([loadAuth(), loadHome(false), loadLibrary()]);
   }
 
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    if (progressTimer !== null) {
+      clearInterval(progressTimer);
+      progressTimer = null;
+    }
     if (bridgeTimer !== null) {
       clearInterval(bridgeTimer);
       bridgeTimer = null;
