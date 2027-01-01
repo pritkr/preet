@@ -2,8 +2,9 @@
 // Zero raw hex literals; semantic tokens only. ZERO blur inside virtual/list rows.
 // Clean fallback when video stream is unavailable or errored.
 
-import { effect, Image, Scroll, signal, Text, View, type KeyEvent } from "nsh";
+import { effect, Image, Scroll, signal, Text, View, Video, type KeyEvent } from "nsh";
 import { parseColorToRgba } from "../../kawarp_shader";
+import { fetchVideoStreamUrl } from "../../ytmusic_live";
 import type { SkipSegment } from "../../api/sponsorblock_ryd";
 import type { ResolvedTheme } from "../../themes";
 import { PreetIcon } from "../icons/PreetIcons";
@@ -172,11 +173,41 @@ export function MusicVideoView(props: MusicVideoViewProps) {
   const railTab = signal<VideoRailTab>("related");
   const descriptionOpen = signal(false);
   const speedMenuOpen = signal(false);
+  const resolvedVideoUrl = signal<string | null>(null);
+  const videoError = signal(false);
   const sponsorLoopState = signal<SponsorBlockLoopState>(createSponsorBlockLoopState());
   const notifyToast = signal<{ readonly message: string; readonly segment: SkipSegment } | null>(
     null,
   );
   let lastLoopVideoId = props.video.videoId;
+
+  effect(() => {
+    const vid = props.video.videoId;
+    const wantVideo = props.mediaMode === "video";
+    videoError.set(false);
+    if (!wantVideo || !vid) {
+      resolvedVideoUrl.set(null);
+      return;
+    }
+    let cancelled = false;
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    resolvedVideoUrl.set(null);
+    void fetchVideoStreamUrl(vid, ctrl?.signal)
+      .then((url) => {
+        if (!cancelled) resolvedVideoUrl.set(url);
+      })
+      .catch(() => {
+        if (!cancelled) videoError.set(true);
+      });
+    return () => {
+      cancelled = true;
+      try {
+        ctrl?.abort();
+      } catch {
+        // Ignore.
+      }
+    };
+  });
 
   effect(() => {
     const currentVideoId = props.video.videoId;
@@ -372,7 +403,10 @@ export function MusicVideoView(props: MusicVideoViewProps) {
   });
 
   const renderMediaStage = () => {
-    const showVideoSurface = props.mediaMode === "video" && props.streamStatus === "ready";
+    const showVideoSurface =
+      props.mediaMode === "video" &&
+      !videoError() &&
+      resolvedVideoUrl() !== null;
     const showFallback = fallback.showFallbackBanner;
 
     return (
@@ -392,7 +426,7 @@ export function MusicVideoView(props: MusicVideoViewProps) {
         }}
       >
         {/* Artwork poster / backing surface */}
-        <If when={typeof props.video.artworkUrl === "string" && props.video.artworkUrl.length > 0}>
+        <If when={!showVideoSurface && typeof props.video.artworkUrl === "string" && props.video.artworkUrl.length > 0}>
           <Image
             src={props.video.artworkUrl as string}
             accessibilityLabel={`${props.video.title} artwork`}
@@ -410,21 +444,45 @@ export function MusicVideoView(props: MusicVideoViewProps) {
           />
         </If>
 
+        {/* Native cross-platform video surface */}
+        <If when={showVideoSurface}>
+          <Video
+            src={resolvedVideoUrl() as string}
+            poster={typeof props.video.artworkUrl === "string" ? props.video.artworkUrl : undefined}
+            paused={false}
+            controls={true}
+            volume={1}
+            rate={speedState.rate}
+            onError={() => videoError.set(true)}
+            style={{
+              position: "absolute",
+              top: 0,
+              right: 0,
+              bottom: 0,
+              left: 0,
+              width: "100%",
+              height: "100%",
+            }}
+          />
+        </If>
+
         {/* Subtle foundation scrim for crisp badge/CTA readability */}
-        <View
-          style={{
-            position: "absolute",
-            top: 0,
-            right: 0,
-            bottom: 0,
-            left: 0,
-            backgroundColor: parseColorToRgba(
-              t.tokens.foundation,
-              showFallback ? 0.78 : showVideoSurface ? 0.22 : 0.34,
-            ),
-            pointerEvents: "none",
-          }}
-        />
+        <If when={!showVideoSurface}>
+          <View
+            style={{
+              position: "absolute",
+              top: 0,
+              right: 0,
+              bottom: 0,
+              left: 0,
+              backgroundColor: parseColorToRgba(
+                t.tokens.foundation,
+                showFallback ? 0.78 : 0.34,
+              ),
+              pointerEvents: "none",
+            }}
+          />
+        </If>
 
         {/* Top-left mode badge */}
         <View

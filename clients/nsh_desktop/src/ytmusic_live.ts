@@ -1918,6 +1918,88 @@ export async function fetchStreamInfo(
   return { ...base, error: redactSensitive(lastError) };
 }
 
+function pickBestMuxedVideoFormat(
+  streamingData: JsonRecord | undefined
+): { url: string; mimeType: string; height: number } | undefined {
+  if (!streamingData) return undefined;
+  const formats = asArray(streamingData.formats);
+
+  let best:
+    | { url: string; mimeType: string; height: number; score: number }
+    | undefined;
+
+  for (const entry of formats) {
+    const fmt = asRecord(entry);
+    if (!fmt) continue;
+    const url = asString(fmt.url).trim();
+    const mimeType = asString(fmt.mimeType).trim();
+    if (!url || !mimeType.startsWith("video/")) continue;
+
+    const height = asNumber(fmt.height);
+    const isMp4 = mimeType.startsWith("video/mp4");
+    // Prefer muxed MP4 up to 720p for smooth cross-platform native <Video> playback.
+    const qualityScore = height <= 720 ? height : 720 - (height - 720) * 0.1;
+    const score = (isMp4 ? 10_000 : 0) + qualityScore;
+
+    if (!best || score > best.score) {
+      best = { url, mimeType, height, score };
+    }
+  }
+
+  if (!best) return undefined;
+  return { url: best.url, mimeType: best.mimeType, height: best.height };
+}
+
+/**
+ * Resolves a playable muxed MP4 (or HLS fallback) video URL for NSH's native
+ * `<Video>` component across Android, iOS, macOS, Linux, and Windows.
+ */
+export async function fetchVideoStreamUrl(
+  videoId: string,
+  signal?: AbortSignal
+): Promise<string | null> {
+  const cleanId = videoId.trim();
+  if (!VIDEO_ID_RE.test(cleanId)) return null;
+
+  let hlsFallback: string | null = null;
+  for (const client of PLAYER_CLIENTS) {
+    try {
+      const clientHeaders: Record<string, string> = {};
+      const clientUa = PLAYER_CLIENT_USER_AGENTS[client.clientName];
+      const clientId = PLAYER_CLIENT_IDS[client.clientName];
+      if (clientUa) clientHeaders["User-Agent"] = clientUa;
+      if (clientId) clientHeaders["X-YouTube-Client-Name"] = clientId;
+      clientHeaders["X-YouTube-Client-Version"] = client.clientVersion;
+
+      const data = await postInnerTube(
+        "player",
+        {
+          context: { client },
+          videoId: cleanId,
+          contentCheckOk: true,
+          racyCheckOk: true,
+        },
+        signal,
+        clientHeaders
+      );
+
+      const playability = asRecord(data.playabilityStatus);
+      if (asString(playability?.status) !== "OK") continue;
+
+      const streamingData = asRecord(data.streamingData);
+      const muxed = pickBestMuxedVideoFormat(streamingData);
+      if (muxed?.url) return muxed.url;
+
+      const hlsManifestUrl = asString(streamingData?.hlsManifestUrl).trim();
+      if (hlsManifestUrl && !hlsFallback) hlsFallback = hlsManifestUrl;
+    } catch {
+      if (signal?.aborted) return null;
+    }
+  }
+
+  return hlsFallback;
+}
+
 // ---------------------------------------------------------------------------
 // Live Synced Lyrics (LRCLIB primary + YouTube Music browse fallback)
 // ---------------------------------------------------------------------------

@@ -4,6 +4,7 @@
 import { cleanup, keymap, mount, platform, View, windowSize } from "nsh";
 import { currentWindow, isAvailable as isDesktopAvailable } from "nsh/desktop";
 import { createDesktopRuntime } from "./src/runtime/desktop_runtime";
+import { createNativeAudioMediaService, hasNativeAudioPlayer } from "./src/runtime/native_audio_media_service";
 import { createAppController } from "./src/native/app_controller";
 import { AppOverlays, PlaybackErrorBanner } from "./src/native/app_overlays";
 import { AppRoutes } from "./src/native/app_routes";
@@ -18,12 +19,16 @@ import { FloatingDock } from "./src/native/shell/FloatingDock";
 import type { LayoutMode } from "./src/native/v1_props";
 import type { KawarpSeeds } from "./src/themes";
 
+const hasBridgeToken = () => {
+  try { return typeof process !== "undefined" && Boolean((process.env as Record<string, string | undefined>)?.PREET_BRIDGE_TOKEN?.trim()); } catch { return false; }
+};
+
 function PreetApp() {
   configureGlassPlatform(() => platform);
   if (isDesktopAvailable) {
     currentWindow().set({ titleBar: { style: "hidden", height: 52, controls: "system" } });
   }
-  const runtime = createDesktopRuntime();
+  const runtime = createDesktopRuntime(!hasBridgeToken() && hasNativeAudioPlayer() ? { media: createNativeAudioMediaService() } : undefined);
   const c = createAppController(runtime);
 
   keymap.bind("mod+k", () => c.togglePalette(), { when: "always" });

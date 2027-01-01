@@ -1,6 +1,7 @@
 // Preet desktop — left Now Playing media pane (artwork / video stage, title, artist).
 // Translucent ink_active tints & subtle hairlines over Kawarp backdrop; zero raw hex, zero blur.
-import { Image, Text, View } from "nsh";
+import { effect, Image, signal, Text, View, Video } from "nsh";
+import { fetchVideoStreamUrl } from "../../ytmusic_live";
 import type { Track } from "../../model/player_model";
 import type { ResolvedTheme } from "../../themes";
 import { parseColorToRgba } from "../../kawarp_shader";
@@ -459,6 +460,36 @@ function VideoStage(props: {
   const tintBg = parseColorToRgba(t.tokens.ink_active, isDark ? 0.08 : 0.06);
   const hairline = parseColorToRgba(t.tokens.ink_active, isDark ? 0.16 : 0.12);
   const url = () => artworkUrl(props.track);
+  const videoSrc = signal<string | null>(null);
+  const videoFailed = signal(false);
+
+  effect(() => {
+    const vid = props.track?.videoId?.trim() || "";
+    videoFailed.set(false);
+    if (!vid) {
+      videoSrc.set(null);
+      return;
+    }
+    let cancelled = false;
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    videoSrc.set(null);
+    void fetchVideoStreamUrl(vid, ctrl?.signal)
+      .then((resolved) => {
+        if (!cancelled) videoSrc.set(resolved);
+      })
+      .catch(() => {
+        if (!cancelled) videoFailed.set(true);
+      });
+    return () => {
+      cancelled = true;
+      try {
+        ctrl?.abort();
+      } catch {
+        // Ignore.
+      }
+    };
+  });
+
   const focusRing = { outlineWidth: 2, outlineColor: t.tokens.focus, outlineStyle: "solid" as const, outlineOffset: 2 };
   return (
     <DepthFrame theme={t} aspectRatio={16 / 9} testID="stage-media-frame">
@@ -467,19 +498,34 @@ function VideoStage(props: {
         style={{ width: "100%", height: "100%", borderRadius: 18, overflow: "hidden", backgroundColor: parseColorToRgba(t.tokens.foundation, isDark ? 0.72 : 0.12) }}
       >
         <If
-          when={url().length > 0}
+          when={!videoFailed() && videoSrc() !== null}
           else={
-            <View style={{ width: "100%", height: "100%", backgroundColor: "transparent", alignItems: "center", justifyContent: "center" }}>
-              <View style={{ width: 64, height: 64, borderRadius: 32, borderWidth: 1, borderColor: hairline, backgroundColor: tintBg, alignItems: "center", justifyContent: "center" }}>
-                <PreetIcon name="video" size={28} color={t.tokens.ink_distant} />
-              </View>
-            </View>
+            <If
+              when={url().length > 0}
+              else={
+                <View style={{ width: "100%", height: "100%", backgroundColor: "transparent", alignItems: "center", justifyContent: "center" }}>
+                  <View style={{ width: 64, height: 64, borderRadius: 32, borderWidth: 1, borderColor: hairline, backgroundColor: tintBg, alignItems: "center", justifyContent: "center" }}>
+                    <PreetIcon name="video" size={28} color={t.tokens.ink_distant} />
+                  </View>
+                </View>
+              }
+            >
+              <Image
+                src={url()}
+                accessibilityLabel={`${trackTitle(props.track)} video preview`}
+                style={{ width: "100%", height: "100%", objectFit: "cover", backgroundColor: parseColorToRgba(t.tokens.ink_active, isDark ? 0.05 : 0.04) }}
+              />
+            </If>
           }
         >
-          <Image
-            src={url()}
-            accessibilityLabel={`${trackTitle(props.track)} video preview`}
-            style={{ width: "100%", height: "100%", objectFit: "cover", backgroundColor: parseColorToRgba(t.tokens.ink_active, isDark ? 0.05 : 0.04) }}
+          <Video
+            src={videoSrc() as string}
+            poster={url() || undefined}
+            paused={false}
+            muted={true}
+            controls={true}
+            onError={() => videoFailed.set(true)}
+            style={{ width: "100%", height: "100%" }}
           />
         </If>
         <View
@@ -507,62 +553,64 @@ function VideoStage(props: {
           </If>
           <Text style={{ fontSize: 10, lineHeight: 14, fontWeight: "700", letterSpacing: 0.6, color: props.isLive === true ? t.tokens.destructive : t.tokens.ink_active }}>{props.isLive === true ? "LIVE" : "VIDEO"}</Text>
         </View>
-        <View
-          style={{
-            position: "absolute",
-            top: 0,
-            right: 0,
-            bottom: 0,
-            left: 0,
-            backgroundColor: parseColorToRgba(t.tokens.foundation, isDark ? 0.28 : 0.18),
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 12,
-          }}
-        >
+        <If when={videoFailed() || videoSrc() === null}>
           <View
             style={{
-              flexDirection: "row",
+              position: "absolute",
+              top: 0,
+              right: 0,
+              bottom: 0,
+              left: 0,
+              backgroundColor: parseColorToRgba(t.tokens.foundation, isDark ? 0.28 : 0.18),
               alignItems: "center",
-              gap: 10,
-              borderRadius: 999,
-              borderWidth: 1,
-              borderColor: hairline,
-              backgroundColor: parseColorToRgba(t.tokens.ink_active, isDark ? 0.12 : 0.1),
-              paddingLeft: 10,
-              paddingRight: 10,
-              paddingTop: 8,
-              paddingBottom: 8,
+              justifyContent: "center",
+              padding: 12,
             }}
           >
-            <View style={{ width: 40, height: 40, borderRadius: 20, borderWidth: 1, borderColor: hairline, backgroundColor: tintBg, alignItems: "center", justifyContent: "center" }}>
-              <PreetIcon name="video" size={20} color={t.tokens.accent_vivid} />
-            </View>
             <View
-              testID="stage-open-full-video"
-              role="button"
-              accessibilityLabel="Open Full Video"
-              onPress={() => props.onOpenFullVideo?.()}
-              hoverStyle={{ opacity: 0.92 }}
-              activeStyle={{ opacity: 0.82 }}
-              focusVisibleStyle={focusRing}
               style={{
-                minHeight: 44,
-                minWidth: 44,
                 flexDirection: "row",
                 alignItems: "center",
-                justifyContent: "center",
-                gap: 8,
+                gap: 10,
                 borderRadius: 999,
-                backgroundColor: t.tokens.accent_vivid,
-                paddingLeft: 16,
-                paddingRight: 16,
+                borderWidth: 1,
+                borderColor: hairline,
+                backgroundColor: parseColorToRgba(t.tokens.ink_active, isDark ? 0.12 : 0.1),
+                paddingLeft: 10,
+                paddingRight: 10,
+                paddingTop: 8,
+                paddingBottom: 8,
               }}
             >
-              <Text style={{ fontSize: 13, fontWeight: "700", color: t.tokens.on_accent }}>Open Full Video</Text>
+              <View style={{ width: 40, height: 40, borderRadius: 20, borderWidth: 1, borderColor: hairline, backgroundColor: tintBg, alignItems: "center", justifyContent: "center" }}>
+                <PreetIcon name="video" size={20} color={t.tokens.accent_vivid} />
+              </View>
+              <View
+                testID="stage-open-full-video"
+                role="button"
+                accessibilityLabel="Open Full Video"
+                onPress={() => props.onOpenFullVideo?.()}
+                hoverStyle={{ opacity: 0.92 }}
+                activeStyle={{ opacity: 0.82 }}
+                focusVisibleStyle={focusRing}
+                style={{
+                  minHeight: 44,
+                  minWidth: 44,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 8,
+                  borderRadius: 999,
+                  backgroundColor: t.tokens.accent_vivid,
+                  paddingLeft: 16,
+                  paddingRight: 16,
+                }}
+              >
+                <Text style={{ fontSize: 13, fontWeight: "700", color: t.tokens.on_accent }}>Open Full Video</Text>
+              </View>
             </View>
           </View>
-        </View>
+        </If>
       </View>
     </DepthFrame>
   );

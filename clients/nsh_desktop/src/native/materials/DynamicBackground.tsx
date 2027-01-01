@@ -1,6 +1,6 @@
 // Preet desktop — dynamic ambient background surface (Kawarp shader, gradient, or solid).
 // Semantic tokens only: zero raw hex colors.
-import { Image, Shader, ShaderEffect, View, computed, effect, signal } from "nsh";
+import { Image, Shader, ShaderEffect, View, computed, effect, platform, signal } from "nsh";
 import type { ViewStyle } from "nsh";
 import { parseColorToRgba } from "../../kawarp_shader";
 import type { KawarpSeeds, ResolvedTheme } from "../../themes";
@@ -48,6 +48,8 @@ function seedKey(seeds: KawarpSeeds): string {
 }
 
 export function DynamicBackground(props: DynamicBackgroundProps) {
+  const isAndroid =
+    typeof platform === "object" && platform !== null && platform.os === "android";
   const shaderFailed = signal(false);
   const artworkImgFailed = signal(false);
   const transitionSeeds = signal<KawarpSeeds | null>(null);
@@ -125,6 +127,7 @@ export function DynamicBackground(props: DynamicBackgroundProps) {
 
   const showArtworkKawarp = computed(
     () =>
+      !isAndroid &&
       mode() !== "solid" &&
       props.flatBackground !== true &&
       (activeArtworkUrl() !== null || prevArtworkUrl() !== null) &&
@@ -360,7 +363,15 @@ export function DynamicBackground(props: DynamicBackgroundProps) {
       </If>
 
       <If when={mode() === "shader"}>
-        <View style={{ ...FILL_STYLE, pointerEvents: "none", ...props.style }}>
+        <View
+          style={{
+            ...FILL_STYLE,
+            backgroundImage: activeFallbackCss(),
+            backgroundColor: resolved().foundation,
+            pointerEvents: "none",
+            ...props.style,
+          }}
+        >
           <Shader
             source={DYNAMIC_BACKGROUND_WGSL}
             uniforms={activeUniforms()}
