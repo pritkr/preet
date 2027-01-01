@@ -2,7 +2,7 @@
 // Zero raw hex literals; semantic tokens only. ZERO blur inside virtual/list rows.
 // Clean fallback when video stream is unavailable or errored.
 
-import { effect, Image, Scroll, signal, Text, View, Video, type KeyEvent } from "nsh";
+import { effect, Image, Scroll, signal, Text, View, Video, WebView, type KeyEvent } from "nsh";
 import { parseColorToRgba } from "../../kawarp_shader";
 import { fetchVideoStreamUrl } from "../../ytmusic_live";
 import type { SkipSegment } from "../../api/sponsorblock_ryd";
@@ -444,7 +444,7 @@ export function MusicVideoView(props: MusicVideoViewProps) {
           />
         </If>
 
-        {/* Native cross-platform video surface */}
+        {/* Native cross-platform video surface (direct MP4 or YouTube embed fallback) */}
         <If when={showVideoSurface}>
           <Video
             src={resolvedVideoUrl() as string}
@@ -454,6 +454,22 @@ export function MusicVideoView(props: MusicVideoViewProps) {
             volume={1}
             rate={speedState.rate}
             onError={() => videoError.set(true)}
+            style={{
+              position: "absolute",
+              top: 0,
+              right: 0,
+              bottom: 0,
+              left: 0,
+              width: "100%",
+              height: "100%",
+            }}
+          />
+        </If>
+        <If when={props.mediaMode === "video" && !showVideoSurface && Boolean(props.video.videoId)}>
+          <WebView
+            src={`https://www.youtube.com/embed/${encodeURIComponent(props.video.videoId)}?autoplay=1&playsinline=1&rel=0&modestbranding=1`}
+            javaScriptEnabled={true}
+            scrollable={false}
             style={{
               position: "absolute",
               top: 0,

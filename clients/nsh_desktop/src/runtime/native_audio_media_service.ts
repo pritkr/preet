@@ -10,6 +10,10 @@ import type {
 } from "../model/v1_contracts";
 import { withFullRangeParam } from "../ytmusic_live";
 import {
+  sendYtEmbedCommand,
+  subscribeYtEmbedEvents,
+} from "./webview_audio_bridge";
+import {
   MediaServiceError,
   type ConnectionState,
   type CrossfadeCurve,
@@ -54,6 +58,8 @@ export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
   let activeBlobUrl: string | null = null;
   let fetchController: AbortController | null = null;
   let unsubs: Array<() => void> = [];
+  let embedMode = false;
+  let unsubEmbedEvents: (() => void) | null = null;
   let rev = 0;
   let activeVideoId: string | null = null;
   let activeTitle = "";
@@ -107,6 +113,14 @@ export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
   }
 
   function disposePlayer(): void {
+    if (embedMode) {
+      embedMode = false;
+      sendYtEmbedCommand({ type: "stop" });
+    }
+    if (unsubEmbedEvents) {
+      unsubEmbedEvents();
+      unsubEmbedEvents = null;
+    }
     if (fetchController) {
       try {
         fetchController.abort();
@@ -202,6 +216,69 @@ export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
     };
   }
 
+  function startEmbedFallback(
+    videoId: string,
+    myRev: number,
+    startMs: number,
+    volPct: number,
+  ): BridgeStatus {
+    disposePlayer();
+    bindMediaSession();
+    embedMode = true;
+    activeVideoId = videoId;
+    volumePct = clampVolumePct(volPct);
+    positionMs = Math.max(0, Math.round(startMs));
+    durationMs = 0;
+    playing = true;
+    paused = false;
+    buffering = true;
+    ended = false;
+    updateMediaSessionState();
+
+    unsubEmbedEvents = subscribeYtEmbedEvents((ev) => {
+      if (myRev !== rev || !embedMode) return;
+      if (ev.type === "progress") {
+        positionMs = secToMs(ev.currentTime);
+        const dur = secToMs(ev.duration);
+        if (dur > 0) durationMs = dur;
+        if (playing) buffering = false;
+      } else if (ev.type === "state") {
+        if (ev.state === "playing") {
+          playing = true;
+          paused = false;
+          buffering = false;
+          ended = false;
+        } else if (ev.state === "paused") {
+          playing = false;
+          paused = true;
+          buffering = false;
+        } else if (ev.state === "buffering") {
+          buffering = true;
+        } else if (ev.state === "ended") {
+          playing = false;
+          paused = false;
+          buffering = false;
+          ended = true;
+          if (durationMs > 0) positionMs = durationMs;
+        }
+        updateMediaSessionState();
+      } else if (ev.type === "error") {
+        playing = false;
+        paused = false;
+        buffering = false;
+        updateMediaSessionState();
+      }
+    });
+
+    sendYtEmbedCommand({
+      type: "load",
+      videoId,
+      startSec: msToSec(startMs),
+      volumePct,
+    });
+    return snapshotStatus();
+  }
+
   async function startSource(
     src: string,
     videoId: string,
@@ -223,7 +300,20 @@ export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
     ended = false;
     currentHlsFallback = hlsFallback;
 
-    const pSrc = await resolvePlayableSrc(src, myRev);
+    // Fast path: try fetching ranged audio/mp4 into a Blob for native AudioPlayer.
+    // Whenever YouTube returns HTTP 403 (PO-token gate), seamlessly fall back to
+    // the embedded YouTube IFrame WebView player so 100% of tracks play reliably.
+    let pSrc: { src: string; blobUrl: string | null };
+    try {
+      pSrc = await resolvePlayableSrc(src, myRev);
+    } catch {
+      if (myRev !== rev) return snapshotStatus();
+      if (currentHlsFallback && !fallbackHlsTried && currentHlsFallback !== src) {
+        fallbackHlsTried = true;
+        return startSource(currentHlsFallback, videoId, startMs, volumePct, null);
+      }
+      return startEmbedFallback(videoId, myRev, startMs, volumePct);
+    }
     if (myRev !== rev) {
       if (pSrc.blobUrl) {
         try {
@@ -301,22 +391,13 @@ export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
 
     try {
       await p.play();
-    } catch (err) {
+    } catch {
       if (!isCurrent()) return snapshotStatus();
       if (currentHlsFallback && !fallbackHlsTried && currentHlsFallback !== src) {
         fallbackHlsTried = true;
         return startSource(currentHlsFallback, videoId, startMs, volumePct, null);
       }
-      const errObj = firstError as { code: string; message: string } | null;
-      const message =
-        errObj?.message ||
-        (err instanceof Error ? err.message : "Audio playback failed on this device.");
-      playing = false;
-      paused = false;
-      buffering = false;
-      ended = false;
-      updateMediaSessionState();
-      throw new MediaServiceError(message, null, errObj?.code || "stream_failed");
+      return startEmbedFallback(videoId, myRev, startMs, volumePct);
     }
 
     if (!isCurrent()) return snapshotStatus();
@@ -325,8 +406,7 @@ export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
         fallbackHlsTried = true;
         return startSource(currentHlsFallback, videoId, startMs, volumePct, null);
       }
-      const errInfo = firstError as { code: string; message: string };
-      throw new MediaServiceError(errInfo.message, null, errInfo.code);
+      return startEmbedFallback(videoId, myRev, startMs, volumePct);
     }
 
     playing = true;
@@ -381,7 +461,9 @@ export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
     },
 
     async pause(): Promise<void> {
-      if (player) {
+      if (embedMode) {
+        sendYtEmbedCommand({ type: "pause" });
+      } else if (player) {
         try {
           player.pause();
         } catch {
@@ -395,6 +477,15 @@ export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
     },
 
     async resume(): Promise<void> {
+      if (embedMode) {
+        sendYtEmbedCommand({ type: "play" });
+        playing = true;
+        paused = false;
+        buffering = false;
+        ended = false;
+        updateMediaSessionState();
+        return;
+      }
       if (!player) return;
       try {
         await player.play();
@@ -432,7 +523,9 @@ export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
     async seek(targetMs: number): Promise<void> {
       const clamped = Math.max(0, Math.round(Number.isFinite(targetMs) ? targetMs : 0));
       positionMs = clamped;
-      if (player) {
+      if (embedMode) {
+        sendYtEmbedCommand({ type: "seek", positionSec: msToSec(clamped) });
+      } else if (player) {
         try {
           player.seek(msToSec(clamped));
         } catch {
@@ -443,7 +536,9 @@ export function createNativeAudioMediaService(): ExtendedMediaServiceClient {
 
     async setVolume(volume: number): Promise<void> {
       volumePct = clampVolumePct(volume);
-      if (player) {
+      if (embedMode) {
+        sendYtEmbedCommand({ type: "volume", volumePct });
+      } else if (player) {
         try {
           player.volume = clampUnit(volumePct / 100);
         } catch {

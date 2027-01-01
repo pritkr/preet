@@ -9,6 +9,7 @@ import { createAppController } from "./src/native/app_controller";
 import { AppOverlays, PlaybackErrorBanner } from "./src/native/app_overlays";
 import { AppRoutes } from "./src/native/app_routes";
 import { DynamicBackground } from "./src/native/materials/DynamicBackground";
+import { EmbeddedYouTubeEngine } from "./src/native/player/EmbeddedYouTubeEngine";
 import type { AnimatedBackgroundPreset } from "./src/native/materials/dynamic_background_model";
 import { configureGlassPlatform } from "./src/native/materials/glass_policy";
 import { SidebarNav } from "./src/native/shell/SidebarNav";
@@ -61,7 +62,8 @@ function PreetApp() {
 
   return (
     <View style={{ flex: 1, position: "relative", overflow: "hidden" }}>
-      <Each of={[`${c.shellKey()}:${effectiveMode()}`]} key={(value) => value}>
+      <If when={!hasBridgeToken()}><EmbeddedYouTubeEngine /></If>
+      <Each of={[`${c.shellKey()}:${effectiveMode()}:${Math.round(safeArea().top)}:${Math.round(safeArea().bottom)}`]} key={(value) => value}>
         {() => {
           const t = c.resolvedTheme();
           const mode = effectiveMode();
