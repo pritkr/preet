@@ -161,6 +161,8 @@ export function DynamicBackground(props: DynamicBackgroundProps) {
       is_dark: isDark() ? 1 : 0,
     };
   });
+  // Combine optional CSS pre-blur (eliminates tap ghosting on macOS/Windows) with
+  // the in-shader 13-tap UV-space blur (guarantees smooth islands on Linux/wgpu).
   const artworkPreBlur = "blur(14px)";
 
   const showArtworkKawarp = computed(

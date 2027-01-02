@@ -270,10 +270,18 @@ export function LyricsPanel(props: ExtendedLyricsPanelProps) {
                     activeStyle={timed ? { backgroundColor: parseColorToRgba(t.tokens.ink_active, 0.1) } : undefined}
                     focusVisibleStyle={timed ? focusRingStyle : undefined}
                     style={{ minHeight: 44, paddingLeft: 12, paddingRight: 20, paddingTop: props.compact ? 6 : 8, paddingBottom: props.compact ? 6 : 8, borderRadius: 12, backgroundColor: "transparent" }}>
-                    <If when={showWords} else={<Text style={{ fontSize: lineFontSize, lineHeight, fontWeight: weight, letterSpacing: isActive ? -0.3 : -0.1, color: ink }}>{formatLyricDisplayLine(line(), currentScriptMode())}</Text>}>
+                    <If when={showWords} else={<Text style={{ fontSize: lineFontSize, lineHeight, fontWeight: weight, letterSpacing: isActive ? -0.3 : -0.1, color: ink, transform: isActive || isUnsynced ? "scale(1)" : isNear ? "scale(0.985)" : "scale(0.97)", ...(props.reducedMotion ? {} : { transitionProperty: "color, transform", transitionDuration: 260, transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)" }) }}>{formatLyricDisplayLine(line(), currentScriptMode())}</Text>}>
                       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "flex-start", columnGap: 10, rowGap: devanagariLine ? 6 : 4 }}>
                         <Each of={transformLyricLineWords(line().words, currentScriptMode())} key="index">
-                          {(word, wordIndex) => <Text style={{ fontSize: lineFontSize, lineHeight, fontWeight: "700", letterSpacing: -0.3, color: currentActiveWord() >= 0 && wordIndex() <= currentActiveWord() ? t.tokens.ink_active : parseColorToRgba(t.tokens.ink_active, 0.42) }}>{word()}</Text>}
+                          {(word, wordIndex) => {
+                            const activeWord = currentActiveWord();
+                            const idx = wordIndex();
+                            const isCurrentWord = activeWord >= 0 && idx === activeWord;
+                            const isSungWord = activeWord >= 0 && idx <= activeWord;
+                            return (
+                              <Text style={{ fontSize: lineFontSize, lineHeight, fontWeight: "700", letterSpacing: -0.3, color: isSungWord ? t.tokens.ink_active : parseColorToRgba(t.tokens.ink_active, 0.42), transform: isCurrentWord && !props.reducedMotion ? "translateY(-1.5px) scale(1.04)" : "translateY(0px) scale(1)", ...(props.reducedMotion ? {} : { transitionProperty: "color, transform", transitionDuration: 180, transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)" }) }}>{word()}</Text>
+                            );
+                          }}
                         </Each>
                       </View>
                     </If>

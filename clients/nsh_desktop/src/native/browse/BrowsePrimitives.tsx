@@ -1,5 +1,5 @@
 // Preet desktop v1 browse primitives — Aeri-grade solid surfaces, semantic tokens only, zero blur in rows.
-import { Canvas, Image, Path2D, Scroll, Text, View } from "nsh";
+import { Canvas, Image, Path2D, Scroll, Text, View, signal } from "nsh";
 import { Input } from "nsh/base";
 import type { JSX } from "nsh/jsx-runtime";
 import { parseColorToRgba } from "../../kawarp_shader";
@@ -480,22 +480,49 @@ export interface HorizontalShelfProps {
   readonly children?: JSX.Element;
   readonly gap?: number;
   readonly testID?: string;
+  readonly index?: number;
+  readonly reducedMotion?: boolean;
 }
 
 export function HorizontalShelf(props: HorizontalShelfProps) {
   const gap =
     typeof props.gap === "number" && Number.isFinite(props.gap) ? props.gap : 16;
+  const reduced = props.reducedMotion === true;
+  const delayMs = Math.min(Math.max(0, props.index ?? 0) * 36, 144);
+  const revealed = signal(reduced || typeof requestAnimationFrame !== "function");
+  if (!revealed()) {
+    requestAnimationFrame(() => revealed.set(true));
+  }
   return (
-    <Scroll
-      horizontal
-      scrollbar={false}
-      testID={props.testID ?? "horizontal-shelf"}
-      style={{ flexGrow: 0, flexShrink: 0, width: "100%", minWidth: 0, overflow: "hidden" }}
+    <View
+      style={{
+        flexGrow: 0,
+        flexShrink: 0,
+        width: "100%",
+        minWidth: 0,
+        opacity: revealed() ? 1 : 0,
+        transform: revealed() ? "translateY(0px)" : "translateY(12px)",
+        ...(reduced
+          ? {}
+          : {
+              transitionProperty: "opacity, transform",
+              transitionDuration: 260,
+              transitionDelay: delayMs,
+              transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)",
+            }),
+      }}
     >
-      <View style={{ flexDirection: "row", alignItems: "flex-start", gap, paddingTop: 2, paddingBottom: 2 }}>
-        {props.children}
-      </View>
-    </Scroll>
+      <Scroll
+        horizontal
+        scrollbar={false}
+        testID={props.testID ?? "horizontal-shelf"}
+        style={{ flexGrow: 0, flexShrink: 0, width: "100%", minWidth: 0, overflow: "hidden" }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "flex-start", gap, paddingTop: 2, paddingBottom: 2 }}>
+          {props.children}
+        </View>
+      </Scroll>
+    </View>
   );
 }
 
@@ -550,6 +577,11 @@ export interface QuickPicksGridProps {
 export function QuickPicksGrid(props: QuickPicksGridProps) {
   const t = props.theme;
   const s = createBrowseStyles(t, props.allowAmbient);
+  const reduced = t.reducedMotion === true;
+  const revealed = signal(reduced || typeof requestAnimationFrame !== "function");
+  if (!revealed()) {
+    requestAnimationFrame(() => revealed.set(true));
+  }
   const columns = () => chunkColumns(props.tracks, 3);
   const liked = (tr: Track) => Array.isArray(props.likedIds) && props.likedIds.includes(tr.videoId);
   const canQueue = () =>
@@ -563,9 +595,28 @@ export function QuickPicksGrid(props: QuickPicksGridProps) {
     >
       <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 24, paddingTop: 2, paddingBottom: 2, paddingRight: 8 }}>
         <Each of={columns()} key="index">
-          {(column) => (
-            <View style={{ width: 320, flexShrink: 0, gap: 4 }}>
-              <Each of={column()} key="index">
+          {(column, colIdx) => {
+            const delayMs = Math.min((colIdx() ?? 0) * 22, 132);
+            const animateCol = !reduced && (colIdx() ?? 0) < 12;
+            return (
+              <View
+                style={{
+                  width: 320,
+                  flexShrink: 0,
+                  gap: 4,
+                  opacity: animateCol ? (revealed() ? 1 : 0) : 1,
+                  transform: animateCol ? (revealed() ? "translateY(0px)" : "translateY(8px)") : "translateY(0px)",
+                  ...(animateCol
+                    ? {
+                        transitionProperty: "opacity, transform",
+                        transitionDuration: 220,
+                        transitionDelay: delayMs,
+                        transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)",
+                      }
+                    : {}),
+                }}
+              >
+                <Each of={column()} key="index">
                 {(track) => (
                   <View
                     style={{
@@ -709,8 +760,9 @@ export function QuickPicksGrid(props: QuickPicksGridProps) {
                   </View>
                 )}
               </Each>
-            </View>
-          )}
+              </View>
+            );
+          }}
         </Each>
       </View>
     </Scroll>

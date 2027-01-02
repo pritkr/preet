@@ -1809,8 +1809,14 @@ export function createAppController(
   function toggleMediaMode(): void {
     const next: MediaPlaybackMode = mediaMode() === "video" ? "audio" : "video";
     setMediaMode(next);
-    if (next === "video" && activeTrack()) extendedRoute.set("video");
-    else if (next === "audio" && extendedRoute() === "video") clearExtendedRoute();
+    if (next === "video" && activeTrack()) {
+      extendedRoute.set("video");
+      if (runtime.nav.getSnapshot().overlay === "now_playing") {
+        runtime.nav.setOverlay(null);
+      }
+    } else if (next === "audio" && extendedRoute() === "video") {
+      clearExtendedRoute();
+    }
   }
 
   function setVideoQuality(quality: VideoQuality): void {

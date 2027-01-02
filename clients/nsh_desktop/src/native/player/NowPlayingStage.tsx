@@ -16,6 +16,7 @@ import { DynamicBackground } from "./DynamicBackground";
 import { OutputDevicesPopup } from "./OutputDevicesPopup";
 import { SYSTEM_DEFAULT_DEVICE, type AudioOutputDevice } from "./output_devices";
 import { parseColorToRgba } from "../../kawarp_shader";
+import { upgradeArtworkUrl } from "./artwork_url";
 
 export interface StageProps extends NowPlayingStageProps {
   readonly mediaMode?: "song" | "video";
@@ -85,14 +86,23 @@ function errorMessage(error: PlaybackErrorKind | null | undefined): string {
 function HeroArtwork(props: { readonly theme: ResolvedTheme; readonly track: Track | null; readonly compact: boolean }) {
   const t = props.theme;
   const isDark = t.polarity === "dark";
-  const url = () => artworkUrl(props.track);
+  const failedPrimary = signal("");
+  const upgraded = () => upgradeArtworkUrl(artworkUrl(props.track), props.compact ? 256 : 1200);
+  const url = () => {
+    const up = upgraded();
+    return failedPrimary() === up.primary && up.fallback ? up.fallback : up.primary;
+  };
+  const onArtError = () => {
+    const up = upgraded();
+    if (up.fallback && failedPrimary() !== up.primary) failedPrimary.set(up.primary);
+  };
   const size = () => (props.compact ? 72 : undefined);
   if (props.compact) {
     return (
       <View style={{ flexDirection: "row", alignItems: "center", gap: 14 }}>
         <View style={{ width: size(), height: size(), borderRadius: 10, overflow: "hidden", backgroundColor: parseColorToRgba(t.tokens.ink_active, 0.08), flexShrink: 0 }}>
           <If when={url().length > 0} else={<View style={{ width: 72, height: 72, alignItems: "center", justifyContent: "center" }}><PreetIcon name="music" size={24} color={t.tokens.ink_distant} /></View>}>
-            <Image src={url()} accessibilityLabel={`${trackTitle(props.track)} artwork`} style={{ width: 72, height: 72, borderRadius: 10, objectFit: "cover" }} />
+            <Image src={url()} onError={onArtError} accessibilityLabel={`${trackTitle(props.track)} artwork`} style={{ width: 72, height: 72, borderRadius: 10, objectFit: "cover" }} />
           </If>
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
@@ -126,7 +136,7 @@ function HeroArtwork(props: { readonly theme: ResolvedTheme; readonly track: Tra
             </View>
           }
         >
-          <Image src={url()} accessibilityLabel={`${trackTitle(props.track)} artwork`} style={{ width: "100%", height: "100%", borderRadius: 12, objectFit: "cover" }} />
+          <Image src={url()} onError={onArtError} accessibilityLabel={`${trackTitle(props.track)} artwork`} style={{ width: "100%", height: "100%", borderRadius: 12, objectFit: "cover" }} />
         </If>
       </View>
       <View style={{ gap: 6 }}>
@@ -275,6 +285,22 @@ export function NowPlayingStage(props: StageProps) {
           <View testID="now-playing-close" role="button" accessibilityLabel="Close now playing" onPress={props.onClose} hoverStyle={{ backgroundColor: parseColorToRgba(t.tokens.ink_active, 0.12) }} activeStyle={{ backgroundColor: parseColorToRgba(t.tokens.ink_active, 0.2) }} focusVisibleStyle={focusStyle(t)} style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" }}>
             <PreetIcon name="chevron_down" size={18} color={parseColorToRgba(t.tokens.ink_active, 0.78)} />
           </View>
+          <If when={showModeToggle()}>
+            <View role="tablist" accessibilityLabel="Playback mode" style={{ flexDirection: "row", alignItems: "center", width: 148, height: 44, justifyContent: "center" }}>
+              <View style={{ flexDirection: "row", alignItems: "center", width: 148, height: 36, borderRadius: 18, padding: 3, backgroundColor: parseColorToRgba(t.tokens.ink_active, 0.1) }}>
+                <Each of={["song", "video"] as const} key={(m) => m}>
+                  {(m) => {
+                    const selected = () => mediaMode() === m();
+                    return (
+                      <View testID={`stage-media-mode-${m()}`} role="tab" accessibilityLabel={m() === "song" ? "Song" : "Video"} accessibilityState={{ selected: selected() }} onPress={() => changeMediaMode(m())} hoverStyle={{ backgroundColor: selected() ? t.tokens.ink_active : parseColorToRgba(t.tokens.ink_active, 0.12) }} activeStyle={{ backgroundColor: selected() ? t.tokens.ink_active : parseColorToRgba(t.tokens.ink_active, 0.2) }} focusVisibleStyle={focusStyle(t)} style={{ flex: 1, minHeight: 30, borderRadius: 15, alignItems: "center", justifyContent: "center", backgroundColor: selected() ? t.tokens.ink_active : "transparent" }}>
+                        <Text style={{ fontSize: 13, lineHeight: 18, fontWeight: "600", color: selected() ? t.tokens.foundation : t.tokens.ink_active }}>{m() === "song" ? "Song" : "Video"}</Text>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+            </View>
+          </If>
           <View testID="now-playing-more" role="button" accessibilityLabel="More options" accessibilityState={{ expanded: showMenu() }} onPress={() => { showOutputs.set(false); showMenu.set(!showMenu()); }} hoverStyle={{ backgroundColor: parseColorToRgba(t.tokens.ink_active, 0.2) }} activeStyle={{ backgroundColor: parseColorToRgba(t.tokens.ink_active, 0.28) }} focusVisibleStyle={focusStyle(t)} style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: parseColorToRgba(t.tokens.ink_active, showMenu() ? 0.22 : 0.12), alignItems: "center", justifyContent: "center" }}>
             <Text style={{ fontSize: 16, lineHeight: 18, fontWeight: "700", letterSpacing: 1, color: t.tokens.ink_active }}>⋯</Text>
           </View>
@@ -285,11 +311,6 @@ export function NowPlayingStage(props: StageProps) {
                 <MenuTabItem theme={t} label="Queue" selected={!showRelated() && props.activeTab === "queue"} testID="now-playing-tab-queue" onPress={() => selectTab("queue")} />
                 <MenuTabItem theme={t} label="Related" selected={showRelated()} testID="now-playing-tab-related" onPress={selectRelated} />
               </View>
-              <If when={showModeToggle()}>
-                <View style={{ flexDirection: "row", gap: 4, paddingTop: 4 }}>
-                  <MenuTabItem theme={t} label={mediaMode() === "song" ? "Song" : "Video"} selected={true} testID={`stage-media-mode-${mediaMode()}`} onPress={() => changeMediaMode(mediaMode() === "song" ? "video" : "song")} />
-                </View>
-              </If>
               <If when={hasOutputDevices()}>
                 <View testID="now-playing-output-devices" role="button" accessibilityLabel="Output devices" onPress={() => { showMenu.set(false); showOutputs.set(true); }} hoverStyle={{ backgroundColor: parseColorToRgba(t.tokens.ink_active, 0.12) }} focusVisibleStyle={focusStyle(t)} style={{ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 10, borderRadius: 10, paddingLeft: 14, paddingRight: 14 }}>
                   <PreetIcon name="volume" size={15} color={parseColorToRgba(t.tokens.ink_active, 0.78)} />
@@ -333,8 +354,16 @@ export function NowPlayingStage(props: StageProps) {
           </If>
         </If>
 
-        <View style={{ borderTopWidth: 1, borderTopColor: parseColorToRgba(t.tokens.ink_active, 0.08), backgroundColor: t.polarity === "dark" ? "rgba(12, 10, 14, 0.56)" : parseColorToRgba(t.tokens.foundation, 0.72), paddingLeft: compact() ? 12 : 24, paddingRight: compact() ? 12 : 24, paddingTop: 6, paddingBottom: 6 }}>
-          <TransportBar theme={t} variant="dock" status={props.status} positionMs={props.positionMs} durationMs={props.durationMs} volume={props.volume} muted={props.muted} repeat={props.repeat} shuffle={props.shuffle} onPlayPause={props.onPlayPause} onPrev={props.onPrev} onNext={props.onNext} onSeekPreview={props.onSeekPreview} onSeekCommit={props.onSeekCommit} onSetVolume={props.onSetVolume} onToggleMute={props.onToggleMute} onToggleShuffle={props.onToggleShuffle} onCycleRepeat={props.onCycleRepeat} />
+        <View style={{ borderTopWidth: 1, borderTopColor: parseColorToRgba(t.tokens.ink_active, 0.1), backgroundColor: parseColorToRgba(t.tokens.foundation, t.polarity === "dark" ? 0.38 : 0.44), paddingLeft: compact() ? 12 : 24, paddingRight: compact() ? 12 : 24, paddingTop: 6, paddingBottom: 6, flexDirection: compact() ? "column" : "row", alignItems: compact() ? "stretch" : "center", gap: compact() ? 4 : 12 }}>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <TransportBar theme={t} variant="dock" status={props.status} positionMs={props.positionMs} durationMs={props.durationMs} volume={props.volume} muted={props.muted} repeat={props.repeat} shuffle={props.shuffle} onPlayPause={props.onPlayPause} onPrev={props.onPrev} onNext={props.onNext} onSeekPreview={props.onSeekPreview} onSeekCommit={props.onSeekCommit} onSetVolume={props.onSetVolume} onToggleMute={props.onToggleMute} onToggleShuffle={props.onToggleShuffle} onCycleRepeat={props.onCycleRepeat} />
+          </View>
+          <View role="group" accessibilityLabel="Now Playing actions" style={{ flexDirection: "row", alignItems: "center", justifyContent: compact() ? "space-around" : "flex-end", gap: 2, flexShrink: 0 }}>
+            <If when={props.track !== null && typeof props.onToggleLike === "function"}><View testID="now-playing-like" role="button" accessibilityLabel={props.isLiked ? "Unlike track" : "Like track"} accessibilityState={{ selected: props.isLiked === true }} onPress={() => { if (props.track) props.onToggleLike?.(props.track); }} hoverStyle={{ backgroundColor: parseColorToRgba(t.tokens.ink_active, 0.12) }} focusVisibleStyle={focusStyle(t)} style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" }}><PreetIcon name="heart" size={18} filled={props.isLiked === true} color={props.isLiked ? t.tokens.accent_vivid : parseColorToRgba(t.tokens.ink_active, 0.72)} /></View></If>
+            <View testID="now-playing-dock-lyrics" role="button" accessibilityLabel="Lyrics" accessibilityState={{ selected: !showRelated() && props.activeTab === "lyrics" }} onPress={() => selectTab("lyrics")} hoverStyle={{ backgroundColor: parseColorToRgba(t.tokens.ink_active, 0.12) }} focusVisibleStyle={focusStyle(t)} style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: !showRelated() && props.activeTab === "lyrics" ? parseColorToRgba(t.tokens.ink_active, 0.14) : "transparent" }}><PreetIcon name="lyrics" size={18} color={!showRelated() && props.activeTab === "lyrics" ? t.tokens.ink_active : parseColorToRgba(t.tokens.ink_active, 0.72)} /></View>
+            <View testID="now-playing-dock-queue" role="button" accessibilityLabel="Queue" accessibilityState={{ selected: !showRelated() && props.activeTab === "queue" }} onPress={() => selectTab("queue")} hoverStyle={{ backgroundColor: parseColorToRgba(t.tokens.ink_active, 0.12) }} focusVisibleStyle={focusStyle(t)} style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: !showRelated() && props.activeTab === "queue" ? parseColorToRgba(t.tokens.ink_active, 0.14) : "transparent" }}><PreetIcon name="queue" size={18} color={!showRelated() && props.activeTab === "queue" ? t.tokens.ink_active : parseColorToRgba(t.tokens.ink_active, 0.72)} /></View>
+            <If when={hasOutputDevices()}><View testID="now-playing-dock-devices" role="button" accessibilityLabel="Output devices" accessibilityState={{ selected: showOutputs() }} onPress={() => { showMenu.set(false); showOutputs.set(!showOutputs()); }} hoverStyle={{ backgroundColor: parseColorToRgba(t.tokens.ink_active, 0.12) }} focusVisibleStyle={focusStyle(t)} style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: showOutputs() ? parseColorToRgba(t.tokens.ink_active, 0.14) : "transparent" }}><PreetIcon name="radio" size={18} color={showOutputs() ? t.tokens.ink_active : parseColorToRgba(t.tokens.ink_active, 0.72)} /></View></If>
+          </View>
         </View>
       </View>
     </View>

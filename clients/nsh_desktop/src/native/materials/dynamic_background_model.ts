@@ -280,19 +280,39 @@ fn kawarp_hash(p_in: vec3f) -> f32 {
   return fract((p.x + p.y) * p.z);
 }
 
-fn sample_cross_5tap(baseUv: vec2f, texel: vec2f) -> vec3f {
-  let off = texel * 2.5;
-  var acc = sample_content(baseUv).rgb * 0.4;
-  acc = acc + sample_content(clamp(baseUv + vec2f(-off.x, 0.0), vec2f(0.0), vec2f(1.0))).rgb * 0.15;
-  acc = acc + sample_content(clamp(baseUv + vec2f(off.x, 0.0), vec2f(0.0), vec2f(1.0))).rgb * 0.15;
-  acc = acc + sample_content(clamp(baseUv + vec2f(0.0, -off.y), vec2f(0.0), vec2f(1.0))).rgb * 0.15;
-  acc = acc + sample_content(clamp(baseUv + vec2f(0.0, off.y), vec2f(0.0), vec2f(1.0))).rgb * 0.15;
+fn sample_kawarp_blur(baseUv: vec2f) -> vec3f {
+  // Resolution-independent 13-tap UV-space 2-ring Gaussian blur so album art
+  // always dissolves into smooth color islands even on backends where CSS
+  // filter: blur(...) is not pre-applied inside ShaderEffect (e.g. Linux/wgpu).
+  let lo = vec2f(0.02, 0.02);
+  let hi = vec2f(0.98, 0.98);
+  let r1 = 0.055;
+  let r2 = 0.135;
+  let d2 = r2 * 0.70710678;
+
+  var acc = sample_content(clamp(baseUv, lo, hi)).rgb * 0.16;
+
+  // Inner ring (4 cardinal taps, sum = 0.44)
+  acc = acc + sample_content(clamp(baseUv + vec2f(r1, 0.0), lo, hi)).rgb * 0.11;
+  acc = acc + sample_content(clamp(baseUv + vec2f(-r1, 0.0), lo, hi)).rgb * 0.11;
+  acc = acc + sample_content(clamp(baseUv + vec2f(0.0, r1), lo, hi)).rgb * 0.11;
+  acc = acc + sample_content(clamp(baseUv + vec2f(0.0, -r1), lo, hi)).rgb * 0.11;
+
+  // Outer ring (8 compass taps, sum = 0.40)
+  acc = acc + sample_content(clamp(baseUv + vec2f(r2, 0.0), lo, hi)).rgb * 0.05;
+  acc = acc + sample_content(clamp(baseUv + vec2f(-r2, 0.0), lo, hi)).rgb * 0.05;
+  acc = acc + sample_content(clamp(baseUv + vec2f(0.0, r2), lo, hi)).rgb * 0.05;
+  acc = acc + sample_content(clamp(baseUv + vec2f(0.0, -r2), lo, hi)).rgb * 0.05;
+  acc = acc + sample_content(clamp(baseUv + vec2f(d2, d2), lo, hi)).rgb * 0.05;
+  acc = acc + sample_content(clamp(baseUv + vec2f(-d2, d2), lo, hi)).rgb * 0.05;
+  acc = acc + sample_content(clamp(baseUv + vec2f(d2, -d2), lo, hi)).rgb * 0.05;
+  acc = acc + sample_content(clamp(baseUv + vec2f(-d2, -d2), lo, hi)).rgb * 0.05;
+
   return acc;
 }
 
 fn shade(uv: vec2f) -> vec4f {
   let safeSize = max(nsh.size, vec2f(1.0, 1.0));
-  let texel = vec2f(1.0, 1.0) / safeSize;
   let is_dark = clamp(uniforms.is_dark, 0.0, 1.0);
 
   // Preserve outer corners of album art so all 3-4 palette colors enter the frame.
@@ -309,9 +329,9 @@ fn shade(uv: vec2f) -> vec4f {
 
   let warp = vec2f(n1 * 0.65 + n3 * 0.35, n2 * 0.65 + n4 * 0.35) * centerWeight;
   let amp = clamp(uniforms.intensity * 0.85, 0.45, 1.0);
-  let warpedUV = clamp(scaledUv + warp * amp, vec2f(0.0, 0.0), vec2f(1.0, 1.0));
+  let warpedUV = clamp(scaledUv + warp * amp, vec2f(0.02, 0.02), vec2f(0.98, 0.98));
 
-  let srgb = sample_cross_5tap(warpedUV, texel);
+  let srgb = sample_kawarp_blur(warpedUV);
 
   // Perceptual Aeri+ grade: keeps glowing islands, velvety dark valleys, and multi-tone separation.
   let vig = 1.0 - dot(center, center) * 0.34;

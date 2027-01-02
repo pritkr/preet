@@ -403,7 +403,7 @@ describe("KAWARP_ARTWORK_EFFECT_WGSL and artwork crossfade", () => {
     }
     expect(KAWARP_ARTWORK_EFFECT_WGSL).toContain("fn shade(uv: vec2f) -> vec4f");
     expect(KAWARP_ARTWORK_EFFECT_WGSL).toContain("sample_content(");
-    expect(KAWARP_ARTWORK_EFFECT_WGSL).toContain("sample_cross_5tap(");
+    expect(KAWARP_ARTWORK_EFFECT_WGSL).toContain("sample_kawarp_blur(");
     expect(KAWARP_ARTWORK_EFFECT_WGSL).toContain("snoise(");
     expect(KAWARP_ARTWORK_EFFECT_WGSL).toContain("centerWeight");
     expect(KAWARP_ARTWORK_EFFECT_WGSL).toContain("0.60");

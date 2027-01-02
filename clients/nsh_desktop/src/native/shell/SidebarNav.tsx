@@ -615,6 +615,11 @@ export function SidebarNav(props: ExtendedSidebarNavProps) {
         />
       </If>
 
+      <If when={props.onNavigateSubscriptions !== undefined || props.onNavigateShorts !== undefined}>
+        <SidebarDivider theme={t} mode={props.mode} />
+        <SidebarSectionLabel theme={t} mode={props.mode} label="YOUTUBE" />
+      </If>
+
       <If when={props.onNavigateSubscriptions !== undefined}>
         <NavButton
           theme={t}

@@ -2,7 +2,7 @@
 // Wires Queue, Settings (Aeri-parity), Account (all 3 auth methods), NowPlayingStage,
 // OutputDevicesPopup, MiniPlayer, and Cmd+K CommandPalette.
 
-import { Text, View } from "nsh";
+import { Text, View, effect, signal } from "nsh";
 import type { KawarpSeeds, ResolvedTheme } from "../themes";
 import type { AnimatedBackgroundPreset } from "./materials/dynamic_background_model";
 import { parseColorToRgba } from "../kawarp_shader";
@@ -221,6 +221,57 @@ export function AppOverlays(props: AppOverlaysProps) {
   const onRefreshPersonalization = () => {
     void c.refreshPersonalizedFeeds();
   };
+  const isCompact = mode === "compact";
+  // Smooth Aeri-style Now Playing slide-in/out presence controller.
+  // Keeps NowPlayingStage mounted through exit and cancels stale exit timers on reopen.
+  const npMounted = signal(c.nav().overlay === "now_playing" && c.activeTrack() !== null);
+  const npShown = signal(npMounted() && t.reducedMotion);
+  let npExitTimer: ReturnType<typeof setTimeout> | null = null;
+  let npEnterRaf: number | null = null;
+
+  effect(() => {
+    const wantOpen = c.nav().overlay === "now_playing" && c.activeTrack() !== null;
+    if (npExitTimer !== null) {
+      clearTimeout(npExitTimer);
+      npExitTimer = null;
+    }
+    if (npEnterRaf !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(npEnterRaf);
+      npEnterRaf = null;
+    }
+
+    if (t.reducedMotion) {
+      npMounted.set(wantOpen);
+      npShown.set(wantOpen);
+      return;
+    }
+
+    if (wantOpen) {
+      if (!npMounted()) {
+        npShown.set(false);
+        npMounted.set(true);
+      }
+      if (typeof requestAnimationFrame === "function") {
+        npEnterRaf = requestAnimationFrame(() => {
+          npEnterRaf = null;
+          npShown.set(true);
+        });
+      } else {
+        npShown.set(true);
+      }
+      return;
+    }
+
+    if (npMounted()) {
+      npShown.set(false);
+      npExitTimer = setTimeout(() => {
+        npExitTimer = null;
+        if (c.nav().overlay !== "now_playing") {
+          npMounted.set(false);
+        }
+      }, 250);
+    }
+  });
   return (
     <>
       <If when={c.toast() !== null}>
@@ -507,7 +558,35 @@ export function AppOverlays(props: AppOverlaysProps) {
         </View>
       </If>
 
-      <If when={c.nav().overlay === "now_playing" && c.activeTrack() !== null}>
+      <If when={npMounted() && c.activeTrack() !== null}>
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            right: 0,
+            bottom: 0,
+            left: 0,
+            zIndex: 30,
+            opacity: isCompact ? 1 : npShown() ? 1 : 0,
+            transform: isCompact
+              ? npShown()
+                ? "translateY(0%)"
+                : "translateY(100%)"
+              : npShown()
+                ? "translateY(0px)"
+                : "translateY(64px)",
+            pointerEvents: npShown() ? "auto" : "none",
+            ...(t.reducedMotion
+              ? {}
+              : {
+                  transitionProperty: isCompact ? "transform" : "opacity, transform",
+                  transitionDuration: npShown() ? 340 : 250,
+                  transitionTimingFunction: npShown()
+                    ? "cubic-bezier(0.22, 1, 0.36, 1)"
+                    : "cubic-bezier(0.4, 0, 1, 1)",
+                }),
+          }}
+        >
         <NowPlayingStage
           theme={t}
           mode={mode}
@@ -538,7 +617,14 @@ export function AppOverlays(props: AppOverlaysProps) {
           lastUndo={c.playback().lastUndo}
           error={c.playback().error}
           mediaMode={c.mediaMode() === "video" ? "video" : "song"}
-          onMediaModeChange={(next) => c.setMediaMode(next === "video" ? "video" : "audio")}
+          onMediaModeChange={(next) => {
+            if (next === "video" && c.activeTrack() !== null) {
+              c.openVideo();
+              c.closeOverlay();
+            } else {
+              c.setMediaMode("audio");
+            }
+          }}
           autoplaySimilar={c.extendedPrefsState().playback.autoplay}
           onToggleAutoplaySimilar={(enabled) =>
             void c.prefsController.update("playback", { autoplay: enabled })
@@ -586,6 +672,7 @@ export function AppOverlays(props: AppOverlaysProps) {
           onSeekLyrics={(positionMs) => c.seekCommit(positionMs)}
           onRetryLyrics={() => c.retryLyrics()}
         />
+        </View>
       </If>
 
       <CommandPalette

@@ -203,7 +203,8 @@ export function FloatingDock(props: FloatingDockViewProps) {
   const isDark = t.polarity === "dark";
   const spacing = dockSpacing(mode);
 
-  // Flush full-width Aeri bottom player bar on desktop; compact clears <BottomNavBar>.
+  // Flush full-width Aeri frosted glass bottom player bar over the live animated shader.
+  // glassProps automatically collapses to matte zero-blur under reducedMotion / opaque themes.
   const dockGlass = glassProps(t, "Dock", 0, {
     position: "absolute",
     left: 0,
@@ -216,12 +217,8 @@ export function FloatingDock(props: FloatingDockViewProps) {
     borderWidth: 0,
     borderTopWidth: 1,
     borderTopColor: isDark
-      ? "rgba(255,255,255,0.08)"
-      : parseColorToRgba(t.tokens.ink_active, 0.1),
-    backdropFilter: "none",
-    backgroundColor: isDark
-      ? "rgba(14,14,18,0.96)"
-      : parseColorToRgba(t.tokens.foundation, 0.96),
+      ? parseColorToRgba(t.tokens.ink_active, 0.1)
+      : parseColorToRgba(t.tokens.ink_active, 0.12),
     boxShadow: "none",
     flexDirection: "row",
     alignItems: "center",

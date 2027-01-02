@@ -2,6 +2,7 @@
 // Keeps NativeApp.tsx thin while supporting opt-in Subscriptions, Channel, and Shorts views
 // via safe optional controller accessors.
 
+import { View, effect, signal } from "nsh";
 import type { ResolvedTheme } from "../themes";
 import type { ChannelCommunityPost, ChannelHeaderInfo, ChannelPlaylistItem, ChannelTabId } from "../api/subscriptions";
 import type { SubscriptionFeedItem, SubscriptionGroup } from "../model/subscription_groups";
@@ -81,6 +82,29 @@ export function AppRoutes(props: AppRoutesProps) {
   const route = (): string => c.activeRoute();
   const likedIds = (): string[] => c.likes().map((track) => track.videoId);
 
+  // Lightweight route content transition (opacity + subtle 6px rise on genuine route changes).
+  const routeShown = signal(true);
+  let lastRoute = route();
+  let routeRaf: number | null = null;
+  effect(() => {
+    const nextRoute = route();
+    if (nextRoute === lastRoute) return;
+    lastRoute = nextRoute;
+    if (routeRaf !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(routeRaf);
+      routeRaf = null;
+    }
+    if (t.reducedMotion || typeof requestAnimationFrame !== "function") {
+      routeShown.set(true);
+      return;
+    }
+    routeShown.set(false);
+    routeRaf = requestAnimationFrame(() => {
+      routeRaf = null;
+      routeShown.set(true);
+    });
+  });
+
   const openFeedItem = (item: SubscriptionFeedItem) => {
     if (ext.openSubscriptionItem) {
       ext.openSubscriptionItem(item);
@@ -102,7 +126,22 @@ export function AppRoutes(props: AppRoutesProps) {
   };
 
   return (
-    <>
+    <View
+      style={{
+        flex: 1,
+        minWidth: 0,
+        minHeight: 0,
+        opacity: routeShown() ? 1 : 0,
+        transform: routeShown() ? "translateY(0px)" : "translateY(6px)",
+        ...(t.reducedMotion
+          ? {}
+          : {
+              transitionProperty: "opacity, transform",
+              transitionDuration: 180,
+              transitionTimingFunction: "cubic-bezier(0.2, 0.8, 0.2, 1)",
+            }),
+      }}
+    >
       <If when={route() === "home"}>
         <HomeView
           theme={t}
@@ -349,6 +388,6 @@ export function AppRoutes(props: AppRoutesProps) {
           muted={c.playback().muted}
         />
       </If>
-    </>
+    </View>
   );
 }

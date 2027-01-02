@@ -127,13 +127,14 @@ function PreetApp() {
                 }
                 getIsPlaying={() => c.playback().status === "playing"}
               />
-              <If when={!isNowPlaying()}>
+              <View style={{ flex: 1, minWidth: 0, minHeight: 0, flexDirection: isCompact ? "column" : "row", backgroundColor: "transparent", opacity: isNowPlaying() ? 0 : 1, pointerEvents: isNowPlaying() ? "none" : "auto", ...(t.reducedMotion ? {} : { transitionProperty: "opacity", transitionDuration: 160, transitionTimingFunction: "ease-out" }) }}>
                 <If when={!isCompact}>
                   <SidebarNav
                     theme={t} mode={mode} activeRoute={navRoute} isDesktop={c.isDesktop} titleBarHeight={c.titleBarHeight()}
-                    accountLabel={c.accountLabel()} accountActive={c.accountActive()} accountStatus={c.accountStatus()}
-                    onNavigate={(route) => c.navigate(route)} onNavigateExplore={() => c.navigateExplore()}
+                    avatarUrl={c.accountSnapshot().avatarUrl} accountLabel={c.accountLabel()} accountActive={c.accountActive()} accountStatus={c.accountStatus()}
+                    onNavigate={(route) => c.navigate(route)} onNavigateExplore={() => c.navigateExplore()} onNavigateSearch={() => c.focusSearch()}
                     onNavigateSubscriptions={() => c.navigateSubscriptions?.()} onNavigateShorts={() => c.navigateShorts?.()}
+                    onNavigateDownloads={() => c.navigateDownloads?.()} onNavigateHistory={() => c.navigateHistory?.()}
                     onNavigateRooms={() => c.navigateRooms()} onOpenSettings={() => c.openSettings()} onOpenAccount={() => c.openAccount()}
                   />
                 </If>
@@ -183,7 +184,7 @@ function PreetApp() {
                     onOpenSettings={() => c.openSettings()} onOpenAccount={() => c.openAccount()}
                   />
                 </If>
-              </If>
+              </View>
               <AppOverlays theme={t} mode={mode} allowAmbient={ambient} bottomChrome={bottomChrome} controller={c} />
             </View>
           );
