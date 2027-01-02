@@ -50,6 +50,8 @@ function seedKey(seeds: KawarpSeeds): string {
 export function DynamicBackground(props: DynamicBackgroundProps) {
   const isAndroid =
     typeof platform === "object" && platform !== null && platform.os === "android";
+  const isLinux =
+    typeof platform === "object" && platform !== null && platform.os === "linux";
   const shaderFailed = signal(false);
   const artworkImgFailed = signal(false);
   const transitionSeeds = signal<KawarpSeeds | null>(null);
@@ -72,7 +74,7 @@ export function DynamicBackground(props: DynamicBackgroundProps) {
     const artUrl = safeArtworkUrl();
     const effectiveSeeds =
       rawSeeds ??
-      (isAndroid && artUrl
+      ((isAndroid || isLinux) && artUrl
         ? (() => {
             let h = 2166136261;
             for (let i = 0; i < artUrl.length; i++) {
@@ -168,6 +170,7 @@ export function DynamicBackground(props: DynamicBackgroundProps) {
   const showArtworkKawarp = computed(
     () =>
       !isAndroid &&
+      !isLinux &&
       mode() !== "solid" &&
       props.flatBackground !== true &&
       (activeArtworkUrl() !== null || prevArtworkUrl() !== null) &&

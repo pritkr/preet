@@ -1,8 +1,8 @@
 {
   "name": "Preet",
   "id": "dev.preet.music",
-  "version": "0.2.8",
-  "build": 10,
+  "version": "0.2.9",
+  "build": 11,
   "minRuntime": "0.12.0",
   "appearance": "system",
   "theme": "theme.json",
