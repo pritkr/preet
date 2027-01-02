@@ -30,14 +30,62 @@ const WATCH_CONTROLLER_JS = `
   var boundVideo = null;
   var wantVol = 1;
   var wantPlay = true;
+  var pendingSeek = null;
+
+  function forcePlay(v){
+    if (!v || !wantPlay || v.ended) return;
+    try {
+      v.muted = false;
+      v.volume = wantVol;
+      var p = v.play();
+      if (p && typeof p.catch === "function") {
+        p.catch(function(){
+          // Fallback: if WebKitGTK blocks unmuted autoplay once, retry muted then unmute.
+          try {
+            v.muted = true;
+            var p2 = v.play();
+            if (p2 && typeof p2.then === "function") {
+              p2.then(function(){
+                setTimeout(function(){
+                  if (v && wantPlay) { v.muted = false; v.volume = wantVol; }
+                }, 150);
+              }).catch(function(){});
+            }
+          } catch(e){}
+        });
+      }
+    } catch(e){}
+  }
+
+  function clickSkipOrPlay(){
+    try {
+      var skip = document.querySelector(".ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button");
+      if (skip && typeof skip.click === "function") skip.click();
+      var dismiss = document.querySelector("button[aria-label*='Accept all'], button[aria-label*='Reject all']");
+      if (dismiss && typeof dismiss.click === "function") dismiss.click();
+    } catch(e){}
+  }
+
   function bindVideo(v){
     if (!v || v === boundVideo) return;
     boundVideo = v;
     v.muted = false;
     v.volume = wantVol;
+    if (pendingSeek !== null) {
+      try { v.currentTime = pendingSeek; } catch(e){}
+      pendingSeek = null;
+    }
     v.addEventListener("play", function(){ post({ type: "state", state: "playing" }); });
     v.addEventListener("playing", function(){ post({ type: "state", state: "playing" }); });
-    v.addEventListener("pause", function(){ if (!v.ended) post({ type: "state", state: "paused" }); });
+    v.addEventListener("pause", function(){
+      if (v.ended) return;
+      if (wantPlay) {
+        // Guard against spurious WebKitGTK/YouTube pauses during load or backgrounding.
+        setTimeout(function(){ forcePlay(v); }, 120);
+        return;
+      }
+      post({ type: "state", state: "paused" });
+    });
     v.addEventListener("waiting", function(){ post({ type: "state", state: "buffering" }); });
     v.addEventListener("ended", function(){ post({ type: "state", state: "ended" }); });
     v.addEventListener("timeupdate", function(){
@@ -45,34 +93,34 @@ const WATCH_CONTROLLER_JS = `
       var dur = Number(v.duration) || 0;
       post({ type: "progress", currentTime: ct, duration: dur });
     });
-    if (wantPlay) {
-      var p = v.play();
-      if (p && typeof p.catch === "function") p.catch(function(){});
-    }
+    forcePlay(v);
     post({ type: "ready" });
   }
   function tick(){
+    clickSkipOrPlay();
     var v = document.querySelector("video");
     if (v) {
-      bindVideo(v);
-      if (wantPlay && v.paused && !v.ended && v.readyState >= 2) {
-        var p = v.play();
-        if (p && typeof p.catch === "function") p.catch(function(){});
+      if (v !== boundVideo) bindVideo(v);
+      if (wantPlay && !v.ended) {
+        if (v.muted) v.muted = false;
+        if (v.paused && v.readyState >= 2) forcePlay(v);
       }
     }
   }
-  setInterval(tick, 400);
+  setInterval(tick, 350);
   window.__preetYtCmd = function(cmd){
     if (!cmd) return;
     var v = document.querySelector("video");
     if (cmd.type === "play") {
       wantPlay = true;
-      if (v) { v.muted = false; var p = v.play(); if (p && typeof p.catch === "function") p.catch(function(){}); }
+      if (v) forcePlay(v);
     } else if (cmd.type === "pause") {
       wantPlay = false;
       if (v) v.pause();
     } else if (cmd.type === "seek") {
-      if (v) v.currentTime = Math.max(0, Number(cmd.positionSec) || 0);
+      var pos = Math.max(0, Number(cmd.positionSec) || 0);
+      if (v) v.currentTime = pos;
+      else pendingSeek = pos;
     } else if (cmd.type === "volume") {
       wantVol = Math.max(0, Math.min(1, (Number(cmd.volumePct) || 0) / 100));
       if (v) { v.muted = false; v.volume = wantVol; }

@@ -39,6 +39,8 @@ function PreetApp() {
   keymap.bind("space", () => c.playPause(), { when: "notEditing" });
   keymap.bind("j", () => c.seekBy(-10000), { when: "notEditing" });
   keymap.bind("l", () => c.seekBy(10000), { when: "notEditing" });
+  keymap.bind("left", () => c.seekBy(-10000), { when: "notEditing" });
+  keymap.bind("right", () => c.seekBy(10000), { when: "notEditing" });
   keymap.bind("m", () => c.toggleMute(), { when: "notEditing" });
   keymap.bind("q", () => c.toggleQueue(), { when: "notEditing" });
   keymap.bind("n", () => c.next(), { when: "notEditing" });

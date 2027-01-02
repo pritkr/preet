@@ -2328,7 +2328,7 @@ export function createAppController(
       likes().map((tr) => tr.videoId),
     );
   const videoStreamStatus = (): VideoStreamStatus =>
-    activeTrack() ? "unavailable" : "idle";
+    activeTrack() ? "ready" : "idle";
   const relatedVideos = (): RelatedVideoItem[] => {
     const currentId = activeTrack()?.videoId;
     const seen = new Set<string>();
